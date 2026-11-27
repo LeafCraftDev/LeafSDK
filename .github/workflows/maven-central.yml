@@ -1,0 +1,269 @@
+name: Publish API artifacts to Maven Central
+
+# Signs the addon-facing API closure (rtp-api / rtp-core + their published
+# project-dependency closure) and uploads the bundle to the Sonatype Central
+# Portal.
+#
+# WHEN THIS RUNS
+#   Only on a push to the primary branch (`V3`) that touches the published
+#   closure's main sources or the shared build files (`paths` below). Pushes that
+#   change only workflows, docs, tests, or unpublished modules produce byte-equal
+#   artifacts and are skipped. A manual `workflow_dispatch` is also allowed for
+#   re-runs. Never on an ad-hoc feature or development branch. Either trigger is
+#   a no-op when the version in gradle.properties is already published (Central
+#   versions are immutable).
+#
+# WHY FIRST-PARTY ONLY
+#   The build uses only Gradle's built-in `maven-publish` + `signing` plugins
+#   (see docs/dev/PUBLISHING.md "Trust posture"). No third-party publish plugin
+#   ever sees the signing key, the Central token, or the jars. Gradle signs the
+#   artifacts into build/central-staging/, and this workflow zips that tree and
+#   uploads it with a single authenticated curl -- the same manual flow a human
+#   would run, just automated.
+#
+# REQUIRED REPO SECRETS (Settings -> Secrets and variables -> Actions)
+#   SIGNING_KEY          ASCII-armored PGP private key (multi-line value).
+#   SIGNING_PASSWORD     passphrase for that key (empty string if none).
+#   CENTRAL_TOKEN_USER   Central Portal user-token username.
+#   CENTRAL_TOKEN_PASS   Central Portal user-token password.
+#
+# The signing key is fed to Gradle via the ORG_GRADLE_PROJECT_<name> env-var
+# convention (Gradle maps ORG_GRADLE_PROJECT_signingKey -> project property
+# `signingKey`), which is exactly what the `signing {}` block in the root
+# build.gradle reads. No build-script change is needed to feed these.
+#
+# NOTE: this deliberately does NOT auto-release. The upload lands the deployment
+# in a VALIDATED state on the Portal; a human then reviews and clicks Publish at
+# https://central.sonatype.com -> Deployments. That manual click is the price of
+# not handing a third-party plugin the signing key. To auto-release instead, add
+# `?publishingType=AUTOMATIC` to the upload URL.
+
+on:
+  push:
+    branches:
+      - main
+      - V3
+    # Keep in sync with publishedModulePaths in the root build.gradle and the
+    # task list in the "Sign + stage" step.
+    paths:
+      - 'resource/LeafRTP/rtp-api/**'
+      - 'resource/LeafRTP/rtp-core/**'
+      - 'rtp-api/**'
+      - 'rtp-core/**'
+      - 'api/server-api/**'
+      - 'api/anvil-api/**'
+      - 'api/bit-api/**'
+      - 'api/bytecode-api/**'
+      - 'api/commands-api/**'
+      - 'api/config-bit-api/**'
+      - 'api/effects-api/**'
+      - 'api/yaml-api/**'
+      - 'api/units-api/**'
+      - 'api/metrics-api/**'
+      - 'api/bstats-api/**'
+      - 'api/maps-api/**'
+      - 'api/menu-api/**'
+      - 'api/predict-api/**'
+      - 'api/tags-api/**'
+      - 'api/database-api/**'
+      - 'api/schematics-api/**'
+      - 'platforms/bukkit/bukkit-common/**'
+      - 'platforms/paper/paper-common/**'
+      - 'platforms/folia/folia-common/**'
+      - 'platforms/proxy/proxy-common/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - '!api/effects-api/effects-api-fabric-unobf/**'
+      - '!**/src/test/**'
+      - '!**/src/testFixtures/**'
+      - '!**/docs/**'
+      - '!**/*.md'
+  workflow_dispatch:
+    inputs:
+      namespace:
+        description: 'Namespace to publish (all, leafcraftdev, or dailystruggle)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - leafcraftdev
+          - dailystruggle
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 1
+
+      # Skip each namespace when this version is already released: a re-upload would
+      # only create a duplicate deployment that Central rejects on publish. Queries
+      # the Portal (authoritative, no repo1 CDN lag). A failed query does not skip.
+      - name: Skip if version already published
+        id: published
+        env:
+          CENTRAL_TOKEN_USER: ${{ secrets.CENTRAL_TOKEN_USER }}
+          CENTRAL_TOKEN_PASS: ${{ secrets.CENTRAL_TOKEN_PASS }}
+        run: |
+          RTP_VERSION=$(grep -E '^version=' gradle.properties | cut -d '=' -f 2 | tr -d '[:space:]')
+          LEAF_VERSION=$(grep -E '^leafVersion=' gradle.properties | cut -d '=' -f 2 | tr -d '[:space:]')
+          if [ -z "${RTP_VERSION}" ] || [ -z "${LEAF_VERSION}" ]; then
+            echo "::error::Missing version or leafVersion in gradle.properties (version='${RTP_VERSION}', leafVersion='${LEAF_VERSION}')."
+            exit 1
+          fi
+          AUTH=$(printf '%s:%s' "${CENTRAL_TOKEN_USER}" "${CENTRAL_TOKEN_PASS}" | base64 -w0)
+          check_ns() {
+            local ns="$1"
+            local probe="$2"
+            local ver="$3"
+            local out="$4"
+            local code
+            code=$(curl --silent --show-error --write-out '%{http_code}' --output "${out}" \
+              -H "Authorization: Bearer ${AUTH}" \
+              "https://central.sonatype.com/api/v1/publisher/published?namespace=${ns}&name=${probe}&version=${ver}" || true)
+            if [ "${code}" = "200" ] && jq -e '.published == true' "${out}" >/dev/null; then
+              echo "::notice::${ns}:${probe}:${ver} is already published."
+              return 0
+            fi
+            if [ "${code}" != "200" ]; then
+              echo "::warning::Central published-check for ${ns}:${probe}:${ver} returned HTTP ${code}; continuing with upload."
+            fi
+            return 1
+          }
+          SKIP_RTP=false
+          SKIP_LEAF=false
+          REQ_NS="${{ github.event.inputs.namespace || 'all' }}"
+          if [ "${REQ_NS}" = "leafcraftdev" ] || { [ ! -d "resource/LeafRTP/rtp-api" ] && [ ! -d "rtp-api" ]; }; then
+            SKIP_RTP=true
+          elif check_ns "io.github.dailystruggle" "rtp-api" "${RTP_VERSION}" "published-rtp.json"; then
+            SKIP_RTP=true
+          fi
+          if [ "${REQ_NS}" = "dailystruggle" ]; then
+            SKIP_LEAF=true
+          elif check_ns "io.github.leafcraftdev" "server-api" "${LEAF_VERSION}" "published-leaf.json"; then
+            SKIP_LEAF=true
+          fi
+          echo "rtp_version=${RTP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "leaf_version=${LEAF_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "skip_rtp=${SKIP_RTP}" >> "$GITHUB_OUTPUT"
+          echo "skip_leaf=${SKIP_LEAF}" >> "$GITHUB_OUTPUT"
+          if [ "${SKIP_RTP}" = "true" ] && [ "${SKIP_LEAF}" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The published closure (rtp-api / rtp-core + deps) is JDK-21 code, but a
+      # release must NOT pass -PexcludeJdk25 (see PUBLISHING.md): the JDK-25
+      # Fabric/Loom modules stay in the build graph, so their Java 25 toolchain
+      # must be resolvable. Install both JDKs; setup-java registers each for
+      # Gradle's toolchain auto-detection. JDK 25 is last, so it is JAVA_HOME.
+      - name: Set up JDKs (21 + 25)
+        if: steps.published.outputs.skip != 'true'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: 'temurin'
+          java-version: |
+            21
+            25
+          cache: gradle
+
+      - name: Grant execute permission for gradlew
+        if: steps.published.outputs.skip != 'true'
+        run: chmod +x gradlew
+
+      # Sign + stage the requested published closure into build/central-staging/.
+      # With SIGNING_KEY present, each publish task also runs its sign... task.
+      # -PpublicSdkOnly ensures private atlas/* classes are excluded from config-bit-api.
+      # Uses the root aggregate tasks so modules absent from a projected repo (e.g.
+      # :bytecode-api on DailyStruggle/RTP or :rtp-api on LeafCraftDev/LeafSDK) are
+      # skipped cleanly without workflow drift.
+      - name: Sign + stage to Central staging
+        if: steps.published.outputs.skip != 'true'
+        env:
+          SKIP_RTP: ${{ steps.published.outputs.skip_rtp }}
+          SKIP_LEAF: ${{ steps.published.outputs.skip_leaf }}
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          TASKS=""
+          if [ "${SKIP_LEAF}" != "true" ]; then
+            TASKS="${TASKS} publishLeafSdkToCentralStaging"
+          fi
+          if [ "${SKIP_RTP}" != "true" ]; then
+            TASKS="${TASKS} publishRtpApiToCentralStaging"
+          fi
+          ./gradlew --no-daemon -PpublicSdkOnly ${TASKS}
+
+      # Fail loudly if signing was skipped (missing/invalid key) -- a bundle
+      # without .asc signatures is rejected by Central, and a silent skip would
+      # contradict S-004 (no silently swallowed failures).
+      - name: Verify signatures were produced
+        if: steps.published.outputs.skip != 'true'
+        run: |
+          ASC_COUNT=$(find build/central-staging -name '*.asc' | wc -l)
+          echo "Found ${ASC_COUNT} .asc signature files."
+          if [ "${ASC_COUNT}" -eq 0 ]; then
+            echo "::error::No .asc signatures in build/central-staging -- signing did not run. Check the SIGNING_KEY secret."
+            exit 1
+          fi
+
+      # The Portal expects one namespace per bundle whose internal layout IS the
+      # Maven repository layout. Bundle io.github.leafcraftdev and
+      # io.github.dailystruggle separately so each namespace deploys cleanly.
+      - name: Bundle the staging tree per namespace
+        if: steps.published.outputs.skip != 'true'
+        env:
+          SKIP_RTP: ${{ steps.published.outputs.skip_rtp }}
+          SKIP_LEAF: ${{ steps.published.outputs.skip_leaf }}
+        run: |
+          cd build/central-staging
+          if [ "${SKIP_LEAF}" != "true" ] && [ -d "io/github/leafcraftdev" ]; then
+            zip -r ../central-bundle-leafcraftdev.zip io/github/leafcraftdev
+          fi
+          if [ "${SKIP_RTP}" != "true" ] && [ -d "io/github/dailystruggle" ]; then
+            zip -r ../central-bundle-dailystruggle.zip io/github/dailystruggle
+          fi
+          cd -
+          ls -l build/central-bundle-*.zip
+
+      - name: Upload bundles to the Central Portal
+        if: steps.published.outputs.skip != 'true'
+        env:
+          CENTRAL_TOKEN_USER: ${{ secrets.CENTRAL_TOKEN_USER }}
+          CENTRAL_TOKEN_PASS: ${{ secrets.CENTRAL_TOKEN_PASS }}
+          RTP_VERSION: ${{ steps.published.outputs.rtp_version }}
+          LEAF_VERSION: ${{ steps.published.outputs.leaf_version }}
+        run: |
+          AUTH=$(printf '%s:%s' "${CENTRAL_TOKEN_USER}" "${CENTRAL_TOKEN_PASS}" | base64 -w0)
+          upload_bundle() {
+            local label="$1"
+            local file="$2"
+            local ver="$3"
+            if [ ! -f "${file}" ]; then
+              return 0
+            fi
+            local code
+            code=$(curl --silent --show-error --write-out '%{http_code}' --output "upload-${label}.txt" \
+              -H "Authorization: Bearer ${AUTH}" \
+              -F "bundle=@${file}" \
+              "https://central.sonatype.com/api/v1/publisher/upload?name=${label}-${ver}")
+            echo "Portal responded HTTP ${code} for ${label} (${ver}):"
+            cat "upload-${label}.txt" || true
+            echo
+            if [ "${code}" -lt 200 ] || [ "${code}" -ge 300 ]; then
+              echo "::error::Central Portal upload failed for ${label} (HTTP ${code})."
+              exit 1
+            fi
+          }
+          upload_bundle "leafcraftdev" "build/central-bundle-leafcraftdev.zip" "${LEAF_VERSION}"
+          upload_bundle "dailystruggle-rtp" "build/central-bundle-dailystruggle.zip" "${RTP_VERSION}"
+          echo "::notice::Deployment(s) uploaded. Review + click Publish at https://central.sonatype.com -> Deployments."

@@ -2,6 +2,7 @@ package io.github.dailystruggle.anvil;
 
 import java.io.IOException;
 import java.lang.ref.SoftReference;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -16,10 +17,11 @@ import java.util.Map;
  * 1-pass directional gradient predictor, single-pass $O(4096)$ adaptive Delta-Roaring minority
  * state container builder, `leafrtp-ADR-072` flat bit-packed ceiling, 4-bitplane reflected binary
  * Gray-code light codec, and thread-local {@link ScratchArena} (`anvil-api-ADR-003` Sections 4-5,
- * Rule D-008).
+ * `anvil-api-ADR-007`, Rule D-008).
  *
  * @governedBy anvil-api-ADR-003
  * @governedBy anvil-api-ADR-002
+ * @governedBy anvil-api-ADR-007
  * @governedBy ADR-115
  * @trace REQ-RTP-S-004
  * @trace REQ-RTP-S-005
@@ -138,6 +140,34 @@ final class LcaSectionCodec {
         byte[] lcdOffBuf;
         byte[] lcdHuffScratch;
         byte[] nbtOutBuf = new byte[16384];
+        // Scratch fields for zero-allocation direct-buffer tail & light channel binding.
+        int tailBpFlags;
+        int tailPpCount;
+        int tailSlVer;
+        int tailLowBoundaryFlags;
+        int tailHighBoundaryFlags;
+        int tailMbnlStart;
+        int tailMbnlLen;
+        int tailSecHmCount;
+        int tailSecHmPos;
+        int tailSecHmLimit;
+        int tailBlockTicksStart;
+        int tailBlockTicksLen;
+        int tailFluidTicksStart;
+        int tailFluidTicksLen;
+        int tailBlockEntitiesStart;
+        int tailBlockEntitiesLen;
+        int tailSparsePpStart;
+        int tailSparsePpLen;
+        int tailDictStructStart;
+        int tailDictStructLen;
+        byte[] tailBufRef;
+        byte[] tailNbtSliceBuf;
+        int tailNbtSliceOff;
+        int tailNbtSliceLen;
+        byte lightOutKind;
+        byte[] lightOutBytes;
+        int lightOutState;
 
         int[] ensureBiome4096Cells() {
             if (biome4096Cells == null) {
@@ -232,6 +262,8 @@ final class LcaSectionCodec {
 
         byte[] chunkFrameStaging = new byte[65536];
         int[] worldgenGlobalToLocal = new int[256];
+        int[] biomeGlobalToLocal = new int[64];
+        final GatherFrameBuilder gatherFrameBuilder = new GatherFrameBuilder();
 
         byte[] ensureChunkFrameCap(int required) {
             if (required <= chunkFrameStaging.length) {
@@ -248,6 +280,14 @@ final class LcaSectionCodec {
             }
             Arrays.fill(worldgenGlobalToLocal, 0, size, -1);
             return worldgenGlobalToLocal;
+        }
+
+        int[] resetBiomeGlobalToLocal(int size) {
+            if (size > biomeGlobalToLocal.length) {
+                biomeGlobalToLocal = new int[Math.max(size, biomeGlobalToLocal.length << 1)];
+            }
+            Arrays.fill(biomeGlobalToLocal, 0, size, -1);
+            return biomeGlobalToLocal;
         }
     }
 
@@ -4633,6 +4673,301 @@ final class LcaSectionCodec {
 
         dst[dstStart] = (byte) ((curveId << 6) | (blockEncodingMode << 4) | (skyMode << 2) | blkMode);
         return pos - dstStart;
+    }
+
+    /**
+     * Accumulates small chunk/section framing bytes in a scratch {@code byte[]} while recording
+     * zero-copy external {@link ByteBuffer} slices (e.g. off-heap Mode A block payloads), emitting
+     * an ordered {@link ByteBuffer}[] for vectored {@code FileChannel.write(ByteBuffer[])}
+     * (`anvil-api-ADR-007`).
+     */
+    static final class GatherFrameBuilder {
+        private byte[] framingBuf;
+        private int framingPos;
+        private int totalByteLen;
+        private int externalCount;
+        private int segCount;
+        private int[] segOff = new int[48];
+        private int[] segLen = new int[48];
+        private ByteBuffer[] segExternal = new ByteBuffer[48];
+        private int openFramingStart;
+
+        void reset(byte[] scratchBuf, int initialFramingPos) {
+            this.framingBuf = scratchBuf;
+            this.framingPos = initialFramingPos;
+            this.totalByteLen = initialFramingPos;
+            this.externalCount = 0;
+            this.segCount = 0;
+            this.openFramingStart = 0;
+        }
+
+        byte[] framingBuf() {
+            return framingBuf;
+        }
+
+        int framingPos() {
+            return framingPos;
+        }
+
+        int totalByteLen() {
+            return totalByteLen;
+        }
+
+        boolean hasExternalBuffers() {
+            return externalCount > 0;
+        }
+
+        byte[] ensureFramingCap(int required, ScratchArena arena) {
+            if (required <= framingBuf.length) {
+                return framingBuf;
+            }
+            if (arena != null && framingBuf == arena.chunkFrameStaging) {
+                framingBuf = arena.ensureChunkFrameCap(required);
+                return framingBuf;
+            }
+            int newCap = Math.max(required, framingBuf.length << 1);
+            framingBuf = Arrays.copyOf(framingBuf, newCap);
+            return framingBuf;
+        }
+
+        void advanceFraming(int delta) {
+            this.framingPos += delta;
+            this.totalByteLen += delta;
+        }
+
+        void setFramingPos(int newPos) {
+            int delta = newPos - this.framingPos;
+            this.framingPos = newPos;
+            this.totalByteLen += delta;
+        }
+
+        void appendFramingBytes(byte[] src, int off, int len, ScratchArena arena) {
+            if (len <= 0) {
+                return;
+            }
+            ensureFramingCap(framingPos + len, arena);
+            System.arraycopy(src, off, framingBuf, framingPos, len);
+            framingPos += len;
+            totalByteLen += len;
+        }
+
+        void appendZeroPad(int count, ScratchArena arena) {
+            if (count <= 0) {
+                return;
+            }
+            ensureFramingCap(framingPos + count, arena);
+            Arrays.fill(framingBuf, framingPos, framingPos + count, (byte) 0);
+            framingPos += count;
+            totalByteLen += count;
+        }
+
+        void appendExternalSlice(ByteBuffer slice) {
+            if (slice == null || !slice.hasRemaining()) {
+                return;
+            }
+            if (framingPos > openFramingStart) {
+                addSegment(openFramingStart, framingPos - openFramingStart, null);
+            }
+            int len = slice.remaining();
+            addSegment(0, len, slice);
+            totalByteLen += len;
+            externalCount++;
+            openFramingStart = framingPos;
+        }
+
+        private void addSegment(int off, int len, ByteBuffer ext) {
+            if (segCount == segOff.length) {
+                int next = segOff.length << 1;
+                segOff = Arrays.copyOf(segOff, next);
+                segLen = Arrays.copyOf(segLen, next);
+                segExternal = Arrays.copyOf(segExternal, next);
+            }
+            segOff[segCount] = off;
+            segLen[segCount] = len;
+            segExternal[segCount] = ext;
+            segCount++;
+        }
+
+        ByteBuffer[] buildGatherBuffers() {
+            if (framingPos > openFramingStart) {
+                addSegment(openFramingStart, framingPos - openFramingStart, null);
+                openFramingStart = framingPos;
+            }
+            byte[] ownedFraming = Arrays.copyOf(framingBuf, framingPos);
+            ByteBuffer[] out = new ByteBuffer[segCount];
+            for (int i = 0; i < segCount; i++) {
+                ByteBuffer ext = segExternal[i];
+                out[i] = ext != null ? ext.duplicate() : ByteBuffer.wrap(ownedFraming, segOff[i], segLen[i]);
+            }
+            return out;
+        }
+
+        byte[] toContiguousBytes() {
+            if (externalCount == 0) {
+                return Arrays.copyOf(framingBuf, framingPos);
+            }
+            if (framingPos > openFramingStart) {
+                addSegment(openFramingStart, framingPos - openFramingStart, null);
+                openFramingStart = framingPos;
+            }
+            byte[] out = new byte[totalByteLen];
+            int cursor = 0;
+            for (int i = 0; i < segCount; i++) {
+                ByteBuffer ext = segExternal[i];
+                int len = segLen[i];
+                if (ext != null) {
+                    ByteBuffer dup = ext.duplicate();
+                    dup.get(out, cursor, len);
+                } else {
+                    System.arraycopy(framingBuf, segOff[i], out, cursor, len);
+                }
+                cursor += len;
+            }
+            return out;
+        }
+    }
+
+    /**
+     * Encodes a single Mode A section into {@code builder}, emitting clean off-heap
+     * {@link LcaModeABlockSection.DirectModeASectionRef} voxel payloads as zero-copy external
+     * {@link ByteBuffer} slices while keeping all ICD v3 section framing byte-identical to
+     * {@link #encodeSectionModeAPassthroughToBuf} (`anvil-api-ADR-007`).
+     */
+    static int encodeSectionModeAGather(
+            int[] blockDictIds,
+            LcaModeABlockSection.DirectModeASectionRef offHeapModeA,
+            LcaModeABlockSection preEncodedModeA,
+            byte[] preEncodedFlatBytes,
+            int preEncodedFlatBits,
+            boolean hasPrecomputedOctreeMask,
+            long precomputedOctreeMask64,
+            long[] rawBlockDataLongs,
+            int[] rawBiomeGlobalDictIds,
+            long[] rawBiomeDataLongs,
+            byte[] skyLight2048,
+            byte[] blockLight2048,
+            int chunkDefaultBiomeDictId,
+            int sectionBiomeTemplateIdx,
+            ScratchArena arena,
+            GatherFrameBuilder builder
+    ) {
+        int palLen = blockDictIds.length;
+        if (offHeapModeA == null || offHeapModeA.paletteLength() != palLen || palLen <= 1) {
+            int extraModeA = preEncodedModeA != null ? preEncodedModeA.payloadByteLength() : 0;
+            int biomeExtra = (rawBiomeGlobalDictIds != null && rawBiomeGlobalDictIds.length > 1)
+                    ? maxEncodedBiomeBytes(rawBiomeGlobalDictIds, rawBiomeDataLongs)
+                    : 64;
+            byte[] dst = builder.ensureFramingCap(
+                    builder.framingPos() + 10240 + extraModeA + biomeExtra + (palLen * 5), arena);
+            int res = encodeSectionModeAPassthroughToBuf(
+                    blockDictIds,
+                    preEncodedModeA,
+                    preEncodedFlatBytes,
+                    preEncodedFlatBits,
+                    hasPrecomputedOctreeMask,
+                    precomputedOctreeMask64,
+                    rawBlockDataLongs,
+                    rawBiomeGlobalDictIds,
+                    rawBiomeDataLongs,
+                    skyLight2048,
+                    blockLight2048,
+                    chunkDefaultBiomeDictId,
+                    sectionBiomeTemplateIdx,
+                    arena,
+                    dst,
+                    builder.framingPos()
+            );
+            if (res > 0) {
+                builder.advanceFraming(res);
+            }
+            return res;
+        }
+
+        int biomeWorst = ((sectionBiomeTemplateIdx & ~0x3F) == 0)
+                ? 2
+                : (rawBiomeGlobalDictIds != null
+                        ? Math.max(64, maxEncodedBiomeBytes(rawBiomeGlobalDictIds, rawBiomeDataLongs))
+                        : 64);
+        int framingHeadroom = 16 + (palLen * 5) + biomeWorst + 4224;
+        builder.ensureFramingCap(builder.framingPos() + framingHeadroom, arena);
+
+        int startTotal = builder.totalByteLen();
+        int hdrFramingPos = builder.framingPos();
+        byte[] dst = builder.framingBuf();
+        int pos = hdrFramingPos + 1;
+
+        int curveId = offHeapModeA.curveId();
+        int blockEncodingMode = offHeapModeA.blockMode();
+        if (blockEncodingMode == BLOCK_MODE_DELTA_ROARING || blockEncodingMode == BLOCK_MODE_FLAT_BITPACK) {
+            writeLongBEToBuf(dst, pos, offHeapModeA.octreeMask64());
+            pos += 8;
+        }
+        pos = writeVarIntToBuf(dst, pos, palLen);
+        for (int i = 0; i < palLen; i++) {
+            pos = writeVarIntToBuf(dst, pos, blockDictIds[i]);
+        }
+        builder.setFramingPos(pos);
+
+        // Zero-copy direct ByteBuffer slice of off-heap voxel payload (0 heap byte[] copies)
+        builder.appendExternalSlice(offHeapModeA.slicePayload());
+
+        pos = builder.framingPos();
+        dst = builder.framingBuf();
+        if ((sectionBiomeTemplateIdx & ~0x3F) == 0) {
+            dst[pos++] = (byte) (0x80 | sectionBiomeTemplateIdx);
+        } else {
+            pos = encodeBiomesToBuf(dst, pos, rawBiomeGlobalDictIds, rawBiomeDataLongs, chunkDefaultBiomeDictId, arena);
+        }
+
+        int skyConst = checkUniformLightNibbleFast(skyLight2048, 0);
+        int blkConst = checkUniformLightNibbleFast(blockLight2048, 0);
+        boolean skyIsConst = (skyLight2048 != null && skyConst >= 0);
+        boolean blkIsConst = (blockLight2048 != null && blkConst >= 0);
+        if (skyIsConst || blkIsConst) {
+            int sc = skyIsConst ? (skyConst & 0x0F) : 0;
+            int bc = blkIsConst ? (blkConst & 0x0F) : 0;
+            dst[pos++] = (byte) ((bc << 4) | sc);
+        }
+
+        int skyMode;
+        if (skyLight2048 == null) {
+            skyMode = LIGHT_MODE_ABSENT;
+        } else if (skyIsConst) {
+            skyMode = LIGHT_MODE_CONST;
+        } else {
+            extractLightNibblesFast(skyLight2048, arena.skyLightNibbles, 0);
+            int grayEnd = encodeGrayLightPlanesToBuf(arena.skyLightNibbles, CURVE_TO_YZX[CURVE_Y_H2], arena, dst, pos);
+            if (grayEnd - pos < 2048) {
+                skyMode = LIGHT_MODE_GRAY_PLANES;
+                pos = grayEnd;
+            } else {
+                skyMode = LIGHT_MODE_RAW;
+                System.arraycopy(skyLight2048, 0, dst, pos, 2048);
+                pos += 2048;
+            }
+        }
+
+        int blkMode;
+        if (blockLight2048 == null) {
+            blkMode = LIGHT_MODE_ABSENT;
+        } else if (blkIsConst) {
+            blkMode = LIGHT_MODE_CONST;
+        } else {
+            extractLightNibblesFast(blockLight2048, arena.blkLightNibbles, 0);
+            int grayEnd = encodeGrayLightPlanesToBuf(arena.blkLightNibbles, CURVE_TO_YZX[CURVE_H3], arena, dst, pos);
+            if (grayEnd - pos < 2048) {
+                blkMode = LIGHT_MODE_GRAY_PLANES;
+                pos = grayEnd;
+            } else {
+                blkMode = LIGHT_MODE_RAW;
+                System.arraycopy(blockLight2048, 0, dst, pos, 2048);
+                pos += 2048;
+            }
+        }
+
+        builder.setFramingPos(pos);
+        builder.framingBuf()[hdrFramingPos] = (byte) ((curveId << 6) | (blockEncodingMode << 4) | (skyMode << 2) | blkMode);
+        return builder.totalByteLen() - startTotal;
     }
 
     private static int encodeGrayLightPlanesToBuf(
@@ -10820,5 +11155,962 @@ final class LcaSectionCodec {
                 skyKind, skyBytes, skyState,
                 blkKind, blkBytes, blkState
         );
+    }
+
+    static int readUint16BEBuffer(ByteBuffer buf, int off) {
+        return ((buf.get(off) & 0xFF) << 8) | (buf.get(off + 1) & 0xFF);
+    }
+
+    static int readIntBEBuffer(ByteBuffer buf, int off) {
+        return ((buf.get(off) & 0xFF) << 24)
+                | ((buf.get(off + 1) & 0xFF) << 16)
+                | ((buf.get(off + 2) & 0xFF) << 8)
+                | (buf.get(off + 3) & 0xFF);
+    }
+
+    static long readLongBEBuffer(ByteBuffer buf, int off) {
+        long hi = readIntBEBuffer(buf, off) & 0xFFFFFFFFL;
+        long lo = readIntBEBuffer(buf, off + 4) & 0xFFFFFFFFL;
+        return (hi << 32) | lo;
+    }
+
+    static int readVarIntBuffer(ByteBuffer buf, int pos, int limit) throws CorruptRegionEntryException {
+        int val = 0;
+        int shift = 0;
+        int p = pos;
+        while (p < limit) {
+            int b = buf.get(p++) & 0xFF;
+            val |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) {
+                return val;
+            }
+            shift += 7;
+            if (shift >= 35) {
+                throw new CorruptRegionEntryException("CBIT T5: Malformed VarInt (> 5 bytes) in off-heap buffer");
+            }
+        }
+        throw new CorruptRegionEntryException("CBIT T5: Truncated VarInt in off-heap buffer");
+    }
+
+    private static DirectMicroPalette decodePureIdMicroPaletteDirectFromBuffer(
+            ByteBuffer frame,
+            int fOff,
+            int startRel,
+            int limitRel,
+            ParsedHeaderAndDict regionMeta,
+            ScratchArena arena
+    ) throws CorruptRegionEntryException {
+        int pos = fOff + startRel;
+        int limit = fOff + limitRel;
+        int stateCount = readVarIntBuffer(frame, pos, limit);
+        pos += varIntLen(stateCount);
+        if (stateCount < 0 || stateCount > SECTION_VOXELS) {
+            throw new CorruptRegionEntryException("CBIT T5: Invalid pure-ID micro-palette stateCount " + stateCount);
+        }
+        int regionStateCount = regionMeta.canonicalStates.size();
+        int[] localToGlobalState = new int[stateCount];
+        byte[] regionLightV1 = regionMeta.getOrBuildStatePackedLightV1();
+        byte[] stateLightV1 = new byte[stateCount];
+        for (int i = 0; i < stateCount; i++) {
+            int gid = readVarIntBuffer(frame, pos, limit);
+            pos += varIntLen(gid);
+            if (gid < 0 || gid >= regionStateCount) {
+                throw new CorruptRegionEntryException("CBIT T7: Pure-ID micro-palette stateId " + gid + " out of range");
+            }
+            localToGlobalState[i] = gid;
+            stateLightV1[i] = regionLightV1[gid];
+        }
+        int biomeCount = readVarIntBuffer(frame, pos, limit);
+        pos += varIntLen(biomeCount);
+        if (biomeCount < 0 || biomeCount > SECTION_VOXELS) {
+            throw new CorruptRegionEntryException("CBIT T5: Invalid pure-ID micro-palette biomeCount " + biomeCount);
+        }
+        int regionBiomeCount = regionMeta.biomes.size();
+        int[] localToGlobalBiome = new int[biomeCount];
+        for (int i = 0; i < biomeCount; i++) {
+            int bgid = readVarIntBuffer(frame, pos, limit);
+            pos += varIntLen(bgid);
+            if (bgid < 0 || bgid >= regionBiomeCount) {
+                throw new CorruptRegionEntryException("CBIT T7: Pure-ID micro-palette biomeId " + bgid + " out of range");
+            }
+            localToGlobalBiome[i] = bgid;
+        }
+        int tmplCount = readVarIntBuffer(frame, pos, limit);
+        pos += varIntLen(tmplCount);
+        if (tmplCount < 0 || tmplCount > 64) {
+            throw new CorruptRegionEntryException("CBIT T5: Invalid pure-ID biome template count " + tmplCount);
+        }
+        DirectBiomeData[] templates = tmplCount > 0 ? new DirectBiomeData[tmplCount] : new DirectBiomeData[0];
+        DirectBiomeData[] box = new DirectBiomeData[1];
+        for (int t = 0; t < tmplCount; t++) {
+            int bLen = readVarIntBuffer(frame, pos, limit);
+            pos += varIntLen(bLen);
+            pos = decodeDirectBiomePayloadFromBuffer(
+                    frame, pos, limit, bLen, localToGlobalBiome, regionBiomeCount, arena, box);
+            templates[t] = box[0];
+        }
+        return new DirectMicroPalette(localToGlobalState, localToGlobalBiome, templates, stateLightV1);
+    }
+
+    private static int decodeDirectBiomePayloadFromBuffer(
+            ByteBuffer buf,
+            int pos,
+            int limit,
+            int bLen,
+            int[] localToGlobalBiome,
+            int regionBiomeCount,
+            ScratchArena arena,
+            DirectBiomeData[] outBox
+    ) throws CorruptRegionEntryException {
+        int biomeLimit = localToGlobalBiome != null ? localToGlobalBiome.length : regionBiomeCount;
+        if (bLen == BIOME_4096_MARKER) {
+            int rem = limit - pos;
+            if (rem <= 0) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated 4096-cell biome payload");
+            }
+            byte[] tmp = arena.ensureSectionStagingCap(rem);
+            buf.get(pos, tmp, 0, rem);
+            int consumed = decodeBiome4096PayloadToArenaDictIds(tmp, 0, rem, biomeLimit, false, arena);
+            int actualBLen = arena.lastDecodedBiomePaletteLen;
+            int[] bIds = arena.biome4096PaletteDictIds;
+            int[] globalIds = new int[actualBLen];
+            for (int i = 0; i < actualBLen; i++) {
+                int bDictId = bIds[i];
+                globalIds[i] = localToGlobalBiome != null ? localToGlobalBiome[bDictId] : bDictId;
+            }
+            long[] packedLongs = packBiomeLongs(arena.biome4096Cells, actualBLen, BIOME_4096_CELLS);
+            outBox[0] = new DirectBiomeData(globalIds, packedLongs);
+            return pos + consumed;
+        }
+        if (bLen <= 0 || bLen > BIOME_CELLS) {
+            throw new CorruptRegionEntryException("CBIT T7: Invalid biome palette length " + bLen);
+        }
+        if (bLen == 1) {
+            int bDictId = readVarIntBuffer(buf, pos, limit);
+            pos += varIntLen(bDictId);
+            if (bDictId < 0 || bDictId >= biomeLimit) {
+                throw new CorruptRegionEntryException("CBIT T7: Biome dictId " + bDictId + " out of range");
+            }
+            int globalBiomeId = localToGlobalBiome != null ? localToGlobalBiome[bDictId] : bDictId;
+            outBox[0] = new DirectBiomeData(new int[] { globalBiomeId }, null);
+            return pos;
+        }
+        int[] globalIds = new int[bLen];
+        for (int i = 0; i < bLen; i++) {
+            int bDictId = readVarIntBuffer(buf, pos, limit);
+            pos += varIntLen(bDictId);
+            if (bDictId < 0 || bDictId >= biomeLimit) {
+                throw new CorruptRegionEntryException("CBIT T7: Biome dictId " + bDictId + " out of range");
+            }
+            globalIds[i] = localToGlobalBiome != null ? localToGlobalBiome[bDictId] : bDictId;
+        }
+        int runCount = readVarIntBuffer(buf, pos, limit);
+        pos += varIntLen(runCount);
+        int[] cells = arena.biomeCells;
+        int cursor = 0;
+        if (bLen <= 8) {
+            for (int r = 0; r < runCount; r++) {
+                if (pos >= limit) {
+                    throw new CorruptRegionEntryException("CBIT: Truncated 1B biome RLE");
+                }
+                int packed = buf.get(pos++) & 0xFF;
+                int pIdx = (packed >>> 5) & 7;
+                int len = (packed & 0x1F) + 1;
+                if (pIdx >= bLen || cursor + len > BIOME_CELLS) {
+                    throw new CorruptRegionEntryException("CBIT: Biome RLE cursor overflow");
+                }
+                for (int k = 0; k < len; k++) {
+                    int yzx = ((cursor & 3) << 4) | (cursor & 0x0C) | ((cursor >>> 4) & 3);
+                    cells[yzx] = pIdx;
+                    cursor++;
+                }
+            }
+        } else {
+            for (int r = 0; r < runCount; r++) {
+                int pIdx = readVarIntBuffer(buf, pos, limit);
+                pos += varIntLen(pIdx);
+                if (pos >= limit) {
+                    throw new CorruptRegionEntryException("CBIT: Truncated biome RLE");
+                }
+                int len = (buf.get(pos++) & 0xFF) + 1;
+                if (pIdx < 0 || pIdx >= bLen || cursor + len > BIOME_CELLS) {
+                    throw new CorruptRegionEntryException("CBIT: Biome RLE cursor overflow");
+                }
+                for (int k = 0; k < len; k++) {
+                    int yzx = ((cursor & 3) << 4) | (cursor & 0x0C) | ((cursor >>> 4) & 3);
+                    cells[yzx] = pIdx;
+                    cursor++;
+                }
+            }
+        }
+        long[] packedLongs = packBiomeLongs(cells, bLen, BIOME_CELLS);
+        outBox[0] = new DirectBiomeData(globalIds, packedLongs);
+        return pos;
+    }
+
+    /**
+     * Binds a `.lca` Mode A {@code ChunkFrame} directly over an off-heap {@link ByteBuffer} in a
+     * single sequential L1-cache-resident pass with zero heap chunk staging copy
+     * ({@code anvil-api-ADR-007}). Simultaneously verifies inline {@code CBIT T5/T6/T6b/T7},
+     * computes single-pass {@code paletteVoxelCounts}, populates {@code slicesOut[i]} with
+     * zero-copy {@link LcaModeABlockSection.OffHeapModeASlice} views, and resolves
+     * {@code effectivePalMapOut[0]} in one pass.
+     *
+     * <p>Returns {@code null} on non-voxel chunks, patch-tail chunks, legacy v2 local palettes,
+     * v3 escape sections, or Eikonal-compressed light sections so callers fail closed cleanly
+     * ({@code S-004}).
+     */
+    @SuppressWarnings({"java:S1168", "java:S1199"})
+    static LcaDecodedChunkMeta bindChunkMetadataDirectFromBuffer(
+            ParsedHeaderAndDict meta,
+            ByteBuffer slabBuf,
+            int fOff,
+            int frameLen,
+            int chunkDataVersion,
+            long lastUpdateTick,
+            long inhabitedTimeTicks,
+            int statusOrdinal,
+            int chunkFlags,
+            int residualRelStart,
+            int rx,
+            int rz,
+            int[] sectionEntries,
+            int[] sectionRelStarts,
+            int[] dictIdToRuntimeId,
+            LcaModeABlockSection.OffHeapModeASlice[] slicesOut,
+            int[] nonInlineUniformRuntimeIdsOut,
+            int[][] effectivePalMapOut
+    ) throws IOException {
+        if (statusOrdinal == STATUS_ORDINAL_RESIDUAL) {
+            return null;
+        }
+        boolean hasResidualNbt = (chunkFlags & 1) != 0;
+        boolean hasSlabLocalPalette = (chunkFlags & 2) != 0;
+        if (hasSlabLocalPalette && meta.formatVersion < LcaRegionReader.LCA_FORMAT_VERSION_V3) {
+            return null;
+        }
+        int defaultBiomeCode = (chunkFlags >>> 3) & 0x1F;
+        int defaultBiomeDictId = defaultBiomeCode > 0 ? (defaultBiomeCode - 1) : -1;
+        int sectionCount = meta.sectionCount;
+        int sectionDirEnd = 24 + (sectionCount << 1);
+
+        ScratchArena arena = scratch();
+        int residualRelEnd = findResidualRelEnd(sectionRelStarts, sectionCount, residualRelStart, frameLen);
+        if (!parseDirectTailIntoArena(
+                slabBuf, fOff, hasResidualNbt, residualRelStart, residualRelEnd, meta.formatVersion, arena)) {
+            return null;
+        }
+
+        int chunkX = (meta.regionX << 5) + rx;
+        int chunkZ = (meta.regionZ << 5) + rz;
+        String statusName;
+        if (statusOrdinal == 0xFF) {
+            statusName = "minecraft:full";
+        } else if (statusOrdinal != 0xFE) {
+            statusName = decodeStatusOrdinal(statusOrdinal);
+        } else {
+            statusName = "";
+        }
+
+        byte[] tailBuf = arena.tailBufRef;
+        LcaDecodedChunkMeta.ColumnarTicks blockTicks = arena.tailBlockTicksLen > 0
+                ? LcaV3Codec.decodeColumnarTicksDirect(
+                        tailBuf, arena.tailBlockTicksStart,
+                        arena.tailBlockTicksStart + arena.tailBlockTicksLen, chunkX, chunkZ)
+                : null;
+        LcaDecodedChunkMeta.ColumnarTicks fluidTicks = arena.tailFluidTicksLen > 0
+                ? LcaV3Codec.decodeColumnarTicksDirect(
+                        tailBuf, arena.tailFluidTicksStart,
+                        arena.tailFluidTicksStart + arena.tailFluidTicksLen, chunkX, chunkZ)
+                : null;
+        short[][] sparsePostProcessing = arena.tailSparsePpLen > 0
+                ? LcaV3Codec.decodeSparsePostProcessingDirect(
+                        tailBuf, arena.tailSparsePpStart,
+                        arena.tailSparsePpStart + arena.tailSparsePpLen)
+                : null;
+        byte[] dictStructuresPayload = arena.tailDictStructLen > 0
+                ? Arrays.copyOfRange(
+                        tailBuf, arena.tailDictStructStart,
+                        arena.tailDictStructStart + arena.tailDictStructLen)
+                : null;
+        byte[] columnarBlockEntitiesPayload = arena.tailBlockEntitiesLen > 0
+                ? Arrays.copyOfRange(
+                        tailBuf, arena.tailBlockEntitiesStart,
+                        arena.tailBlockEntitiesStart + arena.tailBlockEntitiesLen)
+                : null;
+        byte[] residualNbtBytes = arena.tailNbtSliceLen > 4
+                ? Arrays.copyOfRange(
+                        arena.tailNbtSliceBuf, arena.tailNbtSliceOff,
+                        arena.tailNbtSliceOff + arena.tailNbtSliceLen)
+                : null;
+
+        int totalHm = (arena.tailMbnlLen > 0 ? 1 : 0) + arena.tailSecHmCount;
+        int[] hmCodes = totalHm > 0 ? new int[totalHm] : new int[0];
+        String[] customHmNames = totalHm > 0 ? new String[totalHm] : new String[0];
+        long[][] hmLongs = totalHm > 0 ? new long[totalHm][] : new long[0][];
+        if (totalHm > 0) {
+            decodeDirectHeightmapsFromTail(
+                    tailBuf, arena.tailMbnlStart, arena.tailMbnlLen,
+                    arena.tailSecHmCount, arena.tailSecHmPos, arena.tailSecHmLimit,
+                    hmCodes, customHmNames, hmLongs);
+        }
+
+        int bpFlags = arena.tailBpFlags;
+        int ppCount = arena.tailPpCount;
+        int slVer = arena.tailSlVer;
+        int lowBoundaryFlags = arena.tailLowBoundaryFlags;
+        int highBoundaryFlags = arena.tailHighBoundaryFlags;
+
+        int[] localToGlobalState = null;
+        int[] localToGlobalBiome = null;
+        DirectBiomeData[] biomeTemplates = null;
+        int[] effectivePalMap;
+        if (hasSlabLocalPalette) {
+            int paletteLimitRel = findFirstSectionRelStart(sectionRelStarts, sectionCount, residualRelStart);
+            DirectMicroPalette micro = decodePureIdMicroPaletteDirectFromBuffer(
+                    slabBuf, fOff, sectionDirEnd, paletteLimitRel, meta, arena);
+            localToGlobalState = micro.localToGlobalStateId;
+            localToGlobalBiome = micro.localToGlobalBiomeId;
+            biomeTemplates = micro.biomeTemplates;
+            effectivePalMap = new int[localToGlobalState.length];
+            for (int i = 0; i < localToGlobalState.length; i++) {
+                int gid = localToGlobalState[i];
+                effectivePalMap[i] = (dictIdToRuntimeId != null && gid >= 0 && gid < dictIdToRuntimeId.length)
+                        ? dictIdToRuntimeId[gid]
+                        : gid;
+            }
+        } else {
+            effectivePalMap = dictIdToRuntimeId;
+        }
+        if (effectivePalMapOut != null && effectivePalMapOut.length > 0) {
+            effectivePalMapOut[0] = effectivePalMap;
+        }
+
+        int totalEmittedSections = (lowBoundaryFlags >= 0 ? 1 : 0) + (highBoundaryFlags >= 0 ? 1 : 0);
+        for (int i = 0; i < sectionCount; i++) {
+            if (sectionEntries[i] != 0) {
+                totalEmittedSections++;
+            }
+        }
+        LcaDecodedChunkMeta.DecodedSectionMeta[] sections =
+                new LcaDecodedChunkMeta.DecodedSectionMeta[totalEmittedSections];
+        int secOutIdx = 0;
+        boolean hasStarlightVersion = (bpFlags & 64) != 0;
+
+        if (lowBoundaryFlags >= 0) {
+            sections[secOutIdx++] = decodeDirectBoundarySection(meta.minSectionY - 1, lowBoundaryFlags, hasStarlightVersion);
+        }
+
+        int regionBiomeCount = meta.biomes.size();
+        int regionStateCount = meta.canonicalStates.size();
+        DirectBiomeData defaultBiomeData = (defaultBiomeDictId >= 0 && defaultBiomeDictId < regionBiomeCount)
+                ? new DirectBiomeData(new int[] { defaultBiomeDictId }, null)
+                : null;
+        DirectBiomeData[] biomeBox = new DirectBiomeData[1];
+        int[] endPosOut = new int[1];
+
+        for (int i = 0; i < sectionCount; i++) {
+            int entry16 = sectionEntries[i];
+            if (entry16 == 0) {
+                continue;
+            }
+            int sectionY = meta.minSectionY + i;
+            if ((entry16 & 0x8000) != 0) {
+                sections[secOutIdx++] = buildDirectInlineSectionMeta(
+                        entry16, sectionY, hasSlabLocalPalette, localToGlobalState, regionStateCount,
+                        meta.airStateId, biomeTemplates, defaultBiomeData, hasStarlightVersion);
+            } else {
+                int relStart = sectionRelStarts[i];
+                int relEnd = findSectionRelEnd(sectionRelStarts, i, sectionCount, residualRelStart, frameLen);
+                LcaDecodedChunkMeta.DecodedSectionMeta secMeta = bindDirectSectionMetaFromBuffer(
+                        slabBuf, fOff + relStart, fOff + relEnd, sectionY,
+                        localToGlobalState, regionStateCount, meta.airStateId, effectivePalMap,
+                        localToGlobalBiome, regionBiomeCount, biomeTemplates, defaultBiomeData,
+                        arena, meta.formatVersion, hasStarlightVersion, biomeBox, endPosOut,
+                        slicesOut, nonInlineUniformRuntimeIdsOut, i);
+                if (secMeta == null) {
+                    return null;
+                }
+                sections[secOutIdx++] = secMeta;
+            }
+        }
+
+        if (highBoundaryFlags >= 0) {
+            sections[secOutIdx++] = decodeDirectBoundarySection(
+                    meta.minSectionY + sectionCount, highBoundaryFlags, hasStarlightVersion);
+        }
+
+        return new LcaDecodedChunkMeta(
+                chunkDataVersion,
+                chunkX,
+                chunkZ,
+                meta.minSectionY,
+                statusName,
+                lastUpdateTick,
+                inhabitedTimeTicks,
+                bpFlags,
+                ppCount,
+                slVer,
+                meta.biomes,
+                hmCodes,
+                customHmNames,
+                hmLongs,
+                sections,
+                residualNbtBytes,
+                blockTicks,
+                fluidTicks,
+                sparsePostProcessing,
+                dictStructuresPayload,
+                columnarBlockEntitiesPayload
+        );
+    }
+
+    private static boolean parseDirectTailIntoArena(
+            ByteBuffer slabBuf,
+            int fOff,
+            boolean hasResidualNbt,
+            int residualRelStart,
+            int residualRelEnd,
+            int formatVersion,
+            ScratchArena arena
+    ) throws IOException {
+        arena.tailBpFlags = 0;
+        arena.tailPpCount = 0;
+        arena.tailSlVer = 0;
+        arena.tailLowBoundaryFlags = -1;
+        arena.tailHighBoundaryFlags = -1;
+        arena.tailMbnlStart = 0;
+        arena.tailMbnlLen = 0;
+        arena.tailSecHmCount = 0;
+        arena.tailSecHmPos = 0;
+        arena.tailSecHmLimit = 0;
+        arena.tailBlockTicksStart = 0;
+        arena.tailBlockTicksLen = 0;
+        arena.tailFluidTicksStart = 0;
+        arena.tailFluidTicksLen = 0;
+        arena.tailBlockEntitiesStart = 0;
+        arena.tailBlockEntitiesLen = 0;
+        arena.tailSparsePpStart = 0;
+        arena.tailSparsePpLen = 0;
+        arena.tailDictStructStart = 0;
+        arena.tailDictStructLen = 0;
+        arena.tailBufRef = null;
+        arena.tailNbtSliceBuf = null;
+        arena.tailNbtSliceOff = 0;
+        arena.tailNbtSliceLen = 0;
+
+        if (!hasResidualNbt) {
+            return true;
+        }
+        int tailLen = residualRelEnd - residualRelStart;
+        if (tailLen < 2) {
+            return true;
+        }
+        byte[] tailBuf = arena.ensureSectionStagingCap(tailLen);
+        slabBuf.get(fOff + residualRelStart, tailBuf, 0, tailLen);
+        arena.tailBufRef = tailBuf;
+
+        int pos = 0;
+        int bpFlags = readUint16BE(tailBuf, pos);
+        if ((bpFlags & BP_FLAG_HAS_CHUNK_PATCH_TAIL) != 0 || (bpFlags & 2048) != 0) {
+            return false;
+        }
+        arena.tailBpFlags = bpFlags;
+        pos += 2;
+
+        if ((bpFlags & 8192) != 0) {
+            int mbnlLen = readVarInt(tailBuf, pos, tailLen);
+            pos += varIntLen(mbnlLen);
+            if (mbnlLen < 0 || (long) pos + mbnlLen > tailLen) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated MOTION_BLOCKING_NO_LEAVES prefix");
+            }
+            arena.tailMbnlStart = pos;
+            arena.tailMbnlLen = mbnlLen;
+            pos += mbnlLen;
+        }
+        if ((bpFlags & 32) != 0 && pos < tailLen) {
+            arena.tailPpCount = tailBuf[pos++] & 0xFF;
+        }
+        if ((bpFlags & 64) != 0 && pos < tailLen) {
+            int slVer = readVarInt(tailBuf, pos, tailLen);
+            pos += varIntLen(slVer);
+            arena.tailSlVer = slVer;
+        }
+        if ((bpFlags & 128) != 0 && pos < tailLen) {
+            arena.tailLowBoundaryFlags = tailBuf[pos++] & 0xFF;
+        }
+        if ((bpFlags & 256) != 0 && pos < tailLen) {
+            arena.tailHighBoundaryFlags = tailBuf[pos++] & 0xFF;
+        }
+        if ((bpFlags & 512) != 0 && pos < tailLen) {
+            pos = skipSecondaryHeightmaps(tailBuf, pos, tailLen, arena);
+        }
+        if ((bpFlags & LcaV3Codec.BP_FLAG_HAS_EXTENDED_FLAGS) != 0) {
+            pos = parseDirectExtendedFlagsIntoArena(tailBuf, pos, tailLen, bpFlags, formatVersion, arena);
+        }
+        if ((bpFlags & 1024) != 0 && pos < tailLen) {
+            return parseDirectResidualNbtSliceIntoArena(tailBuf, pos, tailLen, bpFlags, arena);
+        }
+        return true;
+    }
+
+    private static int skipSecondaryHeightmaps(byte[] tailBuf, int pos, int tailLimit, ScratchArena arena)
+            throws CorruptRegionEntryException {
+        int secHmCount = tailBuf[pos++] & 0xFF;
+        arena.tailSecHmCount = secHmCount;
+        arena.tailSecHmPos = pos;
+        arena.tailSecHmLimit = tailLimit;
+        for (int h = 0; h < secHmCount; h++) {
+            if (pos >= tailLimit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated secondary heightmap header");
+            }
+            int code = tailBuf[pos++] & 0xFF;
+            if (code >= STANDARD_HEIGHTMAP_NAMES.length) {
+                int kLen = readVarInt(tailBuf, pos, tailLimit);
+                int kVarLen = varIntLen(kLen);
+                if (kLen < 0 || (long) pos + kVarLen + kLen > tailLimit) {
+                    throw new CorruptRegionEntryException("CBIT T5: Truncated secondary heightmap key");
+                }
+                pos += kVarLen + kLen;
+            }
+            int payLen = readVarInt(tailBuf, pos, tailLimit);
+            int pVarLen = varIntLen(payLen);
+            if (payLen < 0 || (long) pos + pVarLen + payLen > tailLimit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated secondary heightmap payload");
+            }
+            pos += pVarLen + payLen;
+        }
+        return pos;
+    }
+
+    private static int parseDirectExtendedFlagsIntoArena(
+            byte[] tailBuf, int pos, int tailLimit, int bpFlags, int formatVersion, ScratchArena arena
+    ) throws CorruptRegionEntryException {
+        if (pos >= tailLimit) {
+            throw new CorruptRegionEntryException("CBIT T5: Truncated v3 extended flags");
+        }
+        int extFlags = readVarInt(tailBuf, pos, tailLimit);
+        pos += varIntLen(extFlags);
+        LcaV3Codec.validateExtFlags(bpFlags, extFlags, formatVersion);
+        if ((extFlags & LcaV3Codec.EXT_FLAG_COLUMNAR_BLOCK_TICKS) != 0) {
+            int bLen = readVarInt(tailBuf, pos, tailLimit);
+            pos += varIntLen(bLen);
+            if (bLen < 1 || (long) pos + bLen > tailLimit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated v3 columnar block_ticks");
+            }
+            arena.tailBlockTicksStart = pos;
+            arena.tailBlockTicksLen = bLen;
+            pos += bLen;
+        }
+        if ((extFlags & LcaV3Codec.EXT_FLAG_COLUMNAR_FLUID_TICKS) != 0) {
+            int fLen = readVarInt(tailBuf, pos, tailLimit);
+            pos += varIntLen(fLen);
+            if (fLen < 1 || (long) pos + fLen > tailLimit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated v3 columnar fluid_ticks");
+            }
+            arena.tailFluidTicksStart = pos;
+            arena.tailFluidTicksLen = fLen;
+            pos += fLen;
+        }
+        if ((extFlags & LcaV3Codec.EXT_FLAG_COLUMNAR_BLOCK_ENTITIES) != 0) {
+            int beLen = readVarInt(tailBuf, pos, tailLimit);
+            pos += varIntLen(beLen);
+            if (beLen < 1 || (long) pos + beLen > tailLimit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated v3 columnar block_entities");
+            }
+            arena.tailBlockEntitiesStart = pos;
+            arena.tailBlockEntitiesLen = beLen;
+            pos += beLen;
+        }
+        if ((extFlags & LcaV3Codec.EXT_FLAG_SPARSE_POST_PROCESSING) != 0) {
+            int ppLen = readVarInt(tailBuf, pos, tailLimit);
+            pos += varIntLen(ppLen);
+            if (ppLen < 1 || (long) pos + ppLen > tailLimit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated v3 sparse PostProcessing");
+            }
+            arena.tailSparsePpStart = pos;
+            arena.tailSparsePpLen = ppLen;
+            pos += ppLen;
+        }
+        if ((extFlags & LcaV3Codec.EXT_FLAG_DICT_STRUCTURES) != 0) {
+            int stLen = readVarInt(tailBuf, pos, tailLimit);
+            pos += varIntLen(stLen);
+            if (stLen < 1 || (long) pos + stLen > tailLimit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated v3 dict structures");
+            }
+            arena.tailDictStructStart = pos;
+            arena.tailDictStructLen = stLen;
+            pos += stLen;
+        }
+        return pos;
+    }
+
+    private static boolean parseDirectResidualNbtSliceIntoArena(
+            byte[] tailBuf, int pos, int tailLimit, int bpFlags, ScratchArena arena
+    ) throws IOException {
+        byte[] nbtSliceBuf;
+        int nbtSliceOff;
+        int nbtSliceLen;
+        if ((bpFlags & 4096) != 0) {
+            try (java.util.zip.InflaterInputStream iis =
+                    new java.util.zip.InflaterInputStream(
+                            new java.io.ByteArrayInputStream(tailBuf, pos, tailLimit - pos))) {
+                nbtSliceBuf = iis.readAllBytes();
+                nbtSliceOff = 0;
+                nbtSliceLen = nbtSliceBuf.length;
+            }
+        } else {
+            nbtSliceBuf = tailBuf;
+            nbtSliceOff = pos;
+            nbtSliceLen = tailLimit - pos;
+        }
+        if (nbtSliceLen < 4
+                || nbtSliceBuf[nbtSliceOff] != Nbt.TAG_COMPOUND
+                || nbtSliceBuf[nbtSliceOff + 1] != 0
+                || nbtSliceBuf[nbtSliceOff + 2] != 0
+                || nbtSliceBuf[nbtSliceOff + nbtSliceLen - 1] != Nbt.TAG_END) {
+            return false;
+        }
+        if (containsSubArray(nbtSliceBuf, nbtSliceOff + 3, nbtSliceLen - 4, LCA_BOUNDARY_MARKER_UTF8)
+                || containsSubArray(
+                        nbtSliceBuf, nbtSliceOff + 3, nbtSliceLen - 4, LCA_SECTION_EXTRAS_MARKER_UTF8)) {
+            return false;
+        }
+        arena.tailNbtSliceBuf = nbtSliceBuf;
+        arena.tailNbtSliceOff = nbtSliceOff;
+        arena.tailNbtSliceLen = nbtSliceLen;
+        return true;
+    }
+
+    private static void decodeDirectHeightmapsFromTail(
+            byte[] tailBuf,
+            int mbnlStart,
+            int mbnlLen,
+            int secHmCount,
+            int secHmPos,
+            int secHmLimit,
+            int[] hmCodes,
+            String[] customHmNames,
+            long[][] hmLongs
+    ) throws CorruptRegionEntryException {
+        int hmIdx = 0;
+        if (mbnlLen > 0) {
+            hmCodes[hmIdx] = 5;
+            hmLongs[hmIdx] = decodeDeltaHeightmapLongs(tailBuf, mbnlStart, mbnlLen);
+            hmIdx++;
+        }
+        if (secHmCount > 0) {
+            int pos = secHmPos;
+            for (int h = 0; h < secHmCount; h++) {
+                int code = tailBuf[pos++] & 0xFF;
+                hmCodes[hmIdx] = code;
+                if (code >= STANDARD_HEIGHTMAP_NAMES.length) {
+                    int kLen = readVarInt(tailBuf, pos, secHmLimit);
+                    pos += varIntLen(kLen);
+                    customHmNames[hmIdx] = new String(tailBuf, pos, kLen, StandardCharsets.UTF_8);
+                    pos += kLen;
+                }
+                int payLen = readVarInt(tailBuf, pos, secHmLimit);
+                pos += varIntLen(payLen);
+                long[] longs;
+                if (payLen == 2 && (tailBuf[pos] & 0xFF) == 0xFE && hmIdx > 0) {
+                    int refIdx = Math.min(tailBuf[pos + 1] & 0xFF, hmIdx - 1);
+                    longs = hmLongs[refIdx];
+                } else if (payLen >= 3 && (tailBuf[pos] & 0xFF) == 0xFD && hmIdx > 0) {
+                    int refIdx = Math.min(tailBuf[pos + 1] & 0xFF, hmIdx - 1);
+                    longs = decodeCrossDeltaHeightmapLongs(hmLongs[refIdx], tailBuf, pos + 2, payLen - 2);
+                } else {
+                    longs = decodeDeltaHeightmapLongs(tailBuf, pos, payLen);
+                }
+                pos += payLen;
+                hmLongs[hmIdx] = longs;
+                hmIdx++;
+            }
+        }
+    }
+
+    private static LcaDecodedChunkMeta.DecodedSectionMeta buildDirectInlineSectionMeta(
+            int entry16,
+            int sectionY,
+            boolean hasSlabLocalPalette,
+            int[] localToGlobalState,
+            int regionStateCount,
+            int airStateId,
+            DirectBiomeData[] biomeTemplates,
+            DirectBiomeData defaultBiomeData,
+            boolean hasStarlightVersion
+    ) throws CorruptRegionEntryException {
+        int skyLight2 = (entry16 >>> 13) & 3;
+        int localOrGlobalId = hasSlabLocalPalette ? (entry16 & 0x07FF) : (entry16 & 0x1FFF);
+        int stateLimit = localToGlobalState != null ? localToGlobalState.length : regionStateCount;
+        if (localOrGlobalId < 0 || localOrGlobalId >= stateLimit) {
+            throw new CorruptRegionEntryException("CBIT T7: Inline globalDictId " + localOrGlobalId
+                    + " >= stateCount " + stateLimit);
+        }
+        int globalStateId = localToGlobalState != null ? localToGlobalState[localOrGlobalId] : localOrGlobalId;
+        DirectBiomeData bm = null;
+        if (hasSlabLocalPalette && biomeTemplates != null && biomeTemplates.length > 0) {
+            int biomeTmplIdx = (entry16 >>> 11) & 3;
+            if (biomeTmplIdx < biomeTemplates.length) {
+                bm = biomeTemplates[biomeTmplIdx];
+            }
+        } else {
+            bm = defaultBiomeData;
+        }
+        boolean starlightZeroEligible = hasStarlightVersion && globalStateId != airStateId;
+        byte skyKind = LcaDecodedChunkMeta.LIGHT_ABSENT;
+        int skyState = -1;
+        if (skyLight2 == 0b01 || skyLight2 == 0b10) {
+            skyKind = LcaDecodedChunkMeta.LIGHT_FULL_15;
+            skyState = hasStarlightVersion ? 2 : -1;
+        } else if (starlightZeroEligible) {
+            skyKind = LcaDecodedChunkMeta.LIGHT_UNINIT_ZERO;
+            skyState = 1;
+        }
+        byte blkKind = LcaDecodedChunkMeta.LIGHT_ABSENT;
+        int blkState = -1;
+        if (skyLight2 == 0b10 || skyLight2 == 0b11) {
+            blkKind = LcaDecodedChunkMeta.LIGHT_FULL_15;
+            blkState = hasStarlightVersion ? 2 : -1;
+        } else if (starlightZeroEligible) {
+            blkKind = LcaDecodedChunkMeta.LIGHT_UNINIT_ZERO;
+            blkState = 1;
+        }
+        return new LcaDecodedChunkMeta.DecodedSectionMeta(
+                sectionY,
+                bm != null ? bm.globalDictIds : null,
+                bm != null ? bm.packedLongs : null,
+                skyKind, null, skyState,
+                blkKind, null, blkState
+        );
+    }
+
+    @SuppressWarnings("java:S1168")
+    private static LcaDecodedChunkMeta.DecodedSectionMeta bindDirectSectionMetaFromBuffer(
+            ByteBuffer buf,
+            int offset,
+            int limit,
+            int sectionY,
+            int[] localToGlobalState,
+            int regionStateCount,
+            int airStateId,
+            int[] effectivePalMap,
+            int[] localToGlobalBiome,
+            int regionBiomeCount,
+            DirectBiomeData[] biomeTemplates,
+            DirectBiomeData defaultBiomeData,
+            ScratchArena arena,
+            int formatVersion,
+            boolean hasStarlightVersion,
+            DirectBiomeData[] biomeBox,
+            int[] endPosOut,
+            LcaModeABlockSection.OffHeapModeASlice[] slicesOut,
+            int[] nonInlineUniformRuntimeIdsOut,
+            int sectionIndex
+    ) throws CorruptRegionEntryException {
+        if (offset + 2 > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: SectionFrame truncated at offset " + offset);
+        }
+        int pos = offset;
+        int sectionHeader = buf.get(pos++) & 0xFF;
+        int curveId = (sectionHeader >>> 6) & 3;
+        int blockMode = (sectionHeader >>> 4) & 3;
+        int skyMode = (sectionHeader >>> 2) & 3;
+        int blkMode = sectionHeader & 3;
+
+        long octreeMask64;
+        if (blockMode == BLOCK_MODE_UNIFORM) {
+            octreeMask64 = 0L;
+        } else if (blockMode == BLOCK_MODE_DELTA_ROARING_FULL_MASK) {
+            octreeMask64 = -1L;
+        } else {
+            if (pos + 8 > limit) {
+                throw new CorruptRegionEntryException(
+                        "CBIT T5: SectionFrame truncated reading octreeOccupancyMask64 at " + offset);
+            }
+            octreeMask64 = readLongBEBuffer(buf, pos);
+            pos += 8;
+        }
+
+        int paletteLen = readVarIntBuffer(buf, pos, limit);
+        pos += varIntLen(paletteLen);
+        if (paletteLen == 0) {
+            // v3 secExtFlags escape (e.g. SEC_EXT_GRAY_BITPLANES) fails closed to full decode path.
+            return null;
+        }
+        if (paletteLen < 1 || paletteLen > SECTION_VOXELS) {
+            throw new CorruptRegionEntryException("CBIT T7: Invalid section paletteLen " + paletteLen);
+        }
+
+        int stateLimit = localToGlobalState != null ? localToGlobalState.length : regionStateCount;
+        int firstDiskId = -1;
+        int[] mappedIds = (blockMode != BLOCK_MODE_UNIFORM && paletteLen >= 2 && effectivePalMap != null)
+                ? new int[paletteLen]
+                : null;
+        for (int i = 0; i < paletteLen; i++) {
+            int diskId = readVarIntBuffer(buf, pos, limit);
+            pos += varIntLen(diskId);
+            if (diskId < 0 || diskId >= stateLimit) {
+                throw new CorruptRegionEntryException("CBIT T7: Section dictId " + diskId + " >= " + stateLimit);
+            }
+            if (i == 0) {
+                firstDiskId = diskId;
+            }
+            if (mappedIds != null) {
+                if (diskId >= effectivePalMap.length) {
+                    throw new CorruptRegionEntryException(
+                            "CBIT T7: Section diskId " + diskId + " >= " + effectivePalMap.length);
+                }
+                int runtimeId = effectivePalMap[diskId];
+                if (runtimeId < 0 || runtimeId > LcaSectionBacking.MAX_STATE_ID_19) {
+                    throw new CorruptRegionEntryException("CBIT T7: Invalid mapped runtimeId " + runtimeId);
+                }
+                mappedIds[i] = runtimeId;
+            }
+        }
+
+        if (blockMode != BLOCK_MODE_UNIFORM && paletteLen >= 2) {
+            if (mappedIds == null) {
+                return null;
+            }
+            LcaModeABlockSection.OffHeapModeASlice slice = LcaModeABlockSection.validateAndSlicePayloadFromBuffer(
+                    buf, pos, limit, curveId, blockMode, octreeMask64, mappedIds, endPosOut);
+            if (slicesOut != null) {
+                slicesOut[sectionIndex] = slice;
+            }
+            pos = endPosOut[0];
+        } else if (nonInlineUniformRuntimeIdsOut != null && firstDiskId >= 0) {
+            int uniformRuntimeId = (effectivePalMap != null && firstDiskId < effectivePalMap.length)
+                    ? effectivePalMap[firstDiskId]
+                    : firstDiskId;
+            nonInlineUniformRuntimeIdsOut[sectionIndex] = uniformRuntimeId;
+        }
+
+        DirectBiomeData bm = defaultBiomeData;
+        if (pos < limit) {
+            int firstByte = buf.get(pos) & 0xFF;
+            if ((firstByte & 0x80) != 0) {
+                pos++;
+                int tmplIdx = firstByte & 0x7F;
+                if (biomeTemplates == null || tmplIdx >= biomeTemplates.length) {
+                    throw new CorruptRegionEntryException("CBIT T7: Biome template index " + tmplIdx + " out of bounds");
+                }
+                bm = biomeTemplates[tmplIdx];
+            } else {
+                int bLen = readVarIntBuffer(buf, pos, limit);
+                pos += varIntLen(bLen);
+                if (bLen > 0) {
+                    pos = decodeDirectBiomePayloadFromBuffer(
+                            buf, pos, limit, bLen, localToGlobalBiome, regionBiomeCount, arena, biomeBox);
+                    bm = biomeBox[0];
+                }
+            }
+        }
+
+        int constNibbles = 0;
+        if (skyMode == LIGHT_MODE_CONST || blkMode == LIGHT_MODE_CONST) {
+            if (pos >= limit) {
+                throw new CorruptRegionEntryException("CBIT: Truncated const light byte in SectionFrame");
+            }
+            constNibbles = buf.get(pos++) & 0xFF;
+        }
+        int firstGlobalStateId = localToGlobalState != null ? localToGlobalState[firstDiskId] : firstDiskId;
+        boolean sectionOnlyAir = paletteLen == 1 && firstGlobalStateId == airStateId;
+
+        int nextPos = decodeDirectLightChannelFromBuffer(
+                buf, pos, limit, skyMode, constNibbles & 0x0F, formatVersion,
+                hasStarlightVersion, sectionOnlyAir, CURVE_TO_YZX[CURVE_Y_H2], arena);
+        if (nextPos < 0) {
+            return null;
+        }
+        pos = nextPos;
+        byte skyKind = arena.lightOutKind;
+        byte[] skyBytes = arena.lightOutBytes;
+        int skyState = arena.lightOutState;
+
+        if (decodeDirectLightChannelFromBuffer(
+                buf, pos, limit, blkMode, (constNibbles >>> 4) & 0x0F, formatVersion,
+                hasStarlightVersion, sectionOnlyAir, CURVE_TO_YZX[CURVE_H3], arena) < 0) {
+            return null;
+        }
+        byte blkKind = arena.lightOutKind;
+        byte[] blkBytes = arena.lightOutBytes;
+        int blkState = arena.lightOutState;
+
+        return new LcaDecodedChunkMeta.DecodedSectionMeta(
+                sectionY,
+                bm != null ? bm.globalDictIds : null,
+                bm != null ? bm.packedLongs : null,
+                skyKind, skyBytes, skyState,
+                blkKind, blkBytes, blkState
+        );
+    }
+
+    private static int decodeDirectLightChannelFromBuffer(
+            ByteBuffer buf,
+            int pos,
+            int limit,
+            int lightMode,
+            int constVal,
+            int formatVersion,
+            boolean hasStarlightVersion,
+            boolean sectionOnlyAir,
+            int[] grayCurveToYzx,
+            ScratchArena arena
+    ) throws CorruptRegionEntryException {
+        arena.lightOutKind = LcaDecodedChunkMeta.LIGHT_ABSENT;
+        arena.lightOutBytes = null;
+        arena.lightOutState = -1;
+        if (lightMode == LIGHT_MODE_ABSENT) {
+            if (hasStarlightVersion && !sectionOnlyAir) {
+                arena.lightOutKind = LcaDecodedChunkMeta.LIGHT_UNINIT_ZERO;
+                arena.lightOutState = 1;
+            }
+            return pos;
+        }
+        if (lightMode == LIGHT_MODE_CONST) {
+            if (constVal == 0 && hasStarlightVersion) {
+                arena.lightOutKind = LcaDecodedChunkMeta.LIGHT_UNINIT_ZERO;
+                arena.lightOutState = 1;
+            } else if (constVal == 15) {
+                arena.lightOutKind = LcaDecodedChunkMeta.LIGHT_FULL_15;
+                arena.lightOutState = hasStarlightVersion ? 2 : -1;
+            } else {
+                arena.lightOutKind = LcaDecodedChunkMeta.LIGHT_ARRAY;
+                byte[] out = new byte[2048];
+                Arrays.fill(out, (byte) ((constVal << 4) | constVal));
+                arena.lightOutBytes = out;
+                arena.lightOutState = hasStarlightVersion ? 2 : -1;
+            }
+            return pos;
+        }
+        if (lightMode == LIGHT_MODE_GRAY_PLANES) {
+            if (formatVersion >= LcaRegionReader.LCA_FORMAT_VERSION_V3
+                    && pos < limit
+                    && (buf.get(pos) & LcaV3Codec.SENTINEL_MODE_MASK) == LcaV3Codec.SENTINEL_MODE_EIKONAL) {
+                return -1;
+            }
+            int rem = limit - pos;
+            if (rem <= 0) {
+                throw new CorruptRegionEntryException("CBIT: Truncated Gray-plane light channel");
+            }
+            byte[] lightTmp = arena.ensureSectionStagingCap(rem);
+            buf.get(pos, lightTmp, 0, rem);
+            byte[] out = new byte[2048];
+            int consumed = decodeGrayPlanesDirectToPacked2048(lightTmp, 0, rem, grayCurveToYzx, out, 0);
+            arena.lightOutKind = LcaDecodedChunkMeta.LIGHT_ARRAY;
+            arena.lightOutBytes = out;
+            arena.lightOutState = hasStarlightVersion ? 2 : -1;
+            return pos + consumed;
+        }
+        if (pos + 2048L > limit) {
+            throw new CorruptRegionEntryException("CBIT: Truncated raw light channel");
+        }
+        byte[] out = new byte[2048];
+        buf.get(pos, out, 0, 2048);
+        arena.lightOutKind = LcaDecodedChunkMeta.LIGHT_ARRAY;
+        arena.lightOutBytes = out;
+        arena.lightOutState = hasStarlightVersion ? 2 : -1;
+        return pos + 2048;
     }
 }

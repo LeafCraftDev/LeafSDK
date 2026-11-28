@@ -211,16 +211,6 @@ Entries in the *Open* section are ordered by **priority** (highest first): runti
 - **Impact:** Running `scripts/tests/test_build_front_pages.py` fails 1 of 57 tests on that outdated negative assertion while `build_front_pages.py --all` passes cleanly.
 - **Suggested next step:** Update `test_adr126_release_workflows_and_support_bot_manifest` in `scripts/tests/test_build_front_pages.py` to expect `leafsleuth:` alongside the other published products.
 
-### 2026-11-25 - `SetupSession` (`:rtp-core`) missing `@governedBy` / `TRACEABILITY.md` entry blocks scoped `ast audit`
-
-- **Severity:** Low
-- **Status:** Open
-- **Discovered during:** PR #63 SonarCloud cleanup verification (`python3 scripts/agent-gate.py --finalize --scoped :anvil-api :rtp-core :effects-api`)
-- **Location:** `resource/LeafRTP/rtp-core/src/main/java/io/github/dailystruggle/rtp/common/commands/setup/SetupSession.java`
-- **Symptom / hypothesis:** `SetupSession` has `fan_in=13` and class Javadoc (`javadoc=True`), but lacks an `@governedBy` Javadoc tag or `TRACEABILITY.md` reference, failing `python3 scripts/repo_ast.py --no-auto-sync audit --check --target :rtp-core` (`High-Fan-In Tier 1/2 Classes Missing Gov(c)`).
-- **Impact:** `python3 scripts/agent-gate.py --finalize --scoped :rtp-core` exits `1` at the `ast audit` stage before reaching `spotlessApply` and Gradle `:rtp-core:check`.
-- **Suggested next step:** Add the governing `@governedBy` tag (and `@trace` / `TRACEABILITY.md` link if applicable) to `SetupSession` per Rule D-010 / `ADR-115`.
-
 <!-- Append new entries above this comment, ordered by priority (highest severity first). Resolved entries are deleted, not archived. -->
 
 

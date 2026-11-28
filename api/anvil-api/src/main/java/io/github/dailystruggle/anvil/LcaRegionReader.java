@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
  *
  * @governedBy anvil-api-ADR-003
  * @governedBy anvil-api-ADR-002
+ * @governedBy anvil-api-ADR-007
  * @governedBy leafanvil-ADR-005
  * @governedBy leafanvil-ADR-006
  * @governedBy ADR-016
@@ -1001,6 +1002,48 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         int maxRelPos = -1;
         for (int i = 0; i < sectionCount; i++) {
             int entry16 = LcaSectionCodec.readUint16BE(frame, fOff + 24 + (i << 1));
+            entriesOut[i] = entry16;
+            if (entry16 != 0 && (entry16 & 0x8000) == 0) {
+                int relPos = sectionDirEnd + ((entry16 - 1) << unitShift);
+                if (relPos < sectionDirEnd || relPos >= frameLen || (hasResidualNbt && relPos == residualRelStart)) {
+                    throw new CorruptRegionEntryException("CBIT T5: sectionOffsets[" + i + "] out of bounds: " + relPos);
+                }
+                if (relPos <= maxRelPos) {
+                    for (int k = 0; k < i; k++) {
+                        if (relStarts[k] == relPos) {
+                            throw new CorruptRegionEntryException("CBIT T5: Duplicate non-uniform sectionOffsets[] at " + i);
+                        }
+                    }
+                } else {
+                    maxRelPos = relPos;
+                }
+                relStarts[i] = relPos;
+            } else {
+                relStarts[i] = -1;
+            }
+        }
+        return relStarts;
+    }
+
+    static int[] computeSectionRelStartsFromBuffer(
+            ByteBuffer frame,
+            int fOff,
+            int frameLen,
+            int sectionCount,
+            int sectionDirEnd,
+            int residualRelStart,
+            boolean scale4B,
+            int[] entriesOut,
+            int[] relStarts
+    ) throws CorruptRegionEntryException {
+        if (sectionDirEnd > residualRelStart || residualRelStart > frameLen) {
+            throw new CorruptRegionEntryException("CBIT T5: sectionOffsets/residualNbtRelOffset out of bounds");
+        }
+        boolean hasResidualNbt = (frame.get(fOff + 21) & 1) != 0;
+        int unitShift = scale4B ? 2 : 0;
+        int maxRelPos = -1;
+        for (int i = 0; i < sectionCount; i++) {
+            int entry16 = LcaSectionCodec.readUint16BEBuffer(frame, fOff + 24 + (i << 1));
             entriesOut[i] = entry16;
             if (entry16 != 0 && (entry16 & 0x8000) == 0) {
                 int relPos = sectionDirEnd + ((entry16 - 1) << unitShift);
@@ -3233,6 +3276,483 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         int[] dictIdToRuntimeId = header.resolveDictIdToRuntimeId(dict, runtimeStateLookup);
         return new DeferredChunkSlab(
                 rx, rz, ptrByteOffset, ptr, codec1, generation8, rawSlab, dict, dictIdToRuntimeId);
+    }
+
+    /**
+     * Zero-copy off-heap Mode A chunk view referencing an immutable direct off-heap {@link ByteBuffer}
+     * (either a read-ahead region slab or a single-chunk direct buffer) (`anvil-api-ADR-007`,
+     * `REQ-RTP-S-005`).
+     *
+     * <p>The I/O thread constructs this view in $O(1)$ without copying the chunk payload or decoding
+     * metadata; worker threads call {@link #decode()} once to parse the section directory, effective
+     * runtime palette map, and {@link LcaDecodedChunkMeta} using thread-local scratch, then slice
+     * every non-uniform Mode A section directly out of {@code slabBuf} with zero heap {@code byte[]}
+     * copies.</p>
+     */
+    public static final class DirectOffHeapChunkView {
+        private final ByteBuffer slabBuf;
+        private final int chunkOffset;
+        private final int chunkLength;
+        private final int rx;
+        private final int rz;
+        private final LcaSectionCodec.ParsedHeaderAndDict dict;
+        private final int[] dictIdToRuntimeId;
+        private final java.util.function.Function<String, Integer> runtimeStateLookup;
+
+        private volatile boolean decoded;
+        private int dataVersion;
+        private int chunkFlags;
+        private int residualNbtRelOffset;
+        private int residualRelStart;
+        private static final java.util.concurrent.atomic.AtomicLong HEAP_CHUNK_STAGING_COPIES =
+                new java.util.concurrent.atomic.AtomicLong();
+
+        private int[] sectionEntries;
+        private int[] sectionRelStarts;
+        private int[] palMap;
+        private LcaDecodedChunkMeta directMeta;
+        private LcaModeABlockSection.OffHeapModeASlice[] preboundSlices;
+        private int[] nonInlineUniformRuntimeIds;
+
+        DirectOffHeapChunkView(
+                ByteBuffer slabBuf,
+                int chunkOffset,
+                int chunkLength,
+                int rx,
+                int rz,
+                LcaSectionCodec.ParsedHeaderAndDict dict,
+                int[] dictIdToRuntimeId,
+                java.util.function.Function<String, Integer> runtimeStateLookup
+        ) {
+            this.slabBuf = slabBuf;
+            this.chunkOffset = chunkOffset;
+            this.chunkLength = chunkLength;
+            this.rx = rx;
+            this.rz = rz;
+            this.dict = dict;
+            this.dictIdToRuntimeId = dictIdToRuntimeId;
+            this.runtimeStateLookup = runtimeStateLookup;
+        }
+
+        /**
+         * Returns the cumulative count of legacy full-chunk heap copies performed via
+         * {@link #materializeSnapshot()}; stays {@code 0} on the direct off-heap {@link #bind()}
+         * path (`anvil-api-ADR-007`).
+         */
+        public static long totalHeapChunkStagingCopies() {
+            return HEAP_CHUNK_STAGING_COPIES.get();
+        }
+
+        /**
+         * Binds chunk metadata, section directory offsets, inline {@code CBIT T5/T6/T6b}
+         * verification, single-pass {@code paletteVoxelCounts}, and zero-copy
+         * {@link LcaModeABlockSection.OffHeapModeASlice} views directly over the off-heap
+         * {@link ByteBuffer} in one L1-cache-resident pass with zero heap chunk staging copy
+         * (`anvil-api-ADR-007`).
+         */
+        public DirectOffHeapChunkView bind() throws IOException {
+            if (decoded) {
+                return this;
+            }
+            synchronized (this) {
+                if (decoded) {
+                    return this;
+                }
+                int sectionCount = dict.sectionCount;
+                int sectionDirEnd = 24 + (sectionCount << 1);
+                if (chunkLength < sectionDirEnd) {
+                    throw new CorruptRegionEntryException(
+                            "CBIT T5: Off-heap ChunkFrame too short (" + chunkLength + " < " + sectionDirEnd + ")");
+                }
+
+                int rawDvWord = LcaSectionCodec.readIntBEBuffer(slabBuf, chunkOffset);
+                int dv = decodeAndVerifySelfDescribingChunkHeader(rawDvWord, rx, rz);
+                long lastUpdateTick = LcaSectionCodec.readLongBEBuffer(slabBuf, chunkOffset + 4);
+                long inhabitedTimeTicks = LcaSectionCodec.readLongBEBuffer(slabBuf, chunkOffset + 12);
+                int statusOrdinal = slabBuf.get(chunkOffset + 20) & 0xFF;
+                int flags = slabBuf.get(chunkOffset + 21) & 0xFF;
+                int resRelOff = LcaSectionCodec.readUint16BEBuffer(slabBuf, chunkOffset + 22);
+                boolean hasRes = (flags & 1) != 0;
+                boolean scale4B = (flags & 4) != 0;
+                int resStart = hasRes
+                        ? Math.min(chunkLength, sectionDirEnd + (resRelOff << (scale4B ? 2 : 0)))
+                        : chunkLength;
+
+                int[] entries = new int[sectionCount];
+                int[] relStarts = computeSectionRelStartsFromBuffer(
+                        slabBuf, chunkOffset, chunkLength, sectionCount, sectionDirEnd, resStart, scale4B,
+                        entries, new int[sectionCount]);
+
+                LcaModeABlockSection.OffHeapModeASlice[] slices =
+                        new LcaModeABlockSection.OffHeapModeASlice[sectionCount];
+                int[] nonInlineUniforms = new int[sectionCount];
+                java.util.Arrays.fill(nonInlineUniforms, -1);
+                int[][] effectivePalBox = new int[1][];
+                LcaDecodedChunkMeta meta;
+                try {
+                    meta = LcaSectionCodec.bindChunkMetadataDirectFromBuffer(
+                            dict, slabBuf, chunkOffset, chunkLength, dv, lastUpdateTick, inhabitedTimeTicks,
+                            statusOrdinal, flags, resStart, rx, rz, entries, relStarts,
+                            dictIdToRuntimeId, slices, nonInlineUniforms, effectivePalBox);
+                } catch (CorruptRegionEntryException ex) {
+                    throw ex;
+                } catch (RuntimeException ex) {
+                    CorruptRegionEntryException corrupt = new CorruptRegionEntryException(
+                            "CBIT T5: Direct off-heap chunk metadata bind failed: " + ex.getMessage());
+                    corrupt.initCause(ex);
+                    throw corrupt;
+                }
+
+                this.dataVersion = dv;
+                this.chunkFlags = flags;
+                this.residualNbtRelOffset = resRelOff;
+                this.residualRelStart = resStart;
+                this.sectionEntries = entries;
+                this.sectionRelStarts = relStarts;
+                this.palMap = effectivePalBox[0];
+                this.preboundSlices = slices;
+                this.nonInlineUniformRuntimeIds = nonInlineUniforms;
+                this.directMeta = meta;
+                this.decoded = true;
+                return this;
+            }
+        }
+
+        /**
+         * Compatibility alias for {@link #bind()}; binds directly over the off-heap
+         * {@link ByteBuffer} without copying the chunk frame to the Java heap.
+         */
+        public DirectOffHeapChunkView decode() throws IOException {
+            return bind();
+        }
+
+        public boolean isBoundDirectlyOffHeap() {
+            ensureDecodedUnchecked();
+            return slabBuf.isDirect() && directMeta != null;
+        }
+
+        private void ensureDecodedUnchecked() {
+            if (!decoded) {
+                try {
+                    bind();
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+        }
+
+        public int rx() {
+            return rx;
+        }
+
+        public int rz() {
+            return rz;
+        }
+
+        public int dataVersion() {
+            ensureDecodedUnchecked();
+            return dataVersion;
+        }
+
+        public int minSectionY() {
+            return dict.minSectionY;
+        }
+
+        public int sectionCount() {
+            return dict.sectionCount;
+        }
+
+        public int chunkLength() {
+            return chunkLength;
+        }
+
+        public int chunkFlags() {
+            ensureDecodedUnchecked();
+            return chunkFlags;
+        }
+
+        public boolean hasSlabLocalPalette() {
+            ensureDecodedUnchecked();
+            return (chunkFlags & 2) != 0;
+        }
+
+        public boolean hasResidualNbt() {
+            ensureDecodedUnchecked();
+            return (chunkFlags & 1) != 0;
+        }
+
+        public boolean hasIsLightOn() {
+            ensureDecodedUnchecked();
+            if ((chunkFlags & 1) == 0 || residualRelStart + 2 > chunkLength) {
+                return false;
+            }
+            int bpFlags = ((slabBuf.get(chunkOffset + residualRelStart) & 0xFF) << 8)
+                    | (slabBuf.get(chunkOffset + residualRelStart + 1) & 0xFF);
+            return (bpFlags & 8) != 0;
+        }
+
+        public LcaDecodedChunkMeta directMeta() {
+            ensureDecodedUnchecked();
+            return directMeta;
+        }
+
+        public int sectionDirectoryEntry16(int sectionIndex) {
+            ensureDecodedUnchecked();
+            return sectionEntries[sectionIndex];
+        }
+
+        public int resolveInlineUniformRuntimeStateId(int sectionIndex) {
+            ensureDecodedUnchecked();
+            int entry16 = sectionEntries[sectionIndex];
+            if (entry16 == 0 || (entry16 & 0x8000) == 0) {
+                return 0;
+            }
+            int paletteIdx = ((chunkFlags & 2) != 0) ? (entry16 & 0x07FF) : (entry16 & 0x1FFF);
+            return (palMap != null && paletteIdx >= 0 && paletteIdx < palMap.length) ? palMap[paletteIdx] : paletteIdx;
+        }
+
+        /**
+         * Resolves the runtime block state ID for any uniform section — whether stored inline in
+         * the 16-bit section directory or as a non-inline {@code BLOCK_MODE_UNIFORM} section frame
+         * (e.g., uniform blocks with non-constant light). Returns {@code -1} for non-uniform
+         * Mode A sections.
+         */
+        public int resolveUniformRuntimeStateId(int sectionIndex) {
+            ensureDecodedUnchecked();
+            if (sectionIndex < 0 || sectionIndex >= dict.sectionCount) {
+                return -1;
+            }
+            int entry16 = sectionEntries[sectionIndex];
+            if (entry16 == 0 || (entry16 & 0x8000) != 0) {
+                return resolveInlineUniformRuntimeStateId(sectionIndex);
+            }
+            return nonInlineUniformRuntimeIds != null ? nonInlineUniformRuntimeIds[sectionIndex] : -1;
+        }
+
+        /**
+         * Slices a non-uniform Mode A block section directly out of the backing direct off-heap
+         * {@link ByteBuffer} with zero heap {@code byte[]} copy (`anvil-api-ADR-007`).
+         */
+        @SuppressWarnings("java:S1168")
+        public LcaModeABlockSection.OffHeapModeASlice trySliceOffHeapModeASection(int sectionIndex) {
+            ensureDecodedUnchecked();
+            if (sectionIndex < 0 || sectionIndex >= dict.sectionCount) {
+                return null;
+            }
+            if (preboundSlices != null && preboundSlices[sectionIndex] != null) {
+                return preboundSlices[sectionIndex];
+            }
+            if (palMap == null) {
+                return null;
+            }
+            int entry16 = sectionEntries[sectionIndex];
+            if (entry16 == 0 || (entry16 & 0x8000) != 0) {
+                return null;
+            }
+            int relStart = sectionRelStarts[sectionIndex];
+            if (relStart < 0 || relStart >= chunkLength) {
+                return null;
+            }
+            int relEnd = LcaSectionCodec.findSectionRelEnd(
+                    sectionRelStarts, sectionIndex, dict.sectionCount, residualRelStart, chunkLength);
+            if (relEnd <= relStart || relEnd > chunkLength) {
+                return null;
+            }
+            return LcaModeABlockSection.trySliceOffHeapFromBuffer(
+                    slabBuf, chunkOffset + relStart, chunkOffset + relEnd, palMap);
+        }
+
+        /**
+         * Materializes a legacy heap {@link RawChunkFrameSnapshot} only when a caller hits an
+         * unsupported section encoding or explicit fallback path.
+         */
+        public RawChunkFrameSnapshot materializeSnapshot() {
+            ensureDecodedUnchecked();
+            HEAP_CHUNK_STAGING_COPIES.incrementAndGet();
+            byte[] copy = new byte[chunkLength];
+            slabBuf.get(chunkOffset, copy, 0, chunkLength);
+            return new RawChunkFrameSnapshot(
+                    copy, dataVersion, dict.minSectionY, dict.sectionCount,
+                    residualNbtRelOffset, dictIdToRuntimeId, dict.formatVersion);
+        }
+    }
+
+    /**
+     * Constructs an $O(1)$ zero-copy {@link DirectOffHeapChunkView} backed by a direct off-heap
+     * read-ahead region {@link ByteBuffer} (`anvil-api-ADR-007`, `REQ-RTP-S-005`). Returns
+     * {@code null} when the chunk is absent or stored in Mode B (`codec1 != 0`).
+     */
+    @SuppressWarnings("java:S1168")
+    static DirectOffHeapChunkView readDirectOffHeapChunkViewFromDirectBuffer(
+            CachedFileHeader header,
+            FileChannel channel,
+            ByteBuffer directRegionBuf,
+            int rx,
+            int rz,
+            java.util.function.Function<String, Integer> runtimeStateLookup
+    ) throws IOException {
+        validateCoordinates(rx, rz);
+        if (header == null || directRegionBuf == null || !header.isOccupied(rx, rz)) {
+            return null;
+        }
+        long ptr = header.pointer(rx, rz);
+        long slabOffset35 = ptr >>> 29;
+        int codec1 = (int) ((ptr >>> 28) & 1L);
+        int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
+        if (slabOffset35 == 0 || exactByteLen20 == 0 || codec1 != 0) {
+            return null;
+        }
+        long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
+        if (payloadStartOffset < DICT_ROOT_OFFSET
+                || exactByteLen20 > MAX_CHUNK_UNCOMPRESSED_BYTES
+                || payloadStartOffset + exactByteLen20 > directRegionBuf.limit() - FOOTER_SIZE) {
+            throw new CorruptRegionEntryException(
+                    "CBIT T3/T4: Direct off-heap chunk pointer (" + rx + "," + rz + ") out of bounds");
+        }
+        LcaSectionCodec.ParsedHeaderAndDict dict = header.ensureParsedDict(channel);
+        int[] dictIdToRuntimeId = header.resolveDictIdToRuntimeId(dict, runtimeStateLookup);
+        return new DirectOffHeapChunkView(
+                directRegionBuf,
+                (int) payloadStartOffset,
+                exactByteLen20,
+                rx,
+                rz,
+                dict,
+                dictIdToRuntimeId,
+                runtimeStateLookup);
+    }
+
+    /**
+     * Decodes a single chunk's vanilla binary NBT bytes directly from an already-promoted
+     * off-heap region {@link ByteBuffer} without allocating a duplicate heap {@code byte[fileSize]}
+     * read-ahead cache (`anvil-api-ADR-007`).
+     */
+    static byte[] readChunkNbtBytesFromDirectBuffer(
+            CachedFileHeader header,
+            FileChannel channel,
+            ByteBuffer directRegionBuf,
+            int rx,
+            int rz
+    ) throws IOException {
+        validateCoordinates(rx, rz);
+        if (header == null || directRegionBuf == null || !header.isOccupied(rx, rz)) {
+            return null;
+        }
+        int chunkIdx = (rx & 31) | ((rz & 31) << 5);
+        int ptrByteOffset = POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
+        long ptr = header.pointer(rx, rz);
+        long slabOffset35 = ptr >>> 29;
+        int codec1 = (int) ((ptr >>> 28) & 1L);
+        int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
+        int generation8 = (int) (ptr & 0xFFL);
+        if (slabOffset35 == 0 || exactByteLen20 == 0) {
+            return null;
+        }
+        long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
+        if (payloadStartOffset < DICT_ROOT_OFFSET
+                || exactByteLen20 > MAX_CHUNK_UNCOMPRESSED_BYTES
+                || payloadStartOffset + exactByteLen20 > directRegionBuf.limit() - FOOTER_SIZE) {
+            throw new CorruptRegionEntryException(
+                    "CBIT T3/T4: Direct off-heap chunk pointer (" + rx + "," + rz + ") out of bounds");
+        }
+        int hazardSlot = pinHazardSlab((int) slabOffset35);
+        try {
+            byte[] scratch = FILE_SCRATCH.get();
+            if (scratch.length < exactByteLen20) {
+                scratch = new byte[Math.max(exactByteLen20, scratch.length * 2)];
+                FILE_SCRATCH.set(scratch);
+            }
+            directRegionBuf.get((int) payloadStartOffset, scratch, 0, exactByteLen20);
+            ChunkSlabView snap;
+            if (codec1 == 1) {
+                byte[] slabCopy = Arrays.copyOf(scratch, exactByteLen20);
+                snap = buildSlabViewFromCopy(
+                        rx, rz, ptrByteOffset, ptr, codec1, exactByteLen20, generation8,
+                        slabCopy, header.sb.sectionCount, null);
+            } else {
+                snap = new ChunkSlabView(
+                        rx, rz, ptrByteOffset, ptr, codec1, exactByteLen20, generation8,
+                        scratch, 0, exactByteLen20);
+            }
+            LcaSectionCodec.ParsedHeaderAndDict dict = header.ensureParsedDict(channel);
+            return encodeChunkNbtBytesFromFrame(dict, snap, rx, rz);
+        } finally {
+            unpinHazardSlab(hazardSlot);
+        }
+    }
+
+    /**
+     * Reads a single Mode A chunk slab directly into an off-heap direct {@link ByteBuffer} from
+     * a positional {@link FileChannel} without a heap intermediate buffer (`anvil-api-ADR-007`,
+     * `REQ-RTP-S-005`). Returns {@code null} if the chunk is absent or Mode B (`codec1 != 0`).
+     */
+    @SuppressWarnings("java:S1168")
+    public static DirectOffHeapChunkView readDirectOffHeapChunkViewFromChannel(
+            Path regionFile,
+            FileChannel channel,
+            int rx,
+            int rz,
+            java.util.function.Function<String, Integer> runtimeStateLookup
+    ) throws IOException {
+        return readFromChannelWithRetry(
+                regionFile,
+                channel,
+                rx,
+                rz,
+                () -> {
+                    if (regionFile == null) {
+                        return null;
+                    }
+                    try (FileChannel ch = FileChannel.open(regionFile, StandardOpenOption.READ)) {
+                        return readDirectOffHeapChunkViewFromChannel(regionFile, ch, rx, rz, runtimeStateLookup);
+                    } catch (NoSuchFileException e) {
+                        invalidateFileCache(regionFile);
+                        return null;
+                    }
+                },
+                header -> {
+                    long ptr = header.pointer(rx, rz);
+                    long slabOffset35 = ptr >>> 29;
+                    int codec1 = (int) ((ptr >>> 28) & 1L);
+                    int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
+                    if (slabOffset35 == 0 || exactByteLen20 == 0 || codec1 != 0) {
+                        return null;
+                    }
+                    long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
+                    if (payloadStartOffset < DICT_ROOT_OFFSET
+                            || exactByteLen20 > MAX_CHUNK_UNCOMPRESSED_BYTES
+                            || payloadStartOffset + exactByteLen20 > header.fileSize - FOOTER_SIZE) {
+                        throw new CorruptRegionEntryException(
+                                "CBIT T3/T4: Direct off-heap chunk pointer (" + rx + "," + rz + ") out of bounds");
+                    }
+                    ByteBuffer directBuf = ByteBuffer.allocateDirect(exactByteLen20);
+                    int hazardSlot = pinHazardSlab((int) slabOffset35);
+                    try {
+                        long pos = payloadStartOffset;
+                        while (directBuf.hasRemaining()) {
+                            int n = channel.read(directBuf, pos);
+                            if (n < 0) {
+                                throw new CorruptRegionEntryException(
+                                        "CBIT T3: Unexpected EOF reading direct off-heap chunk (" + rx + "," + rz + ")");
+                            }
+                            pos += n;
+                        }
+                    } finally {
+                        unpinHazardSlab(hazardSlot);
+                    }
+                    directBuf.flip();
+                    LcaSectionCodec.ParsedHeaderAndDict dict = header.ensureParsedDict(channel);
+                    int[] dictIdToRuntimeId = header.resolveDictIdToRuntimeId(dict, runtimeStateLookup);
+                    return new DirectOffHeapChunkView(
+                            directBuf,
+                            0,
+                            exactByteLen20,
+                            rx,
+                            rz,
+                            dict,
+                            dictIdToRuntimeId,
+                            runtimeStateLookup);
+                });
     }
 
     @SuppressWarnings("java:S1168")

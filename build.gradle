@@ -1116,6 +1116,16 @@ tasks.register('publishLeafSdkToMavenLocal') {
     dependsOn existingLeafSdkProjects.collect { "${it.path}:publishToMavenLocal" }
 }
 
+tasks.register('printPublishedCoordinates') {
+    group = 'publishing'
+    description = 'Prints gradlePath|group|artifactId|version for every present published module.'
+    doLast {
+        existingPublishedProjects.each { p ->
+            println "${p.path}|${p.group}|${p.name}|${p.version}"
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Devstack / Live Server JaCoCo Report & Extraction tasks
 // ---------------------------------------------------------------------------

@@ -1183,6 +1183,94 @@ final class LcaV3Codec {
         return new Nbt.NbtList(Nbt.TAG_COMPOUND, items);
     }
 
+    static LcaDecodedChunkMeta.ColumnarTicks decodeColumnarTicksDirect(
+            byte[] buf,
+            int start,
+            int limit,
+            int chunkX,
+            int chunkZ
+    ) throws CorruptRegionEntryException {
+        int[] posRef = {start};
+        int count = readVarIntChecked(buf, posRef, limit);
+        if (count <= 0 || count > MAX_TICKS_PER_CHUNK || posRef[0] >= limit) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid columnar tickCount " + count);
+        }
+        int tickFlags = buf[posRef[0]++] & 0xFF;
+        if ((tickFlags & ~0x03) != 0) {
+            throw new CorruptRegionEntryException("CBIT T5: Reserved tickFlags bits set: " + tickFlags);
+        }
+        boolean allInChunkXZ = (tickFlags & 1) != 0;
+        boolean allPriorityZero = (tickFlags & 2) != 0;
+
+        int uniqueIdCount = readVarIntChecked(buf, posRef, limit);
+        if (uniqueIdCount <= 0 || uniqueIdCount > count) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid columnar uniqueIdCount " + uniqueIdCount);
+        }
+        String[] uniqueIds = new String[uniqueIdCount];
+        for (int i = 0; i < uniqueIdCount; i++) {
+            int hdr = readVarIntChecked(buf, posRef, limit);
+            boolean mcPrefix = (hdr & 1) != 0;
+            int uLen = hdr >>> 1;
+            if (uLen < 0 || posRef[0] + uLen > limit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated columnar tick id string");
+            }
+            String suffix = new String(buf, posRef[0], uLen, StandardCharsets.UTF_8);
+            uniqueIds[i] = mcPrefix ? ("minecraft:" + suffix) : suffix;
+            posRef[0] += uLen;
+        }
+        int[] idOrds = new int[count];
+        if (uniqueIdCount > 1) {
+            for (int k = 0; k < count; k++) {
+                int ord = readVarIntChecked(buf, posRef, limit);
+                if (ord < 0 || ord >= uniqueIdCount) {
+                    throw new CorruptRegionEntryException("CBIT T7: Columnar tick idOrd out of bounds: " + ord);
+                }
+                idOrds[k] = ord;
+            }
+        }
+        int baseX = chunkX << 4;
+        int baseZ = chunkZ << 4;
+        int[] xs = new int[count];
+        int[] zs = new int[count];
+        if (allInChunkXZ) {
+            if (posRef[0] + count > limit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated columnar tick packed XZ");
+            }
+            for (int k = 0; k < count; k++) {
+                int b = buf[posRef[0]++] & 0xFF;
+                xs[k] = baseX + (b >>> 4);
+                zs[k] = baseZ + (b & 0x0F);
+            }
+        } else {
+            for (int k = 0; k < count; k++) {
+                xs[k] = (int) (baseX + readZigZagVarLong(buf, posRef, limit));
+                zs[k] = (int) (baseZ + readZigZagVarLong(buf, posRef, limit));
+            }
+        }
+        int[] ys = new int[count];
+        long prevY = 0L;
+        for (int k = 0; k < count; k++) {
+            prevY += readZigZagVarLong(buf, posRef, limit);
+            ys[k] = (int) prevY;
+        }
+        int[] ts = new int[count];
+        long prevT = 0L;
+        for (int k = 0; k < count; k++) {
+            prevT += readZigZagVarLong(buf, posRef, limit);
+            ts[k] = (int) prevT;
+        }
+        int[] ps = new int[count];
+        if (!allPriorityZero) {
+            for (int k = 0; k < count; k++) {
+                ps[k] = (int) readZigZagVarLong(buf, posRef, limit);
+            }
+        }
+        if (posRef[0] != limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Columnar tick stream trailing bytes");
+        }
+        return new LcaDecodedChunkMeta.ColumnarTicks(uniqueIds, idOrds, xs, ys, zs, ts, ps);
+    }
+
     static int decodeColumnarTicksToNbt(
             byte[] buf,
             int start,
@@ -2917,6 +3005,52 @@ final class LcaV3Codec {
         return new Nbt.NbtList(Nbt.TAG_LIST, outer);
     }
 
+    static short[][] decodeSparsePostProcessingDirect(
+            byte[] buf,
+            int start,
+            int limit
+    ) throws CorruptRegionEntryException {
+        if (start >= limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Truncated sparse PostProcessing header");
+        }
+        int[] posRef = {start};
+        int sectionCount = buf[posRef[0]++] & 0xFF;
+        if (sectionCount == 0 || sectionCount > MAX_PP_SECTIONS) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid sparse PostProcessing sectionCount: " + sectionCount);
+        }
+        int activeCount = readVarIntChecked(buf, posRef, limit);
+        if (activeCount <= 0 || activeCount > sectionCount) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid sparse PostProcessing activeCount: " + activeCount);
+        }
+        short[][] sections = new short[sectionCount][];
+        int prevSec = -1;
+        for (int a = 0; a < activeCount; a++) {
+            if (posRef[0] >= limit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated sparse PostProcessing section entry");
+            }
+            int secIdx = buf[posRef[0]++] & 0xFF;
+            if (secIdx <= prevSec || secIdx >= sectionCount) {
+                throw new CorruptRegionEntryException("CBIT T5: Out-of-order or OOB sparse PostProcessing secIdx: " + secIdx);
+            }
+            prevSec = secIdx;
+            int cnt = readVarIntChecked(buf, posRef, limit);
+            if (cnt <= 0 || cnt > MAX_PP_SHORTS_PER_SECTION) {
+                throw new CorruptRegionEntryException("CBIT T4: Invalid sparse PostProcessing short count: " + cnt);
+            }
+            short[] arr = new short[cnt];
+            int prev = 0;
+            for (int i = 0; i < cnt; i++) {
+                prev += readZigZagVarInt(buf, posRef, limit);
+                arr[i] = (short) (prev & 0xFFFF);
+            }
+            sections[secIdx] = arr;
+        }
+        if (posRef[0] != limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Trailing bytes in sparse PostProcessing payload");
+        }
+        return sections;
+    }
+
     static int decodeSparsePostProcessingToNbt(
             byte[] buf,
             int start,
@@ -3841,6 +3975,558 @@ final class LcaV3Codec {
             }
             default -> throw new CorruptRegionEntryException("CBIT T5: Unknown dict NBT tagType: " + tagType);
         }
+    }
+
+    /**
+     * Decodes a v3 {@code EXT_FLAG_DICT_STRUCTURES} payload directly into a caller-supplied
+     * compound object via {@link LcaDecodedChunkMeta.DirectNbtBuilder} with zero intermediate NBT
+     * byte synthesis ({@code anvil-api-ADR-007}).
+     */
+    static <C, L> C decodeDictStructuresDirect(
+            byte[] buf,
+            int start,
+            int limit,
+            int chunkX,
+            int chunkZ,
+            LcaDecodedChunkMeta.DirectNbtBuilder<C, L> builder
+    ) throws CorruptRegionEntryException {
+        int[] posRef = {start};
+        int localCount = readVarIntChecked(buf, posRef, limit);
+        if (localCount < 0 || localCount > MAX_STRUCT_LOCAL_STRINGS) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid dict structures localCount: " + localCount);
+        }
+        String[] localStrings = new String[localCount];
+        for (int i = 0; i < localCount; i++) {
+            int uLen = readVarIntChecked(buf, posRef, limit);
+            if (uLen < 0 || posRef[0] + uLen > limit) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated dict structures local string");
+            }
+            localStrings[i] = new String(buf, posRef[0], uLen, StandardCharsets.UTF_8);
+            posRef[0] += uLen;
+        }
+        C root = decodeDictNbtCompoundDirect(buf, posRef, limit, chunkX, chunkZ, localStrings, builder, 0);
+        if (posRef[0] != limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Trailing bytes in dict structures payload");
+        }
+        return root;
+    }
+
+    private static <C, L> C decodeDictNbtCompoundDirect(
+            byte[] buf,
+            int[] posRef,
+            int limit,
+            int chunkX,
+            int chunkZ,
+            String[] localStrings,
+            LcaDecodedChunkMeta.DirectNbtBuilder<C, L> builder,
+            int depth
+    ) throws CorruptRegionEntryException {
+        if (depth > MAX_STRUCT_NBT_DEPTH) {
+            throw new CorruptRegionEntryException("CBIT T5: Dict structures NBT depth exceeded");
+        }
+        C compound = builder.newCompound();
+        while (posRef[0] < limit) {
+            int tagType = buf[posRef[0]++] & 0xFF;
+            if (tagType == Nbt.TAG_END) {
+                return compound;
+            }
+            int keyId = readVarIntChecked(buf, posRef, limit);
+            String key = resolveDictStructString(keyId, localStrings);
+            decodeDictNbtPutField(buf, posRef, limit, tagType, key, chunkX, chunkZ, localStrings, builder, compound, depth);
+        }
+        throw new CorruptRegionEntryException("CBIT T5: Unterminated dict structures TAG_Compound");
+    }
+
+    private static <C, L> void decodeDictNbtPutField(
+            byte[] buf,
+            int[] posRef,
+            int limit,
+            int tagType,
+            String key,
+            int chunkX,
+            int chunkZ,
+            String[] localStrings,
+            LcaDecodedChunkMeta.DirectNbtBuilder<C, L> builder,
+            C compound,
+            int depth
+    ) throws CorruptRegionEntryException {
+        switch (tagType) {
+            case Nbt.TAG_BYTE -> {
+                if (posRef[0] >= limit) throw new CorruptRegionEntryException("CBIT T5: Truncated dict TAG_Byte");
+                builder.putByte(compound, key, buf[posRef[0]++]);
+            }
+            case Nbt.TAG_SHORT -> builder.putShort(compound, key, (short) readZigZagVarInt(buf, posRef, limit));
+            case Nbt.TAG_INT -> builder.putInt(compound, key, readZigZagVarInt(buf, posRef, limit));
+            case Nbt.TAG_LONG -> builder.putLong(compound, key, readZigZagVarLong(buf, posRef, limit));
+            case Nbt.TAG_FLOAT -> {
+                if (posRef[0] + 4 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated dict TAG_Float");
+                int bits = readIntBE(buf, posRef[0]);
+                posRef[0] += 4;
+                builder.putFloat(compound, key, Float.intBitsToFloat(bits));
+            }
+            case Nbt.TAG_DOUBLE -> {
+                if (posRef[0] + 8 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated dict TAG_Double");
+                long bits = readLongBE(buf, posRef[0]);
+                posRef[0] += 8;
+                builder.putDouble(compound, key, Double.longBitsToDouble(bits));
+            }
+            case Nbt.TAG_BYTE_ARRAY -> {
+                int len = readVarIntChecked(buf, posRef, limit);
+                if (len < 0 || posRef[0] + len > limit) {
+                    throw new CorruptRegionEntryException("CBIT T5: Truncated dict TAG_Byte_Array");
+                }
+                byte[] arr = Arrays.copyOfRange(buf, posRef[0], posRef[0] + len);
+                posRef[0] += len;
+                builder.putByteArray(compound, key, arr);
+            }
+            case Nbt.TAG_STRING -> {
+                int strId = readVarIntChecked(buf, posRef, limit);
+                builder.putString(compound, key, resolveDictStructString(strId, localStrings));
+            }
+            case Nbt.TAG_LIST -> builder.putList(
+                    compound, key,
+                    decodeDictNbtListDirect(buf, posRef, limit, chunkX, chunkZ, localStrings, builder, depth));
+            case Nbt.TAG_COMPOUND -> builder.putCompound(
+                    compound, key,
+                    decodeDictNbtCompoundDirect(buf, posRef, limit, chunkX, chunkZ, localStrings, builder, depth + 1));
+            case Nbt.TAG_INT_ARRAY -> builder.putIntArray(
+                    compound, key, decodeDictIntArray(buf, posRef, limit, chunkX, chunkZ));
+            case Nbt.TAG_LONG_ARRAY -> builder.putLongArray(
+                    compound, key, decodeDictLongArray(buf, posRef, limit));
+            default -> throw new CorruptRegionEntryException("CBIT T5: Unknown dict NBT tagType: " + tagType);
+        }
+    }
+
+    private static <C, L> L decodeDictNbtListDirect(
+            byte[] buf,
+            int[] posRef,
+            int limit,
+            int chunkX,
+            int chunkZ,
+            String[] localStrings,
+            LcaDecodedChunkMeta.DirectNbtBuilder<C, L> builder,
+            int depth
+    ) throws CorruptRegionEntryException {
+        if (depth >= MAX_STRUCT_NBT_DEPTH || posRef[0] >= limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Truncated or deep dict TAG_List");
+        }
+        byte elemType = buf[posRef[0]++];
+        int cnt = readVarIntChecked(buf, posRef, limit);
+        if (cnt < 0 || cnt > Nbt.MAX_ARRAY_LENGTH) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid dict TAG_List count: " + cnt);
+        }
+        L list = builder.newList(elemType, cnt);
+        int et = elemType & 0xFF;
+        for (int i = 0; i < cnt; i++) {
+            switch (et) {
+                case Nbt.TAG_BYTE -> {
+                    if (posRef[0] >= limit) throw new CorruptRegionEntryException("CBIT T5: Truncated dict list TAG_Byte");
+                    builder.addByte(list, buf[posRef[0]++]);
+                }
+                case Nbt.TAG_SHORT -> builder.addShort(list, (short) readZigZagVarInt(buf, posRef, limit));
+                case Nbt.TAG_INT -> builder.addInt(list, readZigZagVarInt(buf, posRef, limit));
+                case Nbt.TAG_LONG -> builder.addLong(list, readZigZagVarLong(buf, posRef, limit));
+                case Nbt.TAG_FLOAT -> {
+                    if (posRef[0] + 4 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated dict list TAG_Float");
+                    int bits = readIntBE(buf, posRef[0]);
+                    posRef[0] += 4;
+                    builder.addFloat(list, Float.intBitsToFloat(bits));
+                }
+                case Nbt.TAG_DOUBLE -> {
+                    if (posRef[0] + 8 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated dict list TAG_Double");
+                    long bits = readLongBE(buf, posRef[0]);
+                    posRef[0] += 8;
+                    builder.addDouble(list, Double.longBitsToDouble(bits));
+                }
+                case Nbt.TAG_BYTE_ARRAY -> {
+                    int len = readVarIntChecked(buf, posRef, limit);
+                    if (len < 0 || posRef[0] + len > limit) {
+                        throw new CorruptRegionEntryException("CBIT T5: Truncated dict list TAG_Byte_Array");
+                    }
+                    byte[] arr = Arrays.copyOfRange(buf, posRef[0], posRef[0] + len);
+                    posRef[0] += len;
+                    builder.addByteArray(list, arr);
+                }
+                case Nbt.TAG_STRING -> {
+                    int strId = readVarIntChecked(buf, posRef, limit);
+                    builder.addString(list, resolveDictStructString(strId, localStrings));
+                }
+                case Nbt.TAG_LIST -> builder.addList(
+                        list, decodeDictNbtListDirect(buf, posRef, limit, chunkX, chunkZ, localStrings, builder, depth + 1));
+                case Nbt.TAG_COMPOUND -> builder.addCompound(
+                        list, decodeDictNbtCompoundDirect(buf, posRef, limit, chunkX, chunkZ, localStrings, builder, depth + 1));
+                case Nbt.TAG_INT_ARRAY -> builder.addIntArray(
+                        list, decodeDictIntArray(buf, posRef, limit, chunkX, chunkZ));
+                case Nbt.TAG_LONG_ARRAY -> builder.addLongArray(
+                        list, decodeDictLongArray(buf, posRef, limit));
+                default -> throw new CorruptRegionEntryException("CBIT T5: Unknown dict list tagType: " + et);
+            }
+        }
+        return list;
+    }
+
+    private static int[] decodeDictIntArray(byte[] buf, int[] posRef, int limit, int chunkX, int chunkZ)
+            throws CorruptRegionEntryException {
+        int len = readVarIntChecked(buf, posRef, limit);
+        if (len < 0 || len > Nbt.MAX_ARRAY_LENGTH) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid dict TAG_Int_Array len: " + len);
+        }
+        int[] arr = new int[len];
+        if (len == 6) {
+            int minX = readZigZagVarInt(buf, posRef, limit) + (chunkX << 4);
+            int minY = readZigZagVarInt(buf, posRef, limit);
+            int minZ = readZigZagVarInt(buf, posRef, limit) + (chunkZ << 4);
+            arr[0] = minX;
+            arr[1] = minY;
+            arr[2] = minZ;
+            arr[3] = minX + readZigZagVarInt(buf, posRef, limit);
+            arr[4] = minY + readZigZagVarInt(buf, posRef, limit);
+            arr[5] = minZ + readZigZagVarInt(buf, posRef, limit);
+            return arr;
+        }
+        for (int i = 0; i < len; i++) {
+            arr[i] = readZigZagVarInt(buf, posRef, limit);
+        }
+        return arr;
+    }
+
+    private static long[] decodeDictLongArray(byte[] buf, int[] posRef, int limit)
+            throws CorruptRegionEntryException {
+        int len = readVarIntChecked(buf, posRef, limit);
+        if (len < 0 || len > Nbt.MAX_ARRAY_LENGTH) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid dict TAG_Long_Array len: " + len);
+        }
+        long[] arr = new long[len];
+        for (int i = 0; i < len; i++) {
+            arr[i] = readZigZagVarLong(buf, posRef, limit);
+        }
+        return arr;
+    }
+
+    /**
+     * Decodes a v3 {@code EXT_FLAG_COLUMNAR_BLOCK_ENTITIES} payload directly into a caller-supplied
+     * list of compound objects via {@link DirectNbtBuilder} with zero intermediate NBT byte
+     * synthesis or {@code FastNBTParser} ({@code anvil-api-ADR-007}).
+     */
+    public static <C, L> L decodeColumnarBlockEntitiesDirect(
+            byte[] buf,
+            int start,
+            int limit,
+            int chunkX,
+            int chunkZ,
+            LcaDecodedChunkMeta.DirectNbtBuilder<C, L> builder
+    ) throws CorruptRegionEntryException {
+        int[] posRef = {start};
+        int count = readVarIntChecked(buf, posRef, limit);
+        if (count <= 0 || count > MAX_BLOCK_ENTITIES_PER_CHUNK || posRef[0] >= limit) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid columnar block_entities count " + count);
+        }
+        int beFlags = buf[posRef[0]++] & 0xFF;
+        if ((beFlags & ~0x01) != 0) {
+            throw new CorruptRegionEntryException("CBIT T5: Reserved beFlags bits set: " + beFlags);
+        }
+        boolean allInChunkXYZ = (beFlags & 1) != 0;
+        int tmplCount = readVarIntChecked(buf, posRef, limit);
+        if (tmplCount <= 0 || tmplCount > count) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid block_entities templateCount " + tmplCount);
+        }
+        int[] tmplStarts = new int[tmplCount];
+        int[] tmplEnds = new int[tmplCount];
+        for (int i = 0; i < tmplCount; i++) {
+            int tLen = readVarIntChecked(buf, posRef, limit);
+            if (tLen < 1 || posRef[0] + tLen > limit || buf[posRef[0] + tLen - 1] != Nbt.TAG_END) {
+                throw new CorruptRegionEntryException("CBIT T5: Truncated or unterminated block_entities template");
+            }
+            tmplStarts[i] = posRef[0];
+            tmplEnds[i] = posRef[0] + tLen;
+            posRef[0] += tLen;
+        }
+
+        L list = builder.newList(Nbt.TAG_COMPOUND, count);
+        int baseX = chunkX << 4;
+        int baseZ = chunkZ << 4;
+        if (allInChunkXYZ) {
+            long prevY = 0L;
+            boolean multiTmpl = tmplCount > 1;
+            for (int k = 0; k < count; k++) {
+                int tOrd = multiTmpl ? readVarIntChecked(buf, posRef, limit) : 0;
+                if (tOrd < 0 || tOrd >= tmplCount || posRef[0] >= limit) {
+                    throw new CorruptRegionEntryException("CBIT T7: block_entities templateOrd out of bounds");
+                }
+                int xz = buf[posRef[0]++] & 0xFF;
+                prevY += readZigZagVarLong(buf, posRef, limit);
+                C compound = decodeRawNbtCompoundBodyDirect(buf, tmplStarts[tOrd], tmplEnds[tOrd], builder);
+                builder.putInt(compound, "x", baseX + (xz >>> 4));
+                builder.putInt(compound, "y", (int) prevY);
+                builder.putInt(compound, "z", baseZ + (xz & 0x0F));
+                builder.addCompound(list, compound);
+            }
+        } else {
+            long prevX = 0L;
+            long prevY = 0L;
+            long prevZ = 0L;
+            for (int k = 0; k < count; k++) {
+                int hdr = readVarIntChecked(buf, posRef, limit);
+                int coordType = hdr & 3;
+                int tOrd = hdr >>> 2;
+                if (coordType == 3 || tOrd < 0 || tOrd >= tmplCount) {
+                    throw new CorruptRegionEntryException("CBIT T7: Invalid block_entities instance header");
+                }
+                C compound = decodeRawNbtCompoundBodyDirect(buf, tmplStarts[tOrd], tmplEnds[tOrd], builder);
+                if (coordType == 0) {
+                    prevX += readZigZagVarLong(buf, posRef, limit);
+                    prevY += readZigZagVarLong(buf, posRef, limit);
+                    prevZ += readZigZagVarLong(buf, posRef, limit);
+                    builder.putInt(compound, "x", (int) prevX);
+                    builder.putInt(compound, "y", (int) prevY);
+                    builder.putInt(compound, "z", (int) prevZ);
+                } else if (coordType == 1) {
+                    prevX += readZigZagVarLong(buf, posRef, limit);
+                    prevY += readZigZagVarLong(buf, posRef, limit);
+                    prevZ += readZigZagVarLong(buf, posRef, limit);
+                    builder.putIntArray(compound, "Pos", new int[] {(int) prevX, (int) prevY, (int) prevZ});
+                }
+                builder.addCompound(list, compound);
+            }
+        }
+        if (posRef[0] != limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Columnar block_entities stream trailing bytes");
+        }
+        return list;
+    }
+
+    private static <C, L> C decodeRawNbtCompoundBodyDirect(
+            byte[] buf,
+            int start,
+            int limit,
+            LcaDecodedChunkMeta.DirectNbtBuilder<C, L> builder
+    ) throws CorruptRegionEntryException {
+        int[] posRef = {start};
+        C root = decodeRawNbtCompoundDirect(buf, posRef, limit, builder, 0);
+        if (posRef[0] != limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Trailing bytes in block_entities template");
+        }
+        return root;
+    }
+
+    private static <C, L> C decodeRawNbtCompoundDirect(
+            byte[] buf,
+            int[] posRef,
+            int limit,
+            LcaDecodedChunkMeta.DirectNbtBuilder<C, L> builder,
+            int depth
+    ) throws CorruptRegionEntryException {
+        if (depth > MAX_STRUCT_NBT_DEPTH) {
+            throw new CorruptRegionEntryException("CBIT T5: Raw NBT template depth exceeded");
+        }
+        C compound = builder.newCompound();
+        while (posRef[0] < limit) {
+            int tagType = buf[posRef[0]++] & 0xFF;
+            if (tagType == Nbt.TAG_END) {
+                return compound;
+            }
+            String key = readRawNbtString(buf, posRef, limit);
+            decodeRawNbtPutField(buf, posRef, limit, tagType, key, builder, compound, depth);
+        }
+        throw new CorruptRegionEntryException("CBIT T5: Unterminated raw NBT TAG_Compound");
+    }
+
+    private static <C, L> void decodeRawNbtPutField(
+            byte[] buf,
+            int[] posRef,
+            int limit,
+            int tagType,
+            String key,
+            LcaDecodedChunkMeta.DirectNbtBuilder<C, L> builder,
+            C compound,
+            int depth
+    ) throws CorruptRegionEntryException {
+        switch (tagType) {
+            case Nbt.TAG_BYTE -> {
+                if (posRef[0] >= limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw TAG_Byte");
+                builder.putByte(compound, key, buf[posRef[0]++]);
+            }
+            case Nbt.TAG_SHORT -> {
+                if (posRef[0] + 2 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw TAG_Short");
+                short v = (short) (((buf[posRef[0]] & 0xFF) << 8) | (buf[posRef[0] + 1] & 0xFF));
+                posRef[0] += 2;
+                builder.putShort(compound, key, v);
+            }
+            case Nbt.TAG_INT -> {
+                if (posRef[0] + 4 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw TAG_Int");
+                int v = readIntBE(buf, posRef[0]);
+                posRef[0] += 4;
+                builder.putInt(compound, key, v);
+            }
+            case Nbt.TAG_LONG -> {
+                if (posRef[0] + 8 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw TAG_Long");
+                long v = readLongBE(buf, posRef[0]);
+                posRef[0] += 8;
+                builder.putLong(compound, key, v);
+            }
+            case Nbt.TAG_FLOAT -> {
+                if (posRef[0] + 4 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw TAG_Float");
+                int bits = readIntBE(buf, posRef[0]);
+                posRef[0] += 4;
+                builder.putFloat(compound, key, Float.intBitsToFloat(bits));
+            }
+            case Nbt.TAG_DOUBLE -> {
+                if (posRef[0] + 8 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw TAG_Double");
+                long bits = readLongBE(buf, posRef[0]);
+                posRef[0] += 8;
+                builder.putDouble(compound, key, Double.longBitsToDouble(bits));
+            }
+            case Nbt.TAG_BYTE_ARRAY -> builder.putByteArray(compound, key, readRawByteArray(buf, posRef, limit));
+            case Nbt.TAG_STRING -> builder.putString(compound, key, readRawNbtString(buf, posRef, limit));
+            case Nbt.TAG_LIST -> builder.putList(
+                    compound, key, decodeRawNbtListDirect(buf, posRef, limit, builder, depth));
+            case Nbt.TAG_COMPOUND -> builder.putCompound(
+                    compound, key, decodeRawNbtCompoundDirect(buf, posRef, limit, builder, depth + 1));
+            case Nbt.TAG_INT_ARRAY -> builder.putIntArray(compound, key, readRawIntArray(buf, posRef, limit));
+            case Nbt.TAG_LONG_ARRAY -> builder.putLongArray(compound, key, readRawLongArray(buf, posRef, limit));
+            default -> throw new CorruptRegionEntryException("CBIT T5: Unknown raw NBT tagType: " + tagType);
+        }
+    }
+
+    private static <C, L> L decodeRawNbtListDirect(
+            byte[] buf,
+            int[] posRef,
+            int limit,
+            LcaDecodedChunkMeta.DirectNbtBuilder<C, L> builder,
+            int depth
+    ) throws CorruptRegionEntryException {
+        if (depth >= MAX_STRUCT_NBT_DEPTH || posRef[0] + 5 > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Truncated or deep raw TAG_List");
+        }
+        byte elemType = buf[posRef[0]++];
+        int cnt = readIntBE(buf, posRef[0]);
+        posRef[0] += 4;
+        if (cnt < 0 || cnt > Nbt.MAX_ARRAY_LENGTH) {
+            throw new CorruptRegionEntryException("CBIT T4: Invalid raw TAG_List count: " + cnt);
+        }
+        L list = builder.newList(elemType, cnt);
+        int et = elemType & 0xFF;
+        for (int i = 0; i < cnt; i++) {
+            switch (et) {
+                case Nbt.TAG_BYTE -> {
+                    if (posRef[0] >= limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw list TAG_Byte");
+                    builder.addByte(list, buf[posRef[0]++]);
+                }
+                case Nbt.TAG_SHORT -> {
+                    if (posRef[0] + 2 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw list TAG_Short");
+                    short v = (short) (((buf[posRef[0]] & 0xFF) << 8) | (buf[posRef[0] + 1] & 0xFF));
+                    posRef[0] += 2;
+                    builder.addShort(list, v);
+                }
+                case Nbt.TAG_INT -> {
+                    if (posRef[0] + 4 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw list TAG_Int");
+                    builder.addInt(list, readIntBE(buf, posRef[0]));
+                    posRef[0] += 4;
+                }
+                case Nbt.TAG_LONG -> {
+                    if (posRef[0] + 8 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw list TAG_Long");
+                    builder.addLong(list, readLongBE(buf, posRef[0]));
+                    posRef[0] += 8;
+                }
+                case Nbt.TAG_FLOAT -> {
+                    if (posRef[0] + 4 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw list TAG_Float");
+                    builder.addFloat(list, Float.intBitsToFloat(readIntBE(buf, posRef[0])));
+                    posRef[0] += 4;
+                }
+                case Nbt.TAG_DOUBLE -> {
+                    if (posRef[0] + 8 > limit) throw new CorruptRegionEntryException("CBIT T5: Truncated raw list TAG_Double");
+                    builder.addDouble(list, Double.longBitsToDouble(readLongBE(buf, posRef[0])));
+                    posRef[0] += 8;
+                }
+                case Nbt.TAG_BYTE_ARRAY -> builder.addByteArray(list, readRawByteArray(buf, posRef, limit));
+                case Nbt.TAG_STRING -> builder.addString(list, readRawNbtString(buf, posRef, limit));
+                case Nbt.TAG_LIST -> builder.addList(
+                        list, decodeRawNbtListDirect(buf, posRef, limit, builder, depth + 1));
+                case Nbt.TAG_COMPOUND -> builder.addCompound(
+                        list, decodeRawNbtCompoundDirect(buf, posRef, limit, builder, depth + 1));
+                case Nbt.TAG_INT_ARRAY -> builder.addIntArray(list, readRawIntArray(buf, posRef, limit));
+                case Nbt.TAG_LONG_ARRAY -> builder.addLongArray(list, readRawLongArray(buf, posRef, limit));
+                default -> throw new CorruptRegionEntryException("CBIT T5: Unknown raw list tagType: " + et);
+            }
+        }
+        return list;
+    }
+
+    private static String readRawNbtString(byte[] buf, int[] posRef, int limit)
+            throws CorruptRegionEntryException {
+        if (posRef[0] + 2 > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Truncated raw NBT string length");
+        }
+        int uLen = ((buf[posRef[0]] & 0xFF) << 8) | (buf[posRef[0] + 1] & 0xFF);
+        posRef[0] += 2;
+        if (posRef[0] + uLen > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Truncated raw NBT string bytes");
+        }
+        String s = new String(buf, posRef[0], uLen, StandardCharsets.UTF_8);
+        posRef[0] += uLen;
+        return s;
+    }
+
+    private static byte[] readRawByteArray(byte[] buf, int[] posRef, int limit)
+            throws CorruptRegionEntryException {
+        if (posRef[0] + 4 > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Truncated raw TAG_Byte_Array len");
+        }
+        int len = readIntBE(buf, posRef[0]);
+        posRef[0] += 4;
+        if (len < 0 || posRef[0] + len > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Invalid raw TAG_Byte_Array len: " + len);
+        }
+        byte[] arr = Arrays.copyOfRange(buf, posRef[0], posRef[0] + len);
+        posRef[0] += len;
+        return arr;
+    }
+
+    private static int[] readRawIntArray(byte[] buf, int[] posRef, int limit)
+            throws CorruptRegionEntryException {
+        if (posRef[0] + 4 > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Truncated raw TAG_Int_Array len");
+        }
+        int len = readIntBE(buf, posRef[0]);
+        posRef[0] += 4;
+        if (len < 0 || (long) posRef[0] + ((long) len << 2) > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Invalid raw TAG_Int_Array len: " + len);
+        }
+        int[] arr = new int[len];
+        for (int i = 0; i < len; i++) {
+            arr[i] = readIntBE(buf, posRef[0]);
+            posRef[0] += 4;
+        }
+        return arr;
+    }
+
+    private static long[] readRawLongArray(byte[] buf, int[] posRef, int limit)
+            throws CorruptRegionEntryException {
+        if (posRef[0] + 4 > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Truncated raw TAG_Long_Array len");
+        }
+        int len = readIntBE(buf, posRef[0]);
+        posRef[0] += 4;
+        if (len < 0 || (long) posRef[0] + ((long) len << 3) > limit) {
+            throw new CorruptRegionEntryException("CBIT T5: Invalid raw TAG_Long_Array len: " + len);
+        }
+        long[] arr = new long[len];
+        for (int i = 0; i < len; i++) {
+            arr[i] = readLongBE(buf, posRef[0]);
+            posRef[0] += 8;
+        }
+        return arr;
+    }
+
+    private static int readIntBE(byte[] buf, int off) {
+        return ((buf[off] & 0xFF) << 24)
+                | ((buf[off + 1] & 0xFF) << 16)
+                | ((buf[off + 2] & 0xFF) << 8)
+                | (buf[off + 3] & 0xFF);
+    }
+
+    private static long readLongBE(byte[] buf, int off) {
+        return (((long) readIntBE(buf, off)) << 32) | (readIntBE(buf, off + 4) & 0xFFFF_FFFFL);
     }
 
     private static final class ByteArrayKey {

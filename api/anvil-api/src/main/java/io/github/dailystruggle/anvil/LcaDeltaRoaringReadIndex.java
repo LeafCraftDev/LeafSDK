@@ -404,6 +404,81 @@ public final class LcaDeltaRoaringReadIndex {
     }
 
     /**
+     * Single-pass decode of a 64-voxel active word into {@code out64[outOffset .. outOffset + 63]}
+     * storing raw palette ordinals ({@code 0..255}) directly from {@code slabBuf} with zero heap
+     * allocation. Intended for compact per-thread {@code 4x4x4} word caches on sections whose
+     * palette fits in an unsigned byte ({@code paletteSize <= 255}).
+     */
+    public void decodeActiveWord64Ordinals(
+            ByteBuffer slabBuf,
+            int payloadOffset,
+            int payloadLength,
+            short[] containerOffsets,
+            int wordIdx,
+            byte[] out64,
+            int outOffset) {
+        if (wordIdx < 0 || wordIdx >= this.activeWords) {
+            Arrays.fill(out64, outOffset, outOffset + 64, (byte) 0);
+            return;
+        }
+        byte u = this.wordUniformOrd[wordIdx];
+        if (u != 0) {
+            Arrays.fill(out64, outOffset, outOffset + 64, u < 0 ? (byte) 0 : u);
+            return;
+        }
+
+        Arrays.fill(out64, outOffset, outOffset + 64, (byte) 0);
+        boolean littleEndian = slabBuf.order() == ByteOrder.LITTLE_ENDIAN;
+        int wordLo = wordIdx << 6;
+        int wordHi = wordLo + 64;
+        int endLimit = payloadOffset + payloadLength;
+        int mCount = this.minorityCount;
+        int mask = (this.wordMask16 != null) ? (this.wordMask16[wordIdx] & 0xFFFF) : this.wordMask32[wordIdx];
+        long belowW = (1L << wordIdx) - 1L;
+
+        while (mask != 0) {
+            int m = Integer.numberOfTrailingZeros(mask);
+            mask &= (mask - 1);
+            byte ord = (byte) (m + 1);
+            int cStart = payloadOffset + (containerOffsets[m] & 0xFFFF);
+            int cEnd = (m + 1 < mCount)
+                    ? (payloadOffset + (containerOffsets[m + 1] & 0xFFFF))
+                    : endLimit;
+            if (cEnd > endLimit) {
+                cEnd = endLimit;
+            }
+            int base = this.skipBase[m];
+            int entry = (base >= 0)
+                    ? this.wordSkips[base + Long.bitCount(this.skipWordMask[m] & belowW)]
+                    : Integer.MIN_VALUE;
+            decodeContainerIntoWord64Bytes(slabBuf, littleEndian, cStart, cEnd, wordLo, wordHi, entry, out64, outOffset, ord);
+        }
+
+        if (this.overflowWordMask != null) {
+            long wBit = 1L << wordIdx;
+            int maxM = Math.min(mCount, 255);
+            for (int m = 32; m < maxM; m++) {
+                if ((this.overflowWordMask[m - 32] & wBit) == 0L) {
+                    continue;
+                }
+                byte ord = (byte) (m + 1);
+                int cStart = payloadOffset + (containerOffsets[m] & 0xFFFF);
+                int cEnd = (m + 1 < mCount)
+                        ? (payloadOffset + (containerOffsets[m + 1] & 0xFFFF))
+                        : endLimit;
+                if (cEnd > endLimit) {
+                    cEnd = endLimit;
+                }
+                int base = this.skipBase[m];
+                int entry = (base >= 0)
+                        ? this.wordSkips[base + Long.bitCount(this.skipWordMask[m] & belowW)]
+                        : Integer.MIN_VALUE;
+                decodeContainerIntoWord64Bytes(slabBuf, littleEndian, cStart, cEnd, wordLo, wordHi, entry, out64, outOffset, ord);
+            }
+        }
+    }
+
+    /**
      * Returns an estimated heap footprint in bytes for this read index instance and its backing arrays.
      */
     public int estimatedHeapBytes() {
@@ -971,6 +1046,137 @@ public final class LcaDeltaRoaringReadIndex {
                 int hi = Math.min(runEnd, wordHi) - wordLo;
                 for (int i = lo; i < hi; i++) {
                     out64[i] = stateId;
+                }
+            }
+            cursor = runEnd;
+        }
+    }
+
+    private static void decodeContainerIntoWord64Bytes(
+            ByteBuffer buf,
+            boolean littleEndian,
+            int pos,
+            int limit,
+            int wordLo,
+            int wordHi,
+            int entry,
+            byte[] out64,
+            int outOffset,
+            byte ord) {
+        if (pos + 2 > limit) {
+            return;
+        }
+        int hdr = ((buf.get(pos) & 0xFF) << 8) | (buf.get(pos + 1) & 0xFF);
+        int bodyStart = pos + 2;
+        int tag = (hdr >>> 14) & 3;
+        int countOrIdx = hdr & 0x3FFF;
+        if (tag == LcaSectionCodec.TAG_BITMAP) {
+            int w = wordLo >>> 6;
+            long bits = 0L;
+            if (countOrIdx == 512 || (countOrIdx & 0x1000) != 0) {
+                int byteLen = (countOrIdx == 512) ? 512 : (countOrIdx & 0x0FFF);
+                int wordOff = w << 3;
+                if (wordOff + 8 <= byteLen && bodyStart + wordOff + 8 <= limit) {
+                    bits = readLongBE(buf, littleEndian, bodyStart + wordOff);
+                }
+            } else if (bodyStart + 8 <= limit) {
+                long wm = readLongBE(buf, littleEndian, bodyStart);
+                if (((wm >>> w) & 1L) != 0L) {
+                    int idx = Long.bitCount(wm & ((1L << w) - 1L));
+                    int off = bodyStart + 8 + (idx << 3);
+                    if (off + 8 <= limit) {
+                        bits = readLongBE(buf, littleEndian, off);
+                    }
+                }
+            }
+            while (bits != 0L) {
+                int b = Long.numberOfTrailingZeros(bits);
+                bits &= (bits - 1L);
+                out64[outOffset + b] = ord;
+            }
+            return;
+        }
+        if (tag == LcaSectionCodec.TAG_SINGLETON) {
+            for (int i = 0; i < 64; i++) {
+                if (singletonContains(buf, bodyStart, limit, countOrIdx, wordLo + i)) {
+                    out64[outOffset + i] = ord;
+                }
+            }
+            return;
+        }
+        boolean isFirst = (entry == Integer.MIN_VALUE) || (entry < 0);
+        int cursor = (entry == Integer.MIN_VALUE) ? 0 : ((entry >>> 16) & 0x7FFF);
+        int p = (entry == Integer.MIN_VALUE) ? bodyStart : (bodyStart + (entry & 0xFFFF));
+        if (tag == LcaSectionCodec.TAG_DELTA_ARRAY) {
+            for (int r = 0; r < countOrIdx && p < limit; r++) {
+                int g = buf.get(p++) & 0xFF;
+                if (g >= 240) {
+                    if (p >= limit) {
+                        return;
+                    }
+                    g = ((g & 0x0F) << 8) | (buf.get(p++) & 0xFF);
+                }
+                cursor += (isFirst && r == 0) ? g : (g + 1);
+                if (cursor >= wordHi) {
+                    return;
+                }
+                if (cursor >= wordLo) {
+                    out64[outOffset + (cursor - wordLo)] = ord;
+                }
+                cursor++;
+            }
+            return;
+        }
+        int subMode = (countOrIdx >>> 12) & 3;
+        int runs = countOrIdx & 0x0FFF;
+        int lBits = 4 - subMode;
+        int gMax = (1 << (4 + subMode)) - 1;
+        int lMax = (1 << lBits) - 1;
+        for (int r = 0; r < runs && p < limit; r++) {
+            int tok = buf.get(p++) & 0xFF;
+            int g = (tok >>> lBits) & gMax;
+            int lm1 = tok & lMax;
+            if (g == gMax) {
+                if (p >= limit) {
+                    return;
+                }
+                int b0 = buf.get(p++) & 0xFF;
+                if (b0 < 240) {
+                    g += b0;
+                } else {
+                    if (p >= limit) {
+                        return;
+                    }
+                    g += ((b0 & 0x0F) << 8) | (buf.get(p++) & 0xFF);
+                }
+            }
+            if (lm1 == lMax) {
+                if (p < limit && buf.get(p) >= 0) {
+                    lm1 += buf.get(p++);
+                } else {
+                    int val = 0;
+                    int shift = 0;
+                    while (p < limit) {
+                        int b = buf.get(p++) & 0xFF;
+                        val |= (b & 0x7F) << shift;
+                        if ((b & 0x80) == 0) {
+                            break;
+                        }
+                        shift += 7;
+                    }
+                    lm1 += val;
+                }
+            }
+            cursor += (isFirst && r == 0) ? g : (g + 1);
+            int runEnd = cursor + lm1 + 1;
+            if (cursor >= wordHi) {
+                return;
+            }
+            if (runEnd > wordLo) {
+                int lo = Math.max(cursor, wordLo) - wordLo;
+                int hi = Math.min(runEnd, wordHi) - wordLo;
+                for (int i = lo; i < hi; i++) {
+                    out64[outOffset + i] = ord;
                 }
             }
             cursor = runEnd;

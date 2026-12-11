@@ -328,11 +328,13 @@ public interface ConceptBackendEmitter {
         static Map<String, ConceptBackendEmitter> init() {
             Map<String, ConceptBackendEmitter> map = new ConcurrentHashMap<>();
             OpenClBackendEmitter opencl = new OpenClBackendEmitter();
+            VulkanSpirvBackendEmitter vulkanSpirv = new VulkanSpirvBackendEmitter();
             CpuSimdCBackendEmitter cSimd = new CpuSimdCBackendEmitter();
             RustBackendEmitter rust = new RustBackendEmitter();
             JavaConceptBackendEmitter java = JavaConceptBackendEmitter.javaBackend();
             JavaConceptBackendEmitter jminor = JavaConceptBackendEmitter.jminorBackend();
             map.put(opencl.backendId(), opencl);
+            map.put(vulkanSpirv.backendId(), vulkanSpirv);
             map.put(cSimd.backendId(), cSimd);
             map.put(rust.backendId(), rust);
             map.put(java.backendId(), java);

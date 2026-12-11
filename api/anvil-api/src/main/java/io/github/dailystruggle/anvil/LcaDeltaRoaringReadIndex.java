@@ -27,7 +27,7 @@ public final class LcaDeltaRoaringReadIndex {
      * Default minimum run/element count in a {@code TAG_DELTA_RUN} or {@code TAG_DELTA_ARRAY}
      * container before a compacted per-word skip table is built.
      */
-    public static final int DEFAULT_MIN_RUNS_FOR_SKIP = 16;
+    public static final int DEFAULT_MIN_RUNS_FOR_SKIP = 4;
 
     private static final int[] EMPTY_INTS = new int[0];
     private static final long[] EMPTY_LONGS = new long[0];

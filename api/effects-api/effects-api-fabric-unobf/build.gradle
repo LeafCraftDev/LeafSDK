@@ -24,12 +24,14 @@
 // before any source in this module is compiled. Same constraint that pins
 // rtp-fabric-v26_1_R1 and rtp-fabric-common-unobf to Java 25.
 plugins {
-    // Loom 1.15 (pinned in root settings.gradle pluginManagement.plugins {})
+    // Loom 1.15+ (pinned in root settings.gradle pluginManagement.plugins {})
     // splits its plugin IDs by obfuscation status: 26.1+ is UNOBFUSCATED so
     // it uses `net.fabricmc.fabric-loom` (no `mappings` configuration). The
     // legacy bare `fabric-loom` ID is for the obfuscated path.
     id 'net.fabricmc.fabric-loom'
 }
+
+version = '1.0.0'
 
 ext {
     // Mirrors :rtp-fabric:rtp-fabric-common-unobf and :rtp-fabric:rtp-fabric-v26_1_R1
@@ -57,10 +59,11 @@ dependencies {
     // the resulting bytecode or the unobf carrier degenerates into the obf
     // carrier (defeating the whole point of this module).
 
-    // modImplementation / modCompileOnly collapse to plain implementation /
-    // compileOnly because the deobf game classes don't need Loom remapping.
-    implementation "net.fabricmc:fabric-loader:${loaderVersion}"
-    implementation "net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}"
+    // compileOnly (not implementation) so non-Central Fabric coordinates from
+    // maven.fabricmc.net never leak into the Maven Central POM; runtime Fabric
+    // consumers already supply fabric-loader and fabric-api on their classpath.
+    compileOnly "net.fabricmc:fabric-loader:${loaderVersion}"
+    compileOnly "net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}"
 
     compileOnly "me.lucko:fabric-permissions-api:${permissionsApiVersion}"
 

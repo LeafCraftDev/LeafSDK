@@ -64,8 +64,6 @@ dependencies {
     if (hasRtpCore) {
         api project(':rtp-api')
         api project(':rtp-core')
-    }
-    if (findProject(':anvil-api') != null) {
         api project(':anvil-api')
     }
     // Compile-only against fabric-common so the unobf carrier can reuse

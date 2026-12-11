@@ -12,8 +12,6 @@ plugins {
     id 'java-library'
 }
 
-version = '1.0.0'
-
 base {
     archivesName = 'rtp-proxy-common'
 }

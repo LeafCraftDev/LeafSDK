@@ -30,17 +30,11 @@ if (!hasRtpCore) {
 
 dependencies {
     api project(':server-api')
+    api project(':anvil-api')
+    api project(':schematics-api')
     if (hasRtpCore) {
         api project(':rtp-api')
         api project(':rtp-core')
-    }
-    if (findProject(':anvil-api') != null) {
-        api project(':anvil-api')
-    }
-    if (findProject(':schematics-api') != null) {
-        api project(':schematics-api')
-    }
-    if (findProject(':metrics-api') != null) {
         compileOnly project(':metrics-api')
         testImplementation project(':metrics-api')
     }

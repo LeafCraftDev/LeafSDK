@@ -94,7 +94,7 @@ dependencies {
     api project(':commands-api')
     // ADR-016 — anvil pre-filter. Platform-neutral .mca decoder; same .mca
     // substrate as Fabric (NEOFORGE_NOTES.md section 3), reused unchanged.
-    if (findProject(':anvil-api') != null) {
+    if (hasRtpCore) {
         api project(':anvil-api')
     }
     testImplementation 'com.mojang:brigadier:1.2.9'

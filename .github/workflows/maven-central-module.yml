@@ -73,13 +73,14 @@ jobs:
               candidates.append(root / dir_overrides[module])
           candidates.extend([
               root.joinpath(*parts),
+              root / "api" / pathlib.Path(*parts),
               root / "api" / parts[-1],
               root / "platforms" / pathlib.Path(*parts),
               root / "resource" / "LeafRTP" / parts[-1],
           ])
           mod_dir = next((c for c in candidates if (c / "build.gradle").is_file()), None)
 
-          is_rtp = module in (":rtp-api", ":rtp-core")
+          is_rtp = module in (":rtp-api", ":rtp-core", ":proxy:proxy-common", ":folia:folia-common")
           namespace = "io.github.dailystruggle" if is_rtp else "io.github.leafcraftdev"
           artifact = parts[-1]
 

@@ -432,6 +432,9 @@ class CpuSimdCBackendEmitterTest {
         OpenClBackendEmitter.CoarseInterpSpec spec = new OpenClBackendEmitter.CoarseInterpSpec(4, 8, List.of("gl_coarse_0"));
         TranspiledArtifact art = emitter.emitSectionPaletteFillModule(mod, spec, EmitOptions.gpuFp64());
         assertTrue(art.sourceCode().contains("#if defined(__AVX2__)"));
+        assertTrue(art.sourceCode().contains("#include <arm_neon.h>"));
+        assertTrue(art.sourceCode().contains("#define GL_HAS_VEC8 1"));
+        assertTrue(art.sourceCode().contains("!defined(GL_FORCE_SCALAR)"));
         assertTrue(art.sourceCode().contains("_mm256_i32gather_epi32"));
         assertTrue(art.sourceCode().contains("_mm256_movemask_ps"));
 
@@ -668,16 +671,31 @@ class CpuSimdCBackendEmitterTest {
                     double orig1[3] = {1.5, 2.5, 3.5};
                     int32_t padj2[4] = {-5, 7, 19, 31};
                     double orig2[3] = {-4.25, 0.75, 9.125};
-                    uint8_t vox1[2 * 4096], vox2[2 * 4096];
+                    uint8_t vox1[2 * 4096], vox2[2 * 4096], voxBeard0[2 * 4096], voxBeard5[2 * 4096];
                     if (gl_ovw_gl_cpu_terrain_u8_chunk(-16, 0, 16, 2, 12, -8, 0, vox1, padj1, orig1) != 0) return 2;
                     if (gl_ovw_gl_cpu_terrain_u8_chunk(-16, 0, 16, 2, 12, -8, 0, vox2, padj2, orig2) != 0) return 3;
-                    uint64_t h1 = 1469598103934665603ULL, h2 = 1469598103934665603ULL;
+                    if (gl_ovw_gl_cpu_terrain_u8_chunk_beard(-16, 0, 16, 2, 12, -8, 0, voxBeard0, NULL, 0, padj1, orig1) != 0) return 5;
+                    if (gl_ovw_gl_cpu_terrain_u8_chunk_beard(-16, 0, 16, 2, 12, -8, 0, voxBeard0, NULL, 1, padj1, orig1) != -1) return 6;
+                    for (int i = 0; i < 2 * 4096; ++i) {
+                        if (vox1[i] != voxBeard0[i]) return 7;
+                    }
+                    int32_t beardItems[5 * 8] = {
+                        -12, 8, 20,  -8, 14, 24,  10, 1,
+                        -10, 10, 18, -6, 16, 22,  12, 2,
+                        -14, 12, 22, -10, 18, 26, 14, 3,
+                        -8, 6, 16,   -4, 12, 20,  6,  4,
+                        -9, 14, 21,   0,  0,  0,  0,  5
+                    };
+                    if (gl_ovw_gl_cpu_terrain_u8_chunk_beard(-16, 0, 16, 2, 12, -8, 0, voxBeard5, beardItems, 5, padj1, orig1) != 0) return 8;
+                    uint64_t h1 = 1469598103934665603ULL, h2 = 1469598103934665603ULL, hb = 1469598103934665603ULL;
                     for (int i = 0; i < 2 * 4096; ++i) {
                         h1 = (h1 ^ vox1[i]) * 1099511628211ULL;
                         h2 = (h2 ^ vox2[i]) * 1099511628211ULL;
+                        hb = (hb ^ voxBeard5[i]) * 1099511628211ULL;
                     }
                     if (h1 == h2) return 4;
-                    printf("%016llx:%016llx\\n", (unsigned long long)h1, (unsigned long long)h2);
+                    if (h1 == hb) return 9;
+                    printf("%016llx:%016llx:%016llx\\n", (unsigned long long)h1, (unsigned long long)h2, (unsigned long long)hb);
                     return 0;
                 }
                 """;
@@ -706,6 +724,22 @@ class CpuSimdCBackendEmitterTest {
         assertTrue(rdA.waitFor(10, TimeUnit.SECONDS));
         assertEquals(0, rdA.exitValue(), "dyn avx2 run failed: " + dynAvx2Out);
         assertEquals(dynScalarOut, dynAvx2Out, "DynamicSeedConfig AVX2 output must match scalar across multiple seeds");
+
+        // Verify emitted AVX-512 native __m512d gl_f64x8 preamble compiles cleanly under -mavx512f/bw/dq/vl/cd.
+        assertTrue(dynArt.sourceCode().contains("defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__)"),
+                "Emitted C must expose native AVX-512 gl_f64x8 preamble");
+        assertTrue(dynArt.sourceCode().contains("typedef __m512d gl_f64x8;"),
+                "AVX-512 preamble must back gl_f64x8 with a single __m512d register");
+        Path dynAvx512Obj = tempDir.resolve("dyn_avx512.o");
+        List<String> avx512Cmd = List.of(
+                compiler, "-std=c11", "-O2", "-ffp-contract=off",
+                "-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl", "-mavx512cd", "-mbmi2", "-mfma",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
+                "-c", dynDriverC.toString(), "-o", dynAvx512Obj.toString());
+        Process cp512 = new ProcessBuilder(avx512Cmd).redirectErrorStream(true).start();
+        String cOut512 = new String(cp512.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(cp512.waitFor(30, TimeUnit.SECONDS));
+        assertEquals(0, cp512.exitValue(), "dyn seed AVX-512 compile failed:\n" + cOut512);
     }
 
     private static String findCompiler() {

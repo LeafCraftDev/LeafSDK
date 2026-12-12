@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.DirectoryStream;
@@ -802,10 +804,24 @@ class LcaV3FormatAndBenchmarkTest {
         if (!Files.isRegularFile(mountainMcaPath)) {
             mountainMcaPath = Paths.get("resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/overworld_mountain_r.0.0.mca");
         }
-        byte[] sourceMca = Files.isRegularFile(mountainMcaPath)
+        boolean hasMountainFixture = Files.isRegularFile(mountainMcaPath);
+        byte[] sourceMca = hasMountainFixture
                 ? Files.readAllBytes(mountainMcaPath)
                 : loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
+        String label = hasMountainFixture
+                ? "64-chunk overworld_mountain"
+                : "64-chunk 1_21_R1/r.0.0.mca (expanded)";
+        verifyProductionFastGreedyLcd2VsExhaustive(sourceMca, label);
+    }
 
+    @Test
+    @DisplayName("Standalone 1_21_R1 fallback: Fast-Greedy LCD2 (lcd2Level=1) vs Exhaustive (lcd2Level=3)")
+    void benchmarkStandaloneFallbackFastGreedyLcd2VsExhaustive() throws Exception {
+        byte[] sourceMca = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
+        verifyProductionFastGreedyLcd2VsExhaustive(sourceMca, "64-chunk 1_21_R1/r.0.0.mca (expanded)");
+    }
+
+    private static void verifyProductionFastGreedyLcd2VsExhaustive(byte[] sourceMca, String label) throws Exception {
         List<int[]> coords = new ArrayList<>();
         List<LinkedHashMap<String, Object>> roots = new ArrayList<>();
         List<byte[]> rawNbtList = new ArrayList<>();
@@ -904,9 +920,11 @@ class LcaV3FormatAndBenchmarkTest {
             }
         }
 
+        // Interleaved warmup stabilizes Tier-4 C2 profiles for both codecs before measurement
+        // (avoids allowTrain=true -> false uncommon-trap deoptimization mid-batch).
         long sink = 0;
-        for (int vIdx = 0; vIdx < variantNames.length; vIdx++) {
-            for (int w = 0; w < 20; w++) {
+        for (int w = 0; w < 60; w++) {
+            for (int vIdx = 0; vIdx < variantNames.length; vIdx++) {
                 for (int i = 0; i < n; i++) {
                     byte[] cf = chunkFrames.get(i);
                     int hLen = headerLens[i];
@@ -918,25 +936,53 @@ class LcaV3FormatAndBenchmarkTest {
             }
         }
 
-        int batches = 7;
+        // Measure interleaved alternating batches with per-thread CPU time when available
+        // so parallel CI workers / hypervisor preemption cannot skew one variant against the other.
+        int batches = 15;
+        long[][] encBatchNs = new long[variantNames.length][batches];
+        long[][] decBatchNs = new long[variantNames.length][batches];
+        ThreadMXBean threadMx = ManagementFactory.getThreadMXBean();
+        boolean useThreadCpu = threadMx.isCurrentThreadCpuTimeSupported()
+                && threadMx.isThreadCpuTimeEnabled()
+                && threadMx.getCurrentThreadCpuTime() >= 0L;
+        for (int b = 0; b < batches; b++) {
+            int first = b & 1;
+            int second = first ^ 1;
+            for (int step = 0; step < 2; step++) {
+                int vIdx = (step == 0) ? first : second;
+                long t0 = useThreadCpu ? threadMx.getCurrentThreadCpuTime() : System.nanoTime();
+                for (int i = 0; i < n; i++) {
+                    byte[] cf = chunkFrames.get(i);
+                    int hLen = headerLens[i];
+                    sink += LcaSectionCodec.encodeAtomicDictBody(
+                            cf, hLen, cf.length - hLen, dicts[vIdx], false, levels[vIdx]).length;
+                }
+                long t1 = useThreadCpu ? threadMx.getCurrentThreadCpuTime() : System.nanoTime();
+                encBatchNs[vIdx][b] = t1 - t0;
+
+                long d0 = useThreadCpu ? threadMx.getCurrentThreadCpuTime() : System.nanoTime();
+                for (int i = 0; i < n; i++) {
+                    sink += LcaSectionCodec.decodeAtomicDictBody(
+                            encoded[vIdx][i], 0, 0, 0, encoded[vIdx][i].length, parsedDicts[vIdx]).length;
+                }
+                long d1 = useThreadCpu ? threadMx.getCurrentThreadCpuTime() : System.nanoTime();
+                decBatchNs[vIdx][b] = d1 - d0;
+            }
+        }
+        assertTrue(sink >= 0);
+
         double[] encUsArr = new double[variantNames.length];
         double[] decUsArr = new double[variantNames.length];
         for (int vIdx = 0; vIdx < variantNames.length; vIdx++) {
-            final int idx = vIdx;
-            encUsArr[vIdx] = measureMedianBatchUs(batches, n, (b, i) -> {
-                byte[] cf = chunkFrames.get(i);
-                int hLen = headerLens[i];
-                return LcaSectionCodec.encodeAtomicDictBody(
-                        cf, hLen, cf.length - hLen, dicts[idx], false, levels[idx]).length;
-            });
-            decUsArr[vIdx] = measureMedianBatchUs(batches, n, (b, i) ->
-                    LcaSectionCodec.decodeAtomicDictBody(
-                            encoded[idx][i], 0, 0, 0, encoded[idx][i].length, parsedDicts[idx]).length);
+            Arrays.sort(encBatchNs[vIdx]);
+            Arrays.sort(decBatchNs[vIdx]);
+            encUsArr[vIdx] = (encBatchNs[vIdx][batches / 2] / 1000.0) / n;
+            decUsArr[vIdx] = (decBatchNs[vIdx][batches / 2] / 1000.0) / n;
         }
 
         System.out.printf(Locale.ROOT,
-                "%n================ [PRODUCTION LCD2 TIERS: 64-chunk overworld_mountain (sink=%d)] ================%n",
-                sink);
+                "%n================ [PRODUCTION LCD2 TIERS: %s (sink=%d)] ================%n",
+                label, sink);
         System.out.printf(Locale.ROOT,
                 "  %-32s | %9s | %10s | %7s | %8s | %10s | %10s | %8s%n",
                 "LCD2 Production Tier", "Body (B)", "Est.LCA(B)", "vs .mca", "vs Exh", "LCD2 Enc", "LCD2 Dec", "Enc Spdp");
@@ -949,7 +995,14 @@ class LcaV3FormatAndBenchmarkTest {
                     vsMcaPct, vsExhPct, encUsArr[vIdx], decUsArr[vIdx], encUsArr[0] / Math.max(0.01, encUsArr[vIdx]));
         }
         System.out.println("===============================================================================================================");
-        assertTrue(encUsArr[1] < encUsArr[0], "FastGreedy LCD2 (level=1) must encode faster than Exhaustive LCD2 (level=3)");
+        assertTrue(
+                encUsArr[1] < encUsArr[0],
+                String.format(
+                        Locale.ROOT,
+                        "FastGreedy LCD2 (level=1, %.2f us/chunk) must encode faster than Exhaustive LCD2 (level=3, %.2f us/chunk) on %s",
+                        encUsArr[1],
+                        encUsArr[0],
+                        label));
         assertTrue(alignedRegionBytes[1] < benchMca.length, "FastGreedy-1 must remain far smaller than .mca");
     }
 

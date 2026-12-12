@@ -25,27 +25,73 @@ public final class LcaDeltaRoaringReadIndex {
 
     /**
      * Default minimum run/element count in a {@code TAG_DELTA_RUN} or {@code TAG_DELTA_ARRAY}
-     * container before a compacted per-word skip table is built.
+     * container before a compacted per-word skip table is built (used on {@code R5b} fallback
+     * sections exceeding {@link #MAX_MIXED_BITMAP_PAIRS}).
      */
     public static final int DEFAULT_MIN_RUNS_FOR_SKIP = 4;
+
+    /**
+     * Hard cap on total {@code (mixed 64-voxel word, minority container)} bitset pairs stored in
+     * {@code R6} in-memory subsection hints ({@code 192 * 9 B = 1,728 B}, keeping total worst-case
+     * index heap strictly below Vanilla {@code SimpleBitStorage}'s {@code 2,111 B}). Sections
+     * exceeding this cap fall back cleanly to {@code R5b} per-word skip pointers.
+     */
+    public static final int MAX_MIXED_BITMAP_PAIRS = 192;
+
+    private static final int MAX_RAW_PAIR_BUF = MAX_MIXED_BITMAP_PAIRS + 64;
 
     private static final int[] EMPTY_INTS = new int[0];
     private static final long[] EMPTY_LONGS = new long[0];
     private static final short[] EMPTY_SHORTS = new short[0];
 
-    // Per active 64-voxel word w: -1 = pure majority (0), >0 = pure minority ordinal (1..127), 0 = mixed
-    private final byte[] wordUniformOrd;
-    private final short[] wordMask16;      // non-null iff mCount <= 16 (2 B/word)
-    private final int[] wordMask32;        // non-null iff mCount > 16  (4 B/word)
-    private final long[] overflowWordMask; // non-null iff mCount > 32  (8 B/overflow container)
+    /**
+     * Ephemeral single-call scratch workspace used strictly during {@link #build} to avoid
+     * allocating temporary arrays on every lazily indexed section. Holds primitive arrays only
+     * with zero cross-call state and zero retained references (not a cache).
+     */
+    private static final class BuildScratch {
+        final long[] containerBits = new long[64];
+        final int[] wordMinorityContainers = new int[64];
+        final int[] wordLastMinority = new int[64];
+        final long[] wordLastBits = new long[64];
+        final int[] wordWriteCursor = new int[64];
+        final byte[] pairWord = new byte[MAX_RAW_PAIR_BUF];
+        final short[] pairOrd = new short[MAX_RAW_PAIR_BUF];
+        final long[] pairBits = new long[MAX_RAW_PAIR_BUF];
+        final int[] wordMinorityTotal = new int[64];
+        final int[] perWordCounts = new int[64];
+        final int[] perWordEntry = new int[64];
+        final long[] outMask = new long[1];
+    }
+
+    private static final ThreadLocal<BuildScratch> BUILD_SCRATCH = ThreadLocal.withInitial(BuildScratch::new);
+
+    // Per active 64-voxel word w:
+    //   < 0 : uniform word -> ordinal = -(h + 1) (-1 = pure majority 0, -2..-32768 = uniform minority 1..32767)
+    //   >= 0: mixed word -> in R6 mode: start = h & 0xFF, count = (h >>> 8) + 1; in R5b fallback: 0
+    private final short[] wordHeader;
+
+    // R6 lazily stapled word-major 64-bit subsection bitset hints (non-null iff R6 mode && mixedPairs > 0)
+    private final long[] mixedBitmaps;       // length mixedPairs, sorted per-word by descending popcount
+    private final byte[] mixedOrdinals8;     // non-null iff mCount <= 255
+    private final short[] mixedOrdinals16;   // non-null iff mCount > 255
+
+    // R5b fallback arrays (all null when R6 mode is active)
+    private final short[] wordMask16;      // non-null iff R5b fallback && mCount <= 16 (2 B/word)
+    private final int[] wordMask32;        // non-null iff R5b fallback && mCount > 16  (4 B/word)
+    private final long[] overflowWordMask; // non-null iff R5b fallback && mCount > 32  (8 B/overflow container)
     private final long[] skipWordMask;     // bit w set iff container m has skip entry for word w
     private final short[] skipBase;        // base index in wordSkips, or -1 if no skip table
     private final int[] wordSkips;         // (isFirst << 31) | (prevCursor15 << 16) | relByteOff16
     private final int activeWords;
     private final int minorityCount;
+    private final boolean inMemoryBitsets;
 
     private LcaDeltaRoaringReadIndex(
-            byte[] wordUniformOrd,
+            short[] wordHeader,
+            long[] mixedBitmaps,
+            byte[] mixedOrdinals8,
+            short[] mixedOrdinals16,
             short[] wordMask16,
             int[] wordMask32,
             long[] overflowWordMask,
@@ -53,8 +99,12 @@ public final class LcaDeltaRoaringReadIndex {
             short[] skipBase,
             int[] wordSkips,
             int activeWords,
-            int minorityCount) {
-        this.wordUniformOrd = wordUniformOrd;
+            int minorityCount,
+            boolean inMemoryBitsets) {
+        this.wordHeader = wordHeader;
+        this.mixedBitmaps = mixedBitmaps;
+        this.mixedOrdinals8 = mixedOrdinals8;
+        this.mixedOrdinals16 = mixedOrdinals16;
         this.wordMask16 = wordMask16;
         this.wordMask32 = wordMask32;
         this.overflowWordMask = overflowWordMask;
@@ -63,6 +113,7 @@ public final class LcaDeltaRoaringReadIndex {
         this.wordSkips = wordSkips;
         this.activeWords = activeWords;
         this.minorityCount = minorityCount;
+        this.inMemoryBitsets = inMemoryBitsets;
     }
 
     /**
@@ -102,44 +153,98 @@ public final class LcaDeltaRoaringReadIndex {
             short[] containerOffsets,
             int activeWords,
             int minRunsForSkip) {
+        return buildInternal(
+                slabBuf, payloadOffset, payloadLength, containerOffsets, activeWords,
+                minRunsForSkip, MAX_MIXED_BITMAP_PAIRS);
+    }
+
+    /**
+     * Package-private builder allowing tests and benchmarks to compare {@code R6} subsection
+     * bitset hints against {@code R5b} skip-table fallback ({@code maxMixedBitmapPairs = 0})
+     * on identical sections.
+     */
+    static LcaDeltaRoaringReadIndex buildWithMaxBitmapPairs(
+            ByteBuffer slabBuf,
+            int payloadOffset,
+            int payloadLength,
+            short[] containerOffsets,
+            int activeWords,
+            int minRunsForSkip,
+            int maxMixedBitmapPairs) {
+        return buildInternal(
+                slabBuf, payloadOffset, payloadLength, containerOffsets, activeWords,
+                minRunsForSkip, Math.max(0, Math.min(MAX_MIXED_BITMAP_PAIRS, maxMixedBitmapPairs)));
+    }
+
+    private static LcaDeltaRoaringReadIndex buildInternal(
+            ByteBuffer slabBuf,
+            int payloadOffset,
+            int payloadLength,
+            short[] containerOffsets,
+            int activeWords,
+            int minRunsForSkip,
+            int maxMixedBitmapPairs) {
         Objects.requireNonNull(slabBuf, "slabBuf");
         int words = Math.max(0, Math.min(64, activeWords));
         int mCount = containerOffsets == null ? 0 : containerOffsets.length;
         int skipThreshold = Math.max(1, minRunsForSkip);
 
-        byte[] wordUniformOrd = new byte[words];
+        short[] wordHeader = new short[words];
         if (mCount == 0 || words == 0 || payloadLength <= 0) {
-            Arrays.fill(wordUniformOrd, (byte) -1);
+            Arrays.fill(wordHeader, (short) -1);
             return new LcaDeltaRoaringReadIndex(
-                    wordUniformOrd,
-                    mCount <= 16 ? new short[words] : null,
-                    mCount > 16 ? new int[words] : null,
-                    null,
-                    EMPTY_LONGS,
-                    EMPTY_SHORTS,
-                    EMPTY_INTS,
+                    wordHeader,
+                    null, null, null,
+                    null, null, null, null, null, null,
                     words,
-                    mCount);
+                    mCount,
+                    true);
         }
 
         boolean littleEndian = slabBuf.order() == ByteOrder.LITTLE_ENDIAN;
-        short[] wordMask16 = mCount <= 16 ? new short[words] : null;
-        int[] wordMask32 = mCount > 16 ? new int[words] : null;
-        long[] overflowWordMask = mCount > 32 ? new long[mCount - 32] : null;
-        long[] skipWordMask = new long[mCount];
-        short[] skipBase = new short[mCount];
-        Arrays.fill(skipBase, (short) -1);
-
-        int[] wordMinorityTotal = new int[words];
-        int[] wordMinorityContainers = new int[words];
-        int[] wordLastMinority = new int[words];
-        int[] perWordCounts = new int[words];
-        int[] perWordEntry = new int[words];
-        long[] outMask = new long[1];
-        int[] tmpSkips = EMPTY_INTS;
-        int totalSkips = 0;
-
         int endLimit = payloadOffset + payloadLength;
+        BuildScratch scratch = BUILD_SCRATCH.get();
+
+        // Single-pass R6 subsection bitset build (falls back to R5b only if mixed pairs exceed cap)
+        if (maxMixedBitmapPairs > 0) {
+            LcaDeltaRoaringReadIndex r6 = tryBuildR6Bitsets(
+                    slabBuf, littleEndian, payloadOffset, endLimit, containerOffsets,
+                    words, mCount, maxMixedBitmapPairs, wordHeader, scratch);
+            if (r6 != null) {
+                return r6;
+            }
+            Arrays.fill(wordHeader, (short) 0);
+        }
+
+        return buildR5bFallback(
+                slabBuf, littleEndian, payloadOffset, endLimit, containerOffsets,
+                words, mCount, skipThreshold, wordHeader, scratch);
+    }
+
+    private static LcaDeltaRoaringReadIndex tryBuildR6Bitsets(
+            ByteBuffer slabBuf,
+            boolean littleEndian,
+            int payloadOffset,
+            int endLimit,
+            short[] containerOffsets,
+            int words,
+            int mCount,
+            int maxMixedBitmapPairs,
+            short[] wordHeader,
+            BuildScratch scratch) {
+        int[] wordContainers = scratch.wordMinorityContainers;
+        int[] wordLastMin = scratch.wordLastMinority;
+        long[] wordLastBits = scratch.wordLastBits;
+        Arrays.fill(wordContainers, 0, words, 0);
+        Arrays.fill(wordLastMin, 0, words, 0);
+        Arrays.fill(wordLastBits, 0, words, 0L);
+
+        long[] containerBits = scratch.containerBits;
+        byte[] pairWord = scratch.pairWord;
+        short[] pairOrd = scratch.pairOrd;
+        long[] pairBits = scratch.pairBits;
+        int rawPairs = 0;
+
         for (int m = 0; m < mCount; m++) {
             int cStart = payloadOffset + (containerOffsets[m] & 0xFFFF);
             int cEnd = (m + 1 < mCount)
@@ -148,7 +253,177 @@ public final class LcaDeltaRoaringReadIndex {
             if (cEnd > endLimit) {
                 cEnd = endLimit;
             }
-            Arrays.fill(perWordCounts, 0);
+            Arrays.fill(containerBits, 0, words, 0L);
+            long touched = decodeContainerToWordBits(slabBuf, littleEndian, cStart, cEnd, words, containerBits);
+            int ord = m + 1;
+            while (touched != 0L) {
+                int w = Long.numberOfTrailingZeros(touched);
+                touched &= (touched - 1L);
+                if (w >= words) {
+                    break;
+                }
+                long bits = containerBits[w];
+                if (bits == 0L) {
+                    continue;
+                }
+                wordContainers[w]++;
+                wordLastMin[w] = ord;
+                wordLastBits[w] = bits;
+                if (rawPairs >= MAX_RAW_PAIR_BUF) {
+                    return null;
+                }
+                pairWord[rawPairs] = (byte) w;
+                pairOrd[rawPairs] = (short) ord;
+                pairBits[rawPairs] = bits;
+                rawPairs++;
+            }
+        }
+
+        int mixedPairs = 0;
+        for (int w = 0; w < words; w++) {
+            int cnt = wordContainers[w];
+            if (cnt == 0) {
+                wordHeader[w] = -1;
+            } else if (cnt == 1 && wordLastBits[w] == -1L && wordLastMin[w] > 0 && wordLastMin[w] <= Short.MAX_VALUE) {
+                wordHeader[w] = (short) -(wordLastMin[w] + 1);
+            } else {
+                if (cnt > 128) {
+                    return null;
+                }
+                mixedPairs += cnt;
+            }
+        }
+
+        if (mixedPairs == 0) {
+            return new LcaDeltaRoaringReadIndex(
+                    wordHeader,
+                    null, null, null,
+                    null, null, null, null, null, null,
+                    words,
+                    mCount,
+                    true);
+        }
+        if (mixedPairs > maxMixedBitmapPairs) {
+            return null;
+        }
+
+        int[] writeCursor = scratch.wordWriteCursor;
+        int running = 0;
+        for (int w = 0; w < words; w++) {
+            if (wordHeader[w] == 0) {
+                int cnt = wordContainers[w];
+                wordHeader[w] = (short) (((cnt - 1) << 8) | running);
+                writeCursor[w] = running;
+                running += cnt;
+            }
+        }
+
+        long[] mixedBitmaps = new long[mixedPairs];
+        boolean useByteOrd = mCount <= 255;
+        byte[] mixedOrdinals8 = useByteOrd ? new byte[mixedPairs] : null;
+        short[] mixedOrdinals16 = useByteOrd ? null : new short[mixedPairs];
+
+        for (int i = 0; i < rawPairs; i++) {
+            int w = pairWord[i] & 0xFF;
+            if (wordHeader[w] < 0) {
+                continue;
+            }
+            int dst = writeCursor[w]++;
+            mixedBitmaps[dst] = pairBits[i];
+            if (useByteOrd) {
+                mixedOrdinals8[dst] = (byte) pairOrd[i];
+            } else {
+                mixedOrdinals16[dst] = pairOrd[i];
+            }
+        }
+
+        // Order each mixed subsection's bitmaps by descending popcount so dominant minority state matches first
+        for (int w = 0; w < words; w++) {
+            int h = wordHeader[w];
+            if (h < 0) {
+                continue;
+            }
+            int start = h & 0xFF;
+            int end = start + (h >>> 8) + 1;
+            if (end - start <= 1) {
+                continue;
+            }
+            for (int i = start + 1; i < end; i++) {
+                long kb = mixedBitmaps[i];
+                int kPop = Long.bitCount(kb);
+                int j = i - 1;
+                if (useByteOrd) {
+                    byte ko = mixedOrdinals8[i];
+                    while (j >= start && Long.bitCount(mixedBitmaps[j]) < kPop) {
+                        mixedBitmaps[j + 1] = mixedBitmaps[j];
+                        mixedOrdinals8[j + 1] = mixedOrdinals8[j];
+                        j--;
+                    }
+                    mixedBitmaps[j + 1] = kb;
+                    mixedOrdinals8[j + 1] = ko;
+                } else {
+                    short ko = mixedOrdinals16[i];
+                    while (j >= start && Long.bitCount(mixedBitmaps[j]) < kPop) {
+                        mixedBitmaps[j + 1] = mixedBitmaps[j];
+                        mixedOrdinals16[j + 1] = mixedOrdinals16[j];
+                        j--;
+                    }
+                    mixedBitmaps[j + 1] = kb;
+                    mixedOrdinals16[j + 1] = ko;
+                }
+            }
+        }
+
+        return new LcaDeltaRoaringReadIndex(
+                wordHeader,
+                mixedBitmaps,
+                mixedOrdinals8,
+                mixedOrdinals16,
+                null, null, null, null, null, null,
+                words,
+                mCount,
+                true);
+    }
+
+    private static LcaDeltaRoaringReadIndex buildR5bFallback(
+            ByteBuffer slabBuf,
+            boolean littleEndian,
+            int payloadOffset,
+            int endLimit,
+            short[] containerOffsets,
+            int words,
+            int mCount,
+            int skipThreshold,
+            short[] wordHeader,
+            BuildScratch scratch) {
+        short[] wordMask16 = mCount <= 16 ? new short[words] : null;
+        int[] wordMask32 = mCount > 16 ? new int[words] : null;
+        long[] overflowWordMask = mCount > 32 ? new long[mCount - 32] : null;
+        long[] skipWordMask = new long[mCount];
+        short[] skipBase = new short[mCount];
+        Arrays.fill(skipBase, (short) -1);
+
+        int[] wordMinorityTotal = scratch.wordMinorityTotal;
+        int[] wordMinorityContainers = scratch.wordMinorityContainers;
+        int[] wordLastMinority = scratch.wordLastMinority;
+        int[] perWordCounts = scratch.perWordCounts;
+        int[] perWordEntry = scratch.perWordEntry;
+        long[] outMask = scratch.outMask;
+        Arrays.fill(wordMinorityTotal, 0, words, 0);
+        Arrays.fill(wordMinorityContainers, 0, words, 0);
+        Arrays.fill(wordLastMinority, 0, words, 0);
+        int[] tmpSkips = EMPTY_INTS;
+        int totalSkips = 0;
+
+        for (int m = 0; m < mCount; m++) {
+            int cStart = payloadOffset + (containerOffsets[m] & 0xFFFF);
+            int cEnd = (m + 1 < mCount)
+                    ? (payloadOffset + (containerOffsets[m + 1] & 0xFFFF))
+                    : endLimit;
+            if (cEnd > endLimit) {
+                cEnd = endLimit;
+            }
+            Arrays.fill(perWordCounts, 0, words, 0);
             outMask[0] = 0L;
 
             boolean hasTable = scanContainerPerWordSkips(
@@ -218,17 +493,18 @@ public final class LcaDeltaRoaringReadIndex {
         int[] finalWordSkips = totalSkips == 0 ? EMPTY_INTS : Arrays.copyOf(tmpSkips, totalSkips);
         for (int w = 0; w < words; w++) {
             if (wordMinorityTotal[w] == 0) {
-                wordUniformOrd[w] = -1;
+                wordHeader[w] = -1;
             } else if (wordMinorityTotal[w] == 64 && wordMinorityContainers[w] == 1) {
                 int ord = wordLastMinority[w];
-                if (ord > 0 && ord <= 127) {
-                    wordUniformOrd[w] = (byte) ord;
+                if (ord > 0 && ord <= Short.MAX_VALUE) {
+                    wordHeader[w] = (short) -(ord + 1);
                 }
             }
         }
 
         return new LcaDeltaRoaringReadIndex(
-                wordUniformOrd,
+                wordHeader,
+                null, null, null,
                 wordMask16,
                 wordMask32,
                 overflowWordMask,
@@ -236,7 +512,53 @@ public final class LcaDeltaRoaringReadIndex {
                 skipBase,
                 finalWordSkips,
                 words,
-                mCount);
+                mCount,
+                false);
+    }
+
+    /**
+     * Returns {@code true} if this read index resolves 100% of point queries via in-memory
+     * {@code R6} per-subsection bitsets without touching the off-heap {@link ByteBuffer}.
+     */
+    public boolean isInMemoryBitsets() {
+        return this.inMemoryBitsets;
+    }
+
+    /**
+     * O(1) in-memory point query over stapled {@code R6} per-subsection bitset hints with zero
+     * {@link ByteBuffer} reads, zero varint decoding, and zero cache state.
+     *
+     * @param activeIdx active curve voxel index ({@code 0 <= activeIdx < activeWords * 64})
+     * @return section-local palette ordinal ({@code 0} = majority or out of range, {@code >= 1} = minority),
+     *         or {@code -1} if this high-entropy section fell back to {@code R5b} skip hints and requires
+     *         {@link #queryOrdinal(ByteBuffer, int, int, short[], int)}
+     */
+    public int queryOrdinalInMemory(int activeIdx) {
+        if (activeIdx < 0) {
+            return 0;
+        }
+        int w = activeIdx >>> 6;
+        if (w >= this.activeWords) {
+            return 0;
+        }
+        int h = this.wordHeader[w];
+        if (h < 0) {
+            return -(h + 1);
+        }
+        long[] bitmaps = this.mixedBitmaps;
+        if (bitmaps == null) {
+            return -1;
+        }
+        long bitMask = 1L << (activeIdx & 63);
+        int start = h & 0xFF;
+        int end = start + (h >>> 8) + 1;
+        for (int i = start; i < end; i++) {
+            if ((bitmaps[i] & bitMask) != 0L) {
+                byte[] ords8 = this.mixedOrdinals8;
+                return ords8 != null ? (ords8[i] & 0xFF) : (this.mixedOrdinals16[i] & 0xFFFF);
+            }
+        }
+        return 0;
     }
 
     /**
@@ -256,17 +578,11 @@ public final class LcaDeltaRoaringReadIndex {
             int payloadLength,
             short[] containerOffsets,
             int activeIdx) {
-        if (activeIdx < 0) {
-            return 0;
+        int fast = queryOrdinalInMemory(activeIdx);
+        if (fast >= 0) {
+            return fast;
         }
         int w = activeIdx >>> 6;
-        if (w >= this.activeWords) {
-            return 0;
-        }
-        byte u = this.wordUniformOrd[w];
-        if (u != 0) {
-            return u < 0 ? 0 : (u & 0xFF);
-        }
 
         boolean littleEndian = slabBuf.order() == ByteOrder.LITTLE_ENDIAN;
         int endLimit = payloadOffset + payloadLength;
@@ -346,14 +662,31 @@ public final class LcaDeltaRoaringReadIndex {
             Arrays.fill(out64, 0, 64, paletteRuntimeIds[0]);
             return;
         }
-        byte u = this.wordUniformOrd[wordIdx];
-        if (u != 0) {
-            int stateId = u < 0 ? paletteRuntimeIds[0] : paletteRuntimeIds[u & 0xFF];
-            Arrays.fill(out64, 0, 64, stateId);
+        int h = this.wordHeader[wordIdx];
+        if (h < 0) {
+            Arrays.fill(out64, 0, 64, paletteRuntimeIds[-(h + 1)]);
             return;
         }
 
         Arrays.fill(out64, 0, 64, paletteRuntimeIds[0]);
+        long[] bitmaps = this.mixedBitmaps;
+        if (bitmaps != null) {
+            int start = h & 0xFF;
+            int end = start + (h >>> 8) + 1;
+            byte[] ords8 = this.mixedOrdinals8;
+            short[] ords16 = this.mixedOrdinals16;
+            for (int i = start; i < end; i++) {
+                long bits = bitmaps[i];
+                int ord = ords8 != null ? (ords8[i] & 0xFF) : (ords16[i] & 0xFFFF);
+                int stateId = paletteRuntimeIds[ord];
+                while (bits != 0L) {
+                    int bit = Long.numberOfTrailingZeros(bits);
+                    bits &= (bits - 1L);
+                    out64[bit] = stateId;
+                }
+            }
+            return;
+        }
         boolean littleEndian = slabBuf.order() == ByteOrder.LITTLE_ENDIAN;
         int wordLo = wordIdx << 6;
         int wordHi = wordLo + 64;
@@ -421,13 +754,30 @@ public final class LcaDeltaRoaringReadIndex {
             Arrays.fill(out64, outOffset, outOffset + 64, (byte) 0);
             return;
         }
-        byte u = this.wordUniformOrd[wordIdx];
-        if (u != 0) {
-            Arrays.fill(out64, outOffset, outOffset + 64, u < 0 ? (byte) 0 : u);
+        int h = this.wordHeader[wordIdx];
+        if (h < 0) {
+            Arrays.fill(out64, outOffset, outOffset + 64, (byte) -(h + 1));
             return;
         }
 
         Arrays.fill(out64, outOffset, outOffset + 64, (byte) 0);
+        long[] bitmaps = this.mixedBitmaps;
+        if (bitmaps != null) {
+            int start = h & 0xFF;
+            int end = start + (h >>> 8) + 1;
+            byte[] ords8 = this.mixedOrdinals8;
+            short[] ords16 = this.mixedOrdinals16;
+            for (int i = start; i < end; i++) {
+                long bits = bitmaps[i];
+                byte ord = ords8 != null ? ords8[i] : (byte) (ords16[i] & 0xFF);
+                while (bits != 0L) {
+                    int bit = Long.numberOfTrailingZeros(bits);
+                    bits &= (bits - 1L);
+                    out64[outOffset + bit] = ord;
+                }
+            }
+            return;
+        }
         boolean littleEndian = slabBuf.order() == ByteOrder.LITTLE_ENDIAN;
         int wordLo = wordIdx << 6;
         int wordHi = wordLo + 64;
@@ -482,9 +832,20 @@ public final class LcaDeltaRoaringReadIndex {
      * Returns an estimated heap footprint in bytes for this read index instance and its backing arrays.
      */
     public int estimatedHeapBytes() {
-        int bytes = 48
-                + 16 + this.wordUniformOrd.length
-                + (this.wordMask16 != null ? 16 + (this.wordMask16.length << 1) : 16 + (this.wordMask32.length << 2))
+        int bytes = 56 + 16 + (this.wordHeader.length << 1);
+        if (this.inMemoryBitsets) {
+            if (this.mixedBitmaps != null) {
+                bytes += 16 + (this.mixedBitmaps.length << 3);
+            }
+            if (this.mixedOrdinals8 != null) {
+                bytes += 16 + this.mixedOrdinals8.length;
+            }
+            if (this.mixedOrdinals16 != null) {
+                bytes += 16 + (this.mixedOrdinals16.length << 1);
+            }
+            return bytes;
+        }
+        bytes += (this.wordMask16 != null ? 16 + (this.wordMask16.length << 1) : 16 + (this.wordMask32.length << 2))
                 + (this.overflowWordMask == null ? 0 : 16 + (this.overflowWordMask.length << 3))
                 + (this.skipWordMask.length == 0 ? 0 : 16 + (this.skipWordMask.length << 3))
                 + (this.skipBase.length == 0 ? 0 : 16 + (this.skipBase.length << 1))
@@ -502,6 +863,201 @@ public final class LcaDeltaRoaringReadIndex {
     private static long readLongBE(ByteBuffer buf, boolean littleEndian, int pos) {
         long v = buf.getLong(pos);
         return littleEndian ? Long.reverseBytes(v) : v;
+    }
+
+    private static long fillBitRange(long[] wordBits, int start, int end, int words) {
+        int maxVoxels = words << 6;
+        int s = Math.max(0, start);
+        int e = Math.min(maxVoxels, end);
+        if (s >= e) {
+            return 0L;
+        }
+        int w0 = s >>> 6;
+        int w1 = (e - 1) >>> 6;
+        int b0 = s & 63;
+        int b1 = (e - 1) & 63;
+        if (w0 == w1) {
+            int len = b1 - b0 + 1;
+            long m = (len == 64) ? -1L : (((1L << len) - 1L) << b0);
+            wordBits[w0] |= m;
+            return 1L << w0;
+        }
+        long touched = 0L;
+        wordBits[w0] |= (-1L << b0);
+        touched |= (1L << w0);
+        for (int w = w0 + 1; w < w1; w++) {
+            wordBits[w] = -1L;
+            touched |= (1L << w);
+        }
+        long endMask = (b1 == 63) ? -1L : ((1L << (b1 + 1)) - 1L);
+        wordBits[w1] |= endMask;
+        touched |= (1L << w1);
+        return touched;
+    }
+
+    private static long decodeContainerToWordBits(
+            ByteBuffer buf,
+            boolean littleEndian,
+            int pos,
+            int limit,
+            int words,
+            long[] wordBits) {
+        if (pos + 2 > limit) {
+            return 0L;
+        }
+        int hdr = ((buf.get(pos) & 0xFF) << 8) | (buf.get(pos + 1) & 0xFF);
+        pos += 2;
+        int tag = (hdr >>> 14) & 3;
+        int countOrIdx = hdr & 0x3FFF;
+
+        if (tag == LcaSectionCodec.TAG_SINGLETON) {
+            int subTag = (countOrIdx >>> 12) & 3;
+            int idx12 = countOrIdx & 0x0FFF;
+            if (subTag == 0) {
+                if (idx12 < (words << 6)) {
+                    int w = idx12 >>> 6;
+                    wordBits[w] |= (1L << (idx12 & 63));
+                    return 1L << w;
+                }
+                return 0L;
+            }
+            if (subTag == 1) {
+                if (pos >= limit) {
+                    return 0L;
+                }
+                int runLen = (buf.get(pos) & 0xFF) + 2;
+                return fillBitRange(wordBits, idx12, idx12 + runLen, words);
+            }
+            if (subTag == 2) {
+                if (pos + 2 > limit) {
+                    return 0L;
+                }
+                int runLen = (((buf.get(pos) & 0xFF) << 8) | (buf.get(pos + 1) & 0xFF)) + 2;
+                return fillBitRange(wordBits, idx12, idx12 + runLen, words);
+            }
+            if (pos + 2 > limit) {
+                return 0L;
+            }
+            int lens = buf.get(pos++) & 0xFF;
+            int runLen0 = (lens >>> 4) + 1;
+            int runLen1 = (lens & 0x0F) + 1;
+            long mask = fillBitRange(wordBits, idx12, idx12 + runLen0, words);
+            int adjGap = buf.get(pos++) & 0xFF;
+            if (adjGap >= 240) {
+                if (pos >= limit) {
+                    return mask;
+                }
+                adjGap = ((adjGap & 0x0F) << 8) | (buf.get(pos) & 0xFF);
+            }
+            int start1 = idx12 + runLen0 + 1 + adjGap;
+            return mask | fillBitRange(wordBits, start1, start1 + runLen1, words);
+        }
+
+        if (tag == LcaSectionCodec.TAG_BITMAP) {
+            long mask = 0L;
+            if (countOrIdx == 512 || (countOrIdx & 0x1000) != 0) {
+                int byteLen = (countOrIdx == 512) ? 512 : (countOrIdx & 0x0FFF);
+                int bmpWords = Math.min(words, byteLen >>> 3);
+                for (int w = 0; w < bmpWords && pos + (w << 3) + 8 <= limit; w++) {
+                    long bits = readLongBE(buf, littleEndian, pos + (w << 3));
+                    if (bits != 0L) {
+                        wordBits[w] |= bits;
+                        mask |= (1L << w);
+                    }
+                }
+                return mask;
+            }
+            if (pos + 8 > limit) {
+                return 0L;
+            }
+            long wm = readLongBE(buf, littleEndian, pos);
+            int wOff = pos + 8;
+            long m2 = wm;
+            while (m2 != 0L && wOff + 8 <= limit) {
+                int w = Long.numberOfTrailingZeros(m2);
+                m2 &= (m2 - 1L);
+                long bits = readLongBE(buf, littleEndian, wOff);
+                wOff += 8;
+                if (w < words && bits != 0L) {
+                    wordBits[w] |= bits;
+                    mask |= (1L << w);
+                }
+            }
+            return mask;
+        }
+
+        long mask = 0L;
+        if (tag == LcaSectionCodec.TAG_DELTA_ARRAY) {
+            int count = countOrIdx;
+            int cursor = 0;
+            int maxVoxels = words << 6;
+            for (int r = 0; r < count && pos < limit; r++) {
+                int adjGap = buf.get(pos++) & 0xFF;
+                if (adjGap >= 240) {
+                    if (pos >= limit) {
+                        break;
+                    }
+                    adjGap = ((adjGap & 0x0F) << 8) | (buf.get(pos++) & 0xFF);
+                }
+                cursor += (r == 0) ? adjGap : (adjGap + 1);
+                if (cursor >= 0 && cursor < maxVoxels) {
+                    int w = cursor >>> 6;
+                    wordBits[w] |= (1L << (cursor & 63));
+                    mask |= (1L << w);
+                }
+                cursor++;
+            }
+            return mask;
+        }
+
+        // TAG_DELTA_RUN
+        int runCount = countOrIdx & 0x0FFF;
+        int subMode = (countOrIdx >>> 12) & 3;
+        int lBits = 4 - subMode;
+        int gMax = (1 << (4 + subMode)) - 1;
+        int lMax = (1 << lBits) - 1;
+        int cursor = 0;
+        for (int r = 0; r < runCount && pos < limit; r++) {
+            int tok = buf.get(pos++) & 0xFF;
+            int adjGap = (tok >>> lBits) & gMax;
+            int lenM1 = tok & lMax;
+            if (adjGap == gMax) {
+                if (pos >= limit) {
+                    break;
+                }
+                int b0 = buf.get(pos++) & 0xFF;
+                if (b0 < 240) {
+                    adjGap += b0;
+                } else {
+                    if (pos >= limit) {
+                        break;
+                    }
+                    adjGap += ((b0 & 0x0F) << 8) | (buf.get(pos++) & 0xFF);
+                }
+            }
+            if (lenM1 == lMax) {
+                if (pos < limit && buf.get(pos) >= 0) {
+                    lenM1 += buf.get(pos++);
+                } else {
+                    int val = 0;
+                    int shift = 0;
+                    while (pos < limit) {
+                        int b = buf.get(pos++) & 0xFF;
+                        val |= (b & 0x7F) << shift;
+                        if ((b & 0x80) == 0) {
+                            break;
+                        }
+                        shift += 7;
+                    }
+                    lenM1 += val;
+                }
+            }
+            cursor += (r == 0) ? adjGap : (adjGap + 1);
+            int runEnd = cursor + lenM1 + 1;
+            mask |= fillBitRange(wordBits, cursor, runEnd, words);
+            cursor = runEnd;
+        }
+        return mask;
     }
 
     private static long markRunRange(int start, int end, int words, int[] perWordCounts) {

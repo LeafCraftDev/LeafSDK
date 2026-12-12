@@ -485,7 +485,12 @@ final class LcaOffHeapModeAView {
             return 0;
         }
         LcaDeltaRoaringReadIndex idx = this.readIndex;
-        if (idx == null) {
+        if (idx != null) {
+            int fast = idx.queryOrdinalInMemory(targetActive);
+            if (fast >= 0) {
+                return fast;
+            }
+        } else {
             idx = LcaDeltaRoaringReadIndex.build(
                     this.slabBuf,
                     this.payloadOffset,

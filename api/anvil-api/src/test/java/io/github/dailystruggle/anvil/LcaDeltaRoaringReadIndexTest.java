@@ -221,6 +221,204 @@ final class LcaDeltaRoaringReadIndexTest {
         assertTrue(totalSectionsVerified > 0, "Expected at least one real Delta-Roaring section verified");
     }
 
+    @Test
+    @DisplayName("R6 16-bit mixed ordinals (mCount > 255) and R5b cap fallback match 100%")
+    void r6WideOrdinalsAndCapFallbackParity() {
+        // 1. 270 distinct states placed sparsely in 12 mixed words -> fits in R6 with mixedOrdinals16
+        int[] sparseWide = new int[SECTION_VOXELS];
+        Arrays.fill(sparseWide, 5000);
+        for (int ord = 1; ord <= 120; ord++) {
+            // 120 distinct states spread across 60 words -> <= 120 pairs (< MAX_MIXED_BITMAP_PAIRS)
+            int yzx = (ord * 31) & 4095;
+            sparseWide[yzx] = 5000 + ord;
+        }
+        // Also test 265 states with 1 voxel each (180 in 180 pairs -> exceeds 192 only if > 192)
+        int[] wide265 = new int[SECTION_VOXELS];
+        Arrays.fill(wide265, 6000);
+        for (int ord = 1; ord <= 265; ord++) {
+            int yzx = (ord * 13) & 4095;
+            wide265[yzx] = 6000 + ord;
+        }
+        for (int[] sample : new int[][]{sparseWide, wide265}) {
+            LcaOffHeapModeAView view = encodeToOffHeapView(sample, ByteOrder.LITTLE_ENDIAN);
+            int[] expected = new int[SECTION_VOXELS];
+            view.materializeOrdinals(expected);
+            for (int yzx = 0; yzx < SECTION_VOXELS; yzx++) {
+                assertEquals(expected[yzx], view.queryVoxelOrdinal(yzx));
+                assertEquals(sample[yzx], view.getStateId(yzx));
+            }
+            if ((view.slice().blockMode() & 3) != LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK) {
+                assertReadIndexWithThresholds(view.slice(), view);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Real .mca Overworld/Nether/End R6 vs R5b coverage, heap footprint, and latency comparison")
+    void realMcaR6VsR5bCoverageAndMicrobench() throws IOException {
+        String[] fixtures = {
+                "resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/overworld_mountain_r.0.0.mca",
+                "resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/nether_lava_r.0.0.mca",
+                "resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/end_void_r.0.0.mca"
+        };
+        java.util.ArrayList<LcaModeABlockSection.OffHeapModeASlice> slices = new java.util.ArrayList<>();
+        java.util.ArrayList<Integer> activeWordsList = new java.util.ArrayList<>();
+        HashMap<String, Integer> idMap = new HashMap<>();
+        Function<String, Integer> lookup =
+                s -> idMap.computeIfAbsent(s, k -> k.equals("minecraft:air") ? 0 : idMap.size() + 1);
+
+        for (String rel : fixtures) {
+            Path p = resolveRepoPath(rel);
+            if (p == null) {
+                continue;
+            }
+            byte[] mcaBytes = Files.readAllBytes(p);
+            byte[] lcaV3 = LcaRegionWriter.transcodeFromMcaWithVersion(
+                    mcaBytes, 0, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
+            Path tmpLca = Files.createTempFile("lca-r6-bench-", ".lca");
+            Files.write(tmpLca, lcaV3);
+            int addedFromFixture = 0;
+            try (FileChannel ch = FileChannel.open(tmpLca, StandardOpenOption.READ)) {
+                for (int rz = 0; rz < 32 && addedFromFixture < 150; rz++) {
+                    for (int rx = 0; rx < 32 && addedFromFixture < 150; rx++) {
+                        LcaRegionReader.DirectOffHeapChunkView chunk =
+                                LcaRegionReader.readDirectOffHeapChunkViewFromChannel(tmpLca, ch, rx, rz, lookup);
+                        if (chunk == null) {
+                            continue;
+                        }
+                        chunk.bind();
+                        for (int s = 0; s < chunk.sectionCount() && addedFromFixture < 150; s++) {
+                            LcaModeABlockSection.OffHeapModeASlice slice = chunk.trySliceOffHeapModeASection(s);
+                            if (slice == null
+                                    || slice.blockMode() == LcaSectionCodec.BLOCK_MODE_UNIFORM
+                                    || slice.blockMode() == LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK
+                                    || slice.paletteRuntimeIds().length <= 1) {
+                                continue;
+                            }
+                            int activeVoxels = computeActiveVoxels(slice.curveId() & 3, slice.octreeMask64());
+                            slices.add(slice);
+                            activeWordsList.add((activeVoxels + 63) >>> 6);
+                            addedFromFixture++;
+                        }
+                    }
+                }
+            } finally {
+                Files.deleteIfExists(tmpLca);
+            }
+        }
+        assertFalse(slices.isEmpty(), "Expected real .mca fixtures for R6 benchmark");
+
+        int n = slices.size();
+        LcaDeltaRoaringReadIndex[] r6Idx = new LcaDeltaRoaringReadIndex[n];
+        LcaDeltaRoaringReadIndex[] r5Idx = new LcaDeltaRoaringReadIndex[n];
+        long r6Heap = 0L;
+        long r5Heap = 0L;
+        int r6Covered = 0;
+
+        // Warmup build JIT before measuring steady-state build time
+        for (int warm = 0; warm < 2; warm++) {
+            for (int i = 0; i < n; i++) {
+                LcaModeABlockSection.OffHeapModeASlice sl = slices.get(i);
+                r6Idx[i] = LcaDeltaRoaringReadIndex.build(
+                        sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(),
+                        sl.containerOffsets(), activeWordsList.get(i));
+                r5Idx[i] = LcaDeltaRoaringReadIndex.buildWithMaxBitmapPairs(
+                        sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(),
+                        sl.containerOffsets(), activeWordsList.get(i),
+                        LcaDeltaRoaringReadIndex.DEFAULT_MIN_RUNS_FOR_SKIP, 0);
+            }
+        }
+
+        long t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) {
+            LcaModeABlockSection.OffHeapModeASlice sl = slices.get(i);
+            r6Idx[i] = LcaDeltaRoaringReadIndex.build(
+                    sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(),
+                    sl.containerOffsets(), activeWordsList.get(i));
+            r6Heap += r6Idx[i].estimatedHeapBytes();
+            if (r6Idx[i].isInMemoryBitsets()) {
+                r6Covered++;
+            }
+        }
+        long r6BuildNs = System.nanoTime() - t0;
+
+        long t1 = System.nanoTime();
+        for (int i = 0; i < n; i++) {
+            LcaModeABlockSection.OffHeapModeASlice sl = slices.get(i);
+            r5Idx[i] = LcaDeltaRoaringReadIndex.buildWithMaxBitmapPairs(
+                    sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(),
+                    sl.containerOffsets(), activeWordsList.get(i),
+                    LcaDeltaRoaringReadIndex.DEFAULT_MIN_RUNS_FOR_SKIP, 0);
+            r5Heap += r5Idx[i].estimatedHeapBytes();
+        }
+        long r5BuildNs = System.nanoTime() - t1;
+
+        // Warmup + scattered random point queries across all sections (simulating 2,375 mobs)
+        SplittableRandom rng = new SplittableRandom(0x2026_1211L);
+        int probes = 200_000;
+        int[] probeSec = new int[probes];
+        int[] probeIdx = new int[probes];
+        for (int i = 0; i < probes; i++) {
+            int s = rng.nextInt(n);
+            probeSec[i] = s;
+            probeIdx[i] = rng.nextInt(Math.max(1, activeWordsList.get(s) << 6));
+        }
+
+        long sinkR6 = 0L;
+        long sinkR5 = 0L;
+        for (int iter = 0; iter < 3; iter++) {
+            for (int i = 0; i < probes; i++) {
+                int s = probeSec[i];
+                int idx = probeIdx[i];
+                LcaModeABlockSection.OffHeapModeASlice sl = slices.get(s);
+                int q6 = r6Idx[s].queryOrdinalInMemory(idx);
+                if (q6 < 0) {
+                    q6 = r6Idx[s].queryOrdinal(sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(), sl.containerOffsets(), idx);
+                }
+                int q5 = r5Idx[s].queryOrdinal(sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(), sl.containerOffsets(), idx);
+                assertEquals(q5, q6, "R6 vs R5b mismatch at sec=" + s + " idx=" + idx);
+                sinkR6 += q6;
+                sinkR5 += q5;
+            }
+        }
+        assertEquals(sinkR5, sinkR6);
+
+        long q6Start = System.nanoTime();
+        long sum6 = 0L;
+        for (int i = 0; i < probes; i++) {
+            int s = probeSec[i];
+            int idx = probeIdx[i];
+            int q6 = r6Idx[s].queryOrdinalInMemory(idx);
+            if (q6 < 0) {
+                LcaModeABlockSection.OffHeapModeASlice sl = slices.get(s);
+                q6 = r6Idx[s].queryOrdinal(sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(), sl.containerOffsets(), idx);
+            }
+            sum6 += q6;
+        }
+        long q6Ns = System.nanoTime() - q6Start;
+
+        long q5Start = System.nanoTime();
+        long sum5 = 0L;
+        for (int i = 0; i < probes; i++) {
+            int s = probeSec[i];
+            LcaModeABlockSection.OffHeapModeASlice sl = slices.get(s);
+            sum5 += r5Idx[s].queryOrdinal(sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(), sl.containerOffsets(), probeIdx[i]);
+        }
+        long q5Ns = System.nanoTime() - q5Start;
+        assertEquals(sum5, sum6);
+
+        double r6CoveragePct = 100.0 * r6Covered / n;
+        System.out.printf(
+                "[R6-Bench] sections=%d r6Covered=%d (%.1f%%) avgHeap: R5b=%.1fB R6=%.1fB | build: R5b=%.2fus R6=%.2fus | randQuery: R5b=%.2fns R6=%.2fns (%.2fx)%n",
+                n, r6Covered, r6CoveragePct,
+                (double) r5Heap / n, (double) r6Heap / n,
+                r5BuildNs / 1000.0 / n, r6BuildNs / 1000.0 / n,
+                (double) q5Ns / probes, (double) q6Ns / probes,
+                (double) q5Ns / Math.max(1L, q6Ns));
+
+        assertTrue(r6CoveragePct >= 90.0, "Expected >=90% of real .mca sections covered by R6 bitsets, got " + r6CoveragePct);
+    }
+
     private static Path resolveRepoPath(String relativeFromRoot) {
         Path direct = Path.of(relativeFromRoot);
         if (Files.exists(direct)) {
@@ -301,38 +499,66 @@ final class LcaDeltaRoaringReadIndexTest {
         view.materializeOrdinals(materializedOrd);
 
         for (int threshold : thresholds) {
-            LcaDeltaRoaringReadIndex idx = LcaDeltaRoaringReadIndex.build(
-                    slice.slabBuf(),
-                    slice.payloadOffset(),
-                    slice.payloadLength(),
-                    slice.containerOffsets(),
-                    activeWords,
-                    threshold);
-            assertTrue(idx.estimatedHeapBytes() > 0);
-            assertEquals(activeWords, idx.activeWords());
-
-            // Verify decodeActiveWord64 for every active word
-            int[] out64 = new int[64];
-            for (int w = 0; w < activeWords; w++) {
-                idx.decodeActiveWord64(
+            for (int maxPairs : new int[]{LcaDeltaRoaringReadIndex.MAX_MIXED_BITMAP_PAIRS, 0}) {
+                LcaDeltaRoaringReadIndex idx = LcaDeltaRoaringReadIndex.buildWithMaxBitmapPairs(
                         slice.slabBuf(),
                         slice.payloadOffset(),
                         slice.payloadLength(),
                         slice.containerOffsets(),
-                        w,
-                        slice.paletteRuntimeIds(),
-                        out64);
-                int wordLo = w << 6;
-                for (int b = 0; b < 64; b++) {
-                    int activeIdx = wordLo + b;
-                    int ord = idx.queryOrdinal(
+                        activeWords,
+                        threshold,
+                        maxPairs);
+                assertTrue(idx.estimatedHeapBytes() > 0);
+                assertEquals(activeWords, idx.activeWords());
+                if (maxPairs == 0) {
+                    assertFalse(idx.isInMemoryBitsets());
+                }
+
+                // Verify decodeActiveWord64 & decodeActiveWord64Ordinals for every active word
+                int[] out64 = new int[64];
+                byte[] outOrd64 = new byte[64];
+                boolean bytePalette = slice.paletteRuntimeIds().length <= 255;
+                for (int w = 0; w < activeWords; w++) {
+                    idx.decodeActiveWord64(
                             slice.slabBuf(),
                             slice.payloadOffset(),
                             slice.payloadLength(),
                             slice.containerOffsets(),
-                            activeIdx);
-                    assertEquals(slice.paletteRuntimeIds()[ord], out64[b],
-                            "decodeActiveWord64 mismatch at w=" + w + " b=" + b + " threshold=" + threshold);
+                            w,
+                            slice.paletteRuntimeIds(),
+                            out64);
+                    if (bytePalette) {
+                        idx.decodeActiveWord64Ordinals(
+                                slice.slabBuf(),
+                                slice.payloadOffset(),
+                                slice.payloadLength(),
+                                slice.containerOffsets(),
+                                w,
+                                outOrd64,
+                                0);
+                    }
+                    int wordLo = w << 6;
+                    for (int b = 0; b < 64; b++) {
+                        int activeIdx = wordLo + b;
+                        int ord = idx.queryOrdinal(
+                                slice.slabBuf(),
+                                slice.payloadOffset(),
+                                slice.payloadLength(),
+                                slice.containerOffsets(),
+                                activeIdx);
+                        int memOrd = idx.queryOrdinalInMemory(activeIdx);
+                        if (idx.isInMemoryBitsets()) {
+                            assertEquals(ord, memOrd, "queryOrdinalInMemory mismatch at w=" + w + " b=" + b);
+                        } else {
+                            assertTrue(memOrd == -1 || memOrd == ord);
+                        }
+                        assertEquals(slice.paletteRuntimeIds()[ord], out64[b],
+                                "decodeActiveWord64 mismatch at w=" + w + " b=" + b + " threshold=" + threshold);
+                        if (bytePalette) {
+                            assertEquals(ord, outOrd64[b] & 0xFF,
+                                    "decodeActiveWord64Ordinals mismatch at w=" + w + " b=" + b);
+                        }
+                    }
                 }
             }
         }

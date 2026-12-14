@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.locks.StampedLock;
 
 /**
  * Disk-backed `.lca` region-folder storage manager and `RegionFile` stream hook
@@ -44,9 +45,11 @@ import java.util.concurrent.atomic.AtomicLongArray;
  * @governedBy anvil-api-ADR-003
  * @governedBy anvil-api-ADR-002
  * @governedBy anvil-api-ADR-007
+ * @governedBy goldleaf-ADR-050
  * @governedBy leafanvil-ADR-005
  * @governedBy leafanvil-ADR-006
  * @governedBy ADR-115
+ * @trace REQ-RTP-S-002
  * @trace REQ-RTP-S-004
  * @trace REQ-RTP-S-005
  */
@@ -176,7 +179,6 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
     private final int minSectionY;
     private final int sectionCount;
     private final int defaultDataVersion;
-    private final int lcd2Level;
     private final boolean autoMigrateLegacy;
     private final boolean backupMigratedLegacyFiles;
     private final int maxOpenRegions;
@@ -195,7 +197,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
 
     private final ConcurrentHashMap<Long, LcaRegionWriter.LcaLiveArchive> regionCache =
             new ConcurrentHashMap<>(64);
-    private final Object[] regionLockStripes = createRegionLockStripes();
+    private final StampedLock[] regionReadWriteLocks = createRegionReadWriteLocks();
     private final Set<Long> recentRegionKeys = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<Long> regionEvictionQueue = new ConcurrentLinkedQueue<>();
     private final ConcurrentHashMap<Long, FileChannel> readChannelCache =
@@ -235,17 +237,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     public LcaRegionFileStorage(Path storageDirectory) {
-        this(storageDirectory, true);
-    }
-
-    public LcaRegionFileStorage(Path storageDirectory, boolean modeBLcd2) {
         this(
                 storageDirectory,
                 inferStorageKindFromPath(storageDirectory),
                 -4,
                 24,
                 4671,
-                modeBLcd2 ? 1 : 0,
                 true,
                 true,
                 DEFAULT_MAX_OPEN_REGIONS,
@@ -258,32 +255,6 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             int minSectionY,
             int sectionCount,
             int defaultDataVersion,
-            boolean modeBLcd2,
-            boolean autoMigrateLegacy,
-            boolean backupMigratedLegacyFiles,
-            int maxOpenRegions,
-            double compactFragmentationThreshold
-    ) {
-        this(
-                storageDirectory,
-                storageKind,
-                minSectionY,
-                sectionCount,
-                defaultDataVersion,
-                modeBLcd2 ? 1 : 0,
-                autoMigrateLegacy,
-                backupMigratedLegacyFiles,
-                maxOpenRegions,
-                compactFragmentationThreshold);
-    }
-
-    public LcaRegionFileStorage(
-            Path storageDirectory,
-            int storageKind,
-            int minSectionY,
-            int sectionCount,
-            int defaultDataVersion,
-            int lcd2Level,
             boolean autoMigrateLegacy,
             boolean backupMigratedLegacyFiles,
             int maxOpenRegions,
@@ -297,7 +268,6 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         this.minSectionY = minSectionY;
         this.sectionCount = Math.max(1, sectionCount);
         this.defaultDataVersion = defaultDataVersion;
-        this.lcd2Level = LcaRegionWriter.normalizeLcd2Level(lcd2Level);
         this.autoMigrateLegacy = autoMigrateLegacy;
         this.backupMigratedLegacyFiles = backupMigratedLegacyFiles;
         this.maxOpenRegions = Math.max(1, maxOpenRegions);
@@ -603,14 +573,6 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         return storageKind;
     }
 
-    public int lcd2Level() {
-        return lcd2Level;
-    }
-
-    public boolean modeBLcd2() {
-        return lcd2Level > 0;
-    }
-
     public int openRegionCount() {
         return regionCache.size();
     }
@@ -654,6 +616,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             readChannelCache.put(key, opened);
         }
         readChannelEvictionQueue.offer(key);
+        int myStripe = regionLockStripeIndex(key);
         int maxScans = (maxOpenRegions << 1) + 8;
         int scans = 0;
         while (readChannelCache.size() > maxOpenRegions && scans++ < maxScans) {
@@ -672,9 +635,26 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                 readChannelEvictionQueue.offer(eldestKey);
                 continue;
             }
-            FileChannel evicted = readChannelCache.remove(eldestKey);
-            if (evicted != null) {
-                evicted.close();
+            // Caller holds readLock(key); never acquire writeLock on the same stripe or block on
+            // another stripe (prevents self-deadlock and AB-BA deadlock, goldleaf-ADR-050 NETVFS-03).
+            int eldestStripe = regionLockStripeIndex(eldestKey);
+            if (eldestStripe == myStripe) {
+                readChannelEvictionQueue.offer(eldestKey);
+                continue;
+            }
+            StampedLock eldestLock = regionReadWriteLocks[eldestStripe];
+            long wStamp = eldestLock.tryWriteLock();
+            if (wStamp == 0L) {
+                readChannelEvictionQueue.offer(eldestKey);
+                continue;
+            }
+            try {
+                FileChannel evicted = readChannelCache.remove(eldestKey);
+                if (evicted != null) {
+                    evicted.close();
+                }
+            } finally {
+                eldestLock.unlockWrite(wStamp);
             }
         }
         return opened;
@@ -723,60 +703,74 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         if (!immediate && misses.incrementAndGet() < readAheadTriggerReads) {
             return null;
         }
-        synchronized (regionLock(key)) {
-            if (regionCache.containsKey(key) || !ch.isOpen()) {
-                return null;
-            }
-            SoftReference<ByteBuffer> recheck = readAheadRegionDirectBufs.get(key);
-            if (recheck != null) {
-                ByteBuffer cached = recheck.get();
-                if (cached != null) {
-                    return cached;
-                }
-            }
-            long fileSize = ch.size();
-            if (fileSize <= 0L || fileSize > readAheadMaxBytes || fileSize > MAX_READ_AHEAD_TOTAL_BYTES) {
-                misses.set(0);
-                return null;
-            }
-            int len = (int) fileSize;
-            ByteBuffer directBuf = ByteBuffer.allocateDirect(len);
-            long pos = 0L;
-            while (directBuf.hasRemaining()) {
-                int n = ch.read(directBuf, pos);
-                if (n < 0) {
-                    break;
-                }
-                pos += n;
-            }
-            if (pos < fileSize) {
-                return null;
-            }
-            directBuf.flip();
-            removeDirectReadAheadEntry(key);
-            readAheadRegionDirectBufs.put(key, new SoftReference<>(directBuf));
-            readAheadRegionDirectSizes.put(key, len);
-            readAheadDirectTotalBytes.addAndGet(len);
-            readAheadDirectEvictionQueue.offer(key);
-            int maxEvictScans = (MAX_READ_AHEAD_REGIONS << 2) + 8;
-            int scans = 0;
-            while ((readAheadRegionDirectBufs.size() > MAX_READ_AHEAD_REGIONS
-                    || readAheadDirectTotalBytes.get() > MAX_READ_AHEAD_TOTAL_BYTES)
-                    && scans++ < maxEvictScans) {
-                Long eldest = readAheadDirectEvictionQueue.poll();
-                if (eldest == null) {
-                    break;
-                }
-                if (eldest.longValue() == key) {
-                    readAheadDirectEvictionQueue.offer(eldest);
-                    break;
-                }
-                removeDirectReadAheadEntry(eldest);
-            }
-            misses.set(0);
-            readOnlySequentialReadAheadCount.incrementAndGet();
-            return directBuf;
+        // Caller holds readLock(key), fencing concurrent writers/compactors/channel-close without
+        // attempting a non-reentrant readLock->writeLock upgrade (goldleaf-ADR-050 NETVFS-03).
+        if (regionCache.containsKey(key) || !ch.isOpen()) {
+            return null;
         }
+        SoftReference<ByteBuffer> recheck = readAheadRegionDirectBufs.get(key);
+        if (recheck != null) {
+            ByteBuffer cached = recheck.get();
+            if (cached != null) {
+                return cached;
+            }
+        }
+        long fileSize = ch.size();
+        if (fileSize <= 0L || fileSize > readAheadMaxBytes || fileSize > MAX_READ_AHEAD_TOTAL_BYTES) {
+            misses.set(0);
+            return null;
+        }
+        int len = (int) fileSize;
+        ByteBuffer directBuf = ByteBuffer.allocateDirect(len);
+        long pos = 0L;
+        while (directBuf.hasRemaining()) {
+            int n = ch.read(directBuf, pos);
+            if (n < 0) {
+                break;
+            }
+            pos += n;
+        }
+        if (pos < fileSize) {
+            return null;
+        }
+        directBuf.flip();
+        SoftReference<ByteBuffer> newRef = new SoftReference<>(directBuf);
+        SoftReference<ByteBuffer> raced = readAheadRegionDirectBufs.putIfAbsent(key, newRef);
+        if (raced != null) {
+            ByteBuffer existing = raced.get();
+            if (existing != null) {
+                misses.set(0);
+                return existing;
+            }
+            if (readAheadRegionDirectBufs.replace(key, raced, newRef)) {
+                Integer prevSize = readAheadRegionDirectSizes.put(key, len);
+                readAheadDirectTotalBytes.addAndGet(len - (prevSize != null ? prevSize.longValue() : 0L));
+            } else {
+                return directBuf;
+            }
+        } else {
+            Integer prevSize = readAheadRegionDirectSizes.put(key, len);
+            readAheadDirectTotalBytes.addAndGet(len - (prevSize != null ? prevSize.longValue() : 0L));
+        }
+        readAheadDirectEvictionQueue.offer(key);
+        int maxEvictScans = (MAX_READ_AHEAD_REGIONS << 2) + 8;
+        int scans = 0;
+        while ((readAheadRegionDirectBufs.size() > MAX_READ_AHEAD_REGIONS
+                || readAheadDirectTotalBytes.get() > MAX_READ_AHEAD_TOTAL_BYTES)
+                && scans++ < maxEvictScans) {
+            Long eldest = readAheadDirectEvictionQueue.poll();
+            if (eldest == null) {
+                break;
+            }
+            if (eldest.longValue() == key) {
+                readAheadDirectEvictionQueue.offer(eldest);
+                break;
+            }
+            removeDirectReadAheadEntry(eldest);
+        }
+        misses.set(0);
+        readOnlySequentialReadAheadCount.incrementAndGet();
+        return directBuf;
     }
 
     @SuppressWarnings("java:S1168")
@@ -796,51 +790,59 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         if (misses.incrementAndGet() < readAheadTriggerReads) {
             return null;
         }
-        synchronized (regionLock(key)) {
-            if (regionCache.containsKey(key) || !ch.isOpen()) {
-                return null;
-            }
-            SoftReference<byte[]> recheck = readAheadRegionBytes.get(key);
-            if (recheck != null) {
-                byte[] cached = recheck.get();
-                if (cached != null) {
-                    return cached;
-                }
-            }
-            long fileSize = ch.size();
-            if (fileSize <= 0L || fileSize > readAheadMaxBytes) {
-                misses.set(0);
-                return null;
-            }
-            byte[] fullBytes = new byte[(int) fileSize];
-            ByteBuffer bb = ByteBuffer.wrap(fullBytes);
-            long pos = 0L;
-            while (bb.hasRemaining()) {
-                int n = ch.read(bb, pos);
-                if (n < 0) {
-                    break;
-                }
-                pos += n;
-            }
-            if (pos < fileSize) {
-                return null;
-            }
-            readAheadRegionBytes.put(key, new SoftReference<>(fullBytes));
-            readAheadEvictionQueue.offer(key);
-            while (readAheadRegionBytes.size() > MAX_READ_AHEAD_REGIONS) {
-                Long eldest = readAheadEvictionQueue.poll();
-                if (eldest == null || eldest.longValue() == key) {
-                    if (eldest != null) {
-                        readAheadEvictionQueue.offer(eldest);
-                    }
-                    break;
-                }
-                readAheadRegionBytes.remove(eldest);
-            }
-            misses.set(0);
-            readOnlySequentialReadAheadCount.incrementAndGet();
-            return fullBytes;
+        // Caller holds readLock(key), fencing concurrent writers/compactors/channel-close.
+        if (regionCache.containsKey(key) || !ch.isOpen()) {
+            return null;
         }
+        SoftReference<byte[]> recheck = readAheadRegionBytes.get(key);
+        if (recheck != null) {
+            byte[] cached = recheck.get();
+            if (cached != null) {
+                return cached;
+            }
+        }
+        long fileSize = ch.size();
+        if (fileSize <= 0L || fileSize > readAheadMaxBytes) {
+            misses.set(0);
+            return null;
+        }
+        byte[] fullBytes = new byte[(int) fileSize];
+        ByteBuffer bb = ByteBuffer.wrap(fullBytes);
+        long pos = 0L;
+        while (bb.hasRemaining()) {
+            int n = ch.read(bb, pos);
+            if (n < 0) {
+                break;
+            }
+            pos += n;
+        }
+        if (pos < fileSize) {
+            return null;
+        }
+        SoftReference<byte[]> newRef = new SoftReference<>(fullBytes);
+        SoftReference<byte[]> raced = readAheadRegionBytes.putIfAbsent(key, newRef);
+        if (raced != null) {
+            byte[] existing = raced.get();
+            if (existing != null) {
+                misses.set(0);
+                return existing;
+            }
+            readAheadRegionBytes.replace(key, raced, newRef);
+        }
+        readAheadEvictionQueue.offer(key);
+        while (readAheadRegionBytes.size() > MAX_READ_AHEAD_REGIONS) {
+            Long eldest = readAheadEvictionQueue.poll();
+            if (eldest == null || eldest.longValue() == key) {
+                if (eldest != null) {
+                    readAheadEvictionQueue.offer(eldest);
+                }
+                break;
+            }
+            readAheadRegionBytes.remove(eldest);
+        }
+        misses.set(0);
+        readOnlySequentialReadAheadCount.incrementAndGet();
+        return fullBytes;
     }
 
     private LcaRegionReader.CachedFileHeader resolveReadHeader(
@@ -857,40 +859,48 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         }
         FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
         if (ch != null) {
-            try {
-                LcaRegionReader.CachedFileHeader loaded = LcaRegionReader.getOrLoadFileHeader(lcaFile, ch);
-                if (loaded != null) {
-                    populatePresenceBitset(key, loaded);
-                }
-                return loaded;
-            } catch (java.nio.channels.ClosedChannelException race) {
-                synchronized (regionLock(key)) {
-                    closeReadChannel(key);
-                    FileChannel fresh = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                    LcaRegionReader.CachedFileHeader loaded = fresh != null ? LcaRegionReader.getOrLoadFileHeader(lcaFile, fresh) : null;
-                    if (loaded != null) {
-                        populatePresenceBitset(key, loaded);
-                    }
-                    return loaded;
-                }
+            LcaRegionReader.CachedFileHeader loaded = LcaRegionReader.getOrLoadFileHeader(lcaFile, ch);
+            if (loaded != null) {
+                populatePresenceBitset(key, loaded);
             }
+            return loaded;
         }
         return null;
     }
 
     /**
      * Strictly non-blocking, zero-I/O in-memory chunk presence probe safe for Folia region tick
-     * threads ({@code goldleaf-ADR-040}, {@code S-005}).
+     * threads ({@code goldleaf-ADR-040}, {@code goldleaf-ADR-050} {@code NETVFS-03/06}, {@code S-005}).
      */
     public PresenceState tryCheckPresenceNonBlocking(int chunkX, int chunkZ) {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
+        long opt = lock.tryOptimisticRead();
+        if (opt != 0L) {
+            PresenceState result = probePresenceInMemory(regionX, regionZ, key, chunkX & 31, chunkZ & 31);
+            if (lock.validate(opt)) {
+                return result;
+            }
+        }
+        long rStamp = lock.tryReadLock();
+        if (rStamp == 0L) {
+            return PresenceState.UNKNOWN_COLD_REGION;
+        }
+        try {
+            return probePresenceInMemory(regionX, regionZ, key, chunkX & 31, chunkZ & 31);
+        } finally {
+            lock.unlockRead(rStamp);
+        }
+    }
+
+    private PresenceState probePresenceInMemory(
+            int regionX, int regionZ, long key, int rx, int rz
+    ) {
         if (knownMissingRegions.contains(key)) {
             return PresenceState.ABSENT;
         }
-        int rx = chunkX & 31;
-        int rz = chunkZ & 31;
         AtomicLongArray bits = regionPresenceBitsets.get(key);
         if (bits != null) {
             int slot = (rz << 5) | rx;
@@ -900,8 +910,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         }
         LcaRegionWriter.LcaLiveArchive cached = regionCache.get(key);
         if (cached != null) {
-            populatePresenceBitset(key, cached);
-            return cached.hasChunk(rx, rz) ? PresenceState.PRESENT : PresenceState.ABSENT;
+            return cached.hasChunkNonBlocking(rx, rz) ? PresenceState.PRESENT : PresenceState.ABSENT;
         }
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
         LcaRegionReader.CachedFileHeader fast = LcaRegionReader.peekCachedFileHeader(lcaFile);
@@ -982,95 +991,48 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
-        if (knownMissingRegions.contains(key)) {
-            return false;
-        }
         int rx = chunkX & 31;
         int rz = chunkZ & 31;
-        LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
-        if (cached != null) {
-            return cached.hasChunk(rx, rz);
-        }
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
-        LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
-        if (header != null) {
-            return header.isOccupied(rx, rz);
+        StampedLock lock = regionReadWriteLock(key);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long stamp = lock.readLock();
+            try {
+                if (knownMissingRegions.contains(key)) {
+                    return false;
+                }
+                LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
+                if (cached != null) {
+                    return cached.hasChunk(rx, rz);
+                }
+                LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
+                if (header != null) {
+                    return header.isOccupied(rx, rz);
+                }
+                if (!autoMigrateLegacy || attempt > 0) {
+                    knownMissingRegions.add(key);
+                    return false;
+                }
+            } finally {
+                lock.unlockRead(stamp);
+            }
+            if (getOrOpenRegion(regionX, regionZ, false) == null) {
+                return false;
+            }
         }
-        if (!autoMigrateLegacy) {
-            knownMissingRegions.add(key);
-            return false;
-        }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, false);
-        if (archive == null) {
-            return false;
-        }
-        return archive.hasChunk(rx, rz);
+        return false;
     }
 
     /**
      * `RegionFile#getChunkDataInputStream(ChunkPos)` equivalent at world chunk coordinates `(chunkX, chunkZ)`.
      */
     public DataInputStream getChunkDataInputStream(int chunkX, int chunkZ) throws IOException {
-        int regionX = chunkX >> 5;
-        int regionZ = chunkZ >> 5;
-        long key = packRegionKey(regionX, regionZ);
-        if (knownMissingRegions.contains(key)) {
+        if (!doesChunkExist(chunkX, chunkZ)) {
             return null;
         }
-        int rx = chunkX & 31;
-        int rz = chunkZ & 31;
-        LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
-        if (cached != null) {
-            return cached.getChunkDataInputStream(rx, rz);
-        }
-        Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
-        LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
-        if (header != null) {
-            if (!header.isOccupied(rx, rz)) {
-                return null;
-            }
-            return new DataInputStream(new java.io.BufferedInputStream(
-                    new LcaRegionWriter.LazyChunkNbtInputStream(() -> {
-                        LcaRegionWriter.LcaLiveArchive live = getOpenRegionIfCached(regionX, regionZ);
-                        if (live != null) {
-                            return live.readChunkNbtBytes(rx, rz);
-                        }
-                        try {
-                            FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                            SoftReference<ByteBuffer> directRef = readAheadRegionDirectBufs.get(key);
-                            ByteBuffer cachedDirect = directRef != null ? directRef.get() : null;
-                            if (cachedDirect != null) {
-                                return LcaRegionReader.readChunkNbtBytesFromDirectBuffer(header, ch, cachedDirect, rx, rz);
-                            }
-                            byte[] prefetched = getOrPromoteReadAheadRegionBytes(key, ch);
-                            if (prefetched != null) {
-                                return LcaRegionReader.INSTANCE.readChunkNbtBytes(prefetched, rx, rz);
-                            }
-                            return LcaRegionReader.readChunkNbtBytesFromChannel(lcaFile, ch, rx, rz);
-                        } catch (CorruptRegionEntryException | java.nio.channels.ClosedChannelException race) {
-                            synchronized (regionLock(key)) {
-                                LcaRegionWriter.LcaLiveArchive lockedLive = getOpenRegionIfCached(regionX, regionZ);
-                                if (lockedLive != null) {
-                                    return lockedLive.readChunkNbtBytes(rx, rz);
-                                }
-                                LcaRegionReader.invalidateFileCache(lcaFile);
-                                closeReadChannel(key);
-                                FileChannel fresh = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                                return LcaRegionReader.readChunkNbtBytesFromChannel(lcaFile, fresh, rx, rz);
-                            }
-                        }
-                    }),
-                    8192));
-        }
-        if (!autoMigrateLegacy) {
-            knownMissingRegions.add(key);
-            return null;
-        }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, false);
-        if (archive == null) {
-            return null;
-        }
-        return archive.getChunkDataInputStream(rx, rz);
+        return new DataInputStream(new java.io.BufferedInputStream(
+                new LcaRegionWriter.LazyChunkNbtInputStream(() -> readChunkNbtBytes(chunkX, chunkZ)),
+                8192));
     }
 
     /**
@@ -1130,43 +1092,51 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
-        if (knownMissingRegions.contains(key)) {
-            return null;
-        }
         int rx = chunkX & 31;
         int rz = chunkZ & 31;
-        LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
-        if (cached != null) {
-            AnvilReader.ChunkEntry entry = cached.readChunkEntry(rx, rz);
-            return entry == null ? null : entry.root;
-        }
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
-        LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
-        if (header != null) {
-            if (!header.isOccupied(rx, rz)) {
+        StampedLock lock = regionReadWriteLock(key);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long stamp = lock.readLock();
+            try {
+                if (knownMissingRegions.contains(key)) {
+                    return null;
+                }
+                LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
+                if (cached != null) {
+                    AnvilReader.ChunkEntry entry = cached.readChunkEntry(rx, rz);
+                    return entry == null ? null : entry.root;
+                }
+                LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
+                if (header != null) {
+                    if (!header.isOccupied(rx, rz)) {
+                        return null;
+                    }
+                    FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
+                    if (ch == null) {
+                        return null;
+                    }
+                    AnvilReader.ChunkEntry entry = LcaRegionReader.readChunkFromChannel(lcaFile, ch, rx, rz);
+                    return entry == null ? null : entry.root;
+                }
+                if (!autoMigrateLegacy || attempt > 0) {
+                    knownMissingRegions.add(key);
+                    return null;
+                }
+            } finally {
+                lock.unlockRead(stamp);
+            }
+            if (getOrOpenRegion(regionX, regionZ, false) == null) {
                 return null;
             }
-            FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-            AnvilReader.ChunkEntry entry = LcaRegionReader.readChunkFromChannel(lcaFile, ch, rx, rz);
-            return entry == null ? null : entry.root;
         }
-        if (!autoMigrateLegacy) {
-            knownMissingRegions.add(key);
-            return null;
-        }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, false);
-        if (archive == null) {
-            return null;
-        }
-        AnvilReader.ChunkEntry entry = archive.readChunkEntry(rx, rz);
-        return entry == null ? null : entry.root;
+        return null;
     }
 
     /**
      * Reads the canonical uncompressed `.lca` `ChunkFrame` at world chunk coordinates `(chunkX, chunkZ)`
-     * using positional `FileChannel` reads + `pinHazardSlab` (Mode A zero-copy read, Mode B pure-Java
-     * `LCD2` `0x4C44` unpack) without synthesizing Mojang NBT (`leafanvil-ADR-005`, `leafanvil-ADR-006`,
-     * `REQ-RTP-S-002`, `REQ-RTP-S-005`, `@scheduler_dispatch`).
+     * using positional `FileChannel` reads + `pinHazardSlab` without synthesizing Mojang NBT
+     * (`leafanvil-ADR-005`, `leafanvil-ADR-006`, `REQ-RTP-S-002`, `REQ-RTP-S-005`, `@scheduler_dispatch`).
      */
     @SuppressWarnings("java:S1168")
     public RawChunkFrameSnapshot readRawChunkFrame(
@@ -1177,46 +1147,43 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
-        if (knownMissingRegions.contains(key)) {
-            return null;
-        }
         int rx = chunkX & 31;
         int rz = chunkZ & 31;
-        LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
-        if (cached != null) {
-            return cached.readRawChunkFrame(rx, rz, runtimeStateLookup);
-        }
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
-        LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
-        if (header != null) {
-            if (!header.isOccupied(rx, rz)) {
+        StampedLock lock = regionReadWriteLock(key);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long stamp = lock.readLock();
+            try {
+                if (knownMissingRegions.contains(key)) {
+                    return null;
+                }
+                LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
+                if (cached != null) {
+                    return cached.readRawChunkFrame(rx, rz, runtimeStateLookup);
+                }
+                LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
+                if (header != null) {
+                    if (!header.isOccupied(rx, rz)) {
+                        return null;
+                    }
+                    FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
+                    if (ch == null) {
+                        return null;
+                    }
+                    return LcaRegionReader.readRawChunkFrameFromChannel(lcaFile, ch, rx, rz, runtimeStateLookup);
+                }
+                if (!autoMigrateLegacy || attempt > 0) {
+                    knownMissingRegions.add(key);
+                    return null;
+                }
+            } finally {
+                lock.unlockRead(stamp);
+            }
+            if (getOrOpenRegion(regionX, regionZ, false) == null) {
                 return null;
             }
-            try {
-                FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                return LcaRegionReader.readRawChunkFrameFromChannel(lcaFile, ch, rx, rz, runtimeStateLookup);
-            } catch (CorruptRegionEntryException | java.nio.channels.ClosedChannelException race) {
-                synchronized (regionLock(key)) {
-                    LcaRegionWriter.LcaLiveArchive lockedLive = getOpenRegionIfCached(regionX, regionZ);
-                    if (lockedLive != null) {
-                        return lockedLive.readRawChunkFrame(rx, rz, runtimeStateLookup);
-                    }
-                    LcaRegionReader.invalidateFileCache(lcaFile);
-                    closeReadChannel(key);
-                    FileChannel fresh = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                    return LcaRegionReader.readRawChunkFrameFromChannel(lcaFile, fresh, rx, rz, runtimeStateLookup);
-                }
-            }
         }
-        if (!autoMigrateLegacy) {
-            knownMissingRegions.add(key);
-            return null;
-        }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, false);
-        if (archive == null) {
-            return null;
-        }
-        return archive.readRawChunkFrame(rx, rz, runtimeStateLookup);
+        return null;
     }
 
     /**
@@ -1233,53 +1200,49 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
-        if (knownMissingRegions.contains(key)) {
-            return null;
-        }
         int rx = chunkX & 31;
         int rz = chunkZ & 31;
-        LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
-        if (cached != null) {
-            return cached.readRawChunkFrameWithMetadata(rx, rz, runtimeStateLookup);
-        }
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
-        LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
-        if (header != null) {
-            if (!header.isOccupied(rx, rz)) {
+        StampedLock lock = regionReadWriteLock(key);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long stamp = lock.readLock();
+            try {
+                if (knownMissingRegions.contains(key)) {
+                    return null;
+                }
+                LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
+                if (cached != null) {
+                    return cached.readRawChunkFrameWithMetadata(rx, rz, runtimeStateLookup);
+                }
+                LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
+                if (header != null) {
+                    if (!header.isOccupied(rx, rz)) {
+                        return null;
+                    }
+                    FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
+                    if (ch == null) {
+                        return null;
+                    }
+                    byte[] prefetched = getOrPromoteReadAheadRegionBytes(key, ch);
+                    if (prefetched != null) {
+                        return LcaRegionReader.readRawChunkFrameWithMetadataFromBytes(
+                                header, ch, prefetched, rx, rz, runtimeStateLookup);
+                    }
+                    return LcaRegionReader.readRawChunkFrameWithMetadataFromChannel(
+                            lcaFile, ch, rx, rz, runtimeStateLookup);
+                }
+                if (!autoMigrateLegacy || attempt > 0) {
+                    knownMissingRegions.add(key);
+                    return null;
+                }
+            } finally {
+                lock.unlockRead(stamp);
+            }
+            if (getOrOpenRegion(regionX, regionZ, false) == null) {
                 return null;
             }
-            try {
-                FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                byte[] prefetched = getOrPromoteReadAheadRegionBytes(key, ch);
-                if (prefetched != null) {
-                    return LcaRegionReader.readRawChunkFrameWithMetadataFromBytes(
-                            header, ch, prefetched, rx, rz, runtimeStateLookup);
-                }
-                return LcaRegionReader.readRawChunkFrameWithMetadataFromChannel(
-                        lcaFile, ch, rx, rz, runtimeStateLookup);
-            } catch (CorruptRegionEntryException | java.nio.channels.ClosedChannelException race) {
-                synchronized (regionLock(key)) {
-                    LcaRegionWriter.LcaLiveArchive lockedLive = getOpenRegionIfCached(regionX, regionZ);
-                    if (lockedLive != null) {
-                        return lockedLive.readRawChunkFrameWithMetadata(rx, rz, runtimeStateLookup);
-                    }
-                    LcaRegionReader.invalidateFileCache(lcaFile);
-                    closeReadChannel(key);
-                    FileChannel fresh = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                    return LcaRegionReader.readRawChunkFrameWithMetadataFromChannel(
-                            lcaFile, fresh, rx, rz, runtimeStateLookup);
-                }
-            }
         }
-        if (!autoMigrateLegacy) {
-            knownMissingRegions.add(key);
-            return null;
-        }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, false);
-        if (archive == null) {
-            return null;
-        }
-        return archive.readRawChunkFrameWithMetadata(rx, rz, runtimeStateLookup);
+        return null;
     }
 
     /**
@@ -1295,59 +1258,55 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
-        if (knownMissingRegions.contains(key)) {
-            return null;
-        }
         int rx = chunkX & 31;
         int rz = chunkZ & 31;
-        LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
-        if (cached != null) {
-            return cached.readRawChunkFrameWithDirectMeta(rx, rz, runtimeStateLookup);
-        }
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
-        LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
-        if (header != null) {
-            if (!header.isOccupied(rx, rz)) {
+        StampedLock lock = regionReadWriteLock(key);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long stamp = lock.readLock();
+            try {
+                if (knownMissingRegions.contains(key)) {
+                    return null;
+                }
+                LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
+                if (cached != null) {
+                    return cached.readRawChunkFrameWithDirectMeta(rx, rz, runtimeStateLookup);
+                }
+                LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
+                if (header != null) {
+                    if (!header.isOccupied(rx, rz)) {
+                        return null;
+                    }
+                    FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
+                    if (ch == null) {
+                        return null;
+                    }
+                    byte[] prefetched = getOrPromoteReadAheadRegionBytes(key, ch);
+                    if (prefetched != null) {
+                        return LcaRegionReader.readRawChunkFrameWithDirectMetaFromBytes(
+                                header, ch, prefetched, rx, rz, runtimeStateLookup);
+                    }
+                    return LcaRegionReader.readRawChunkFrameWithDirectMetaFromChannel(
+                            lcaFile, ch, rx, rz, runtimeStateLookup);
+                }
+                if (!autoMigrateLegacy || attempt > 0) {
+                    knownMissingRegions.add(key);
+                    return null;
+                }
+            } finally {
+                lock.unlockRead(stamp);
+            }
+            if (getOrOpenRegion(regionX, regionZ, false) == null) {
                 return null;
             }
-            try {
-                FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                byte[] prefetched = getOrPromoteReadAheadRegionBytes(key, ch);
-                if (prefetched != null) {
-                    return LcaRegionReader.readRawChunkFrameWithDirectMetaFromBytes(
-                            header, ch, prefetched, rx, rz, runtimeStateLookup);
-                }
-                return LcaRegionReader.readRawChunkFrameWithDirectMetaFromChannel(
-                        lcaFile, ch, rx, rz, runtimeStateLookup);
-            } catch (CorruptRegionEntryException | java.nio.channels.ClosedChannelException race) {
-                synchronized (regionLock(key)) {
-                    LcaRegionWriter.LcaLiveArchive lockedLive = getOpenRegionIfCached(regionX, regionZ);
-                    if (lockedLive != null) {
-                        return lockedLive.readRawChunkFrameWithDirectMeta(rx, rz, runtimeStateLookup);
-                    }
-                    LcaRegionReader.invalidateFileCache(lcaFile);
-                    closeReadChannel(key);
-                    FileChannel fresh = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                    return LcaRegionReader.readRawChunkFrameWithDirectMetaFromChannel(
-                            lcaFile, fresh, rx, rz, runtimeStateLookup);
-                }
-            }
         }
-        if (!autoMigrateLegacy) {
-            knownMissingRegions.add(key);
-            return null;
-        }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, false);
-        if (archive == null) {
-            return null;
-        }
-        return archive.readRawChunkFrameWithDirectMeta(rx, rz, runtimeStateLookup);
+        return null;
     }
 
     /**
      * Reads only the raw `.lca` chunk slab and cached dictionary metadata on the calling I/O thread,
-     * returning a thread-safe {@link LcaRegionReader.DeferredChunkSlab} whose Mode B decompression
-     * and zero-NBT metadata decoding run in parallel on worker threads (`REQ-RTP-S-005`).
+     * returning a thread-safe {@link LcaRegionReader.DeferredChunkSlab} whose zero-NBT metadata
+     * decoding runs in parallel on worker threads (`REQ-RTP-S-005`).
      */
     @SuppressWarnings("java:S1168")
     public LcaRegionReader.DeferredChunkSlab readDeferredChunkSlab(
@@ -1358,63 +1317,58 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
-        if (knownMissingRegions.contains(key)) {
-            return null;
-        }
         int rx = chunkX & 31;
         int rz = chunkZ & 31;
-        LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
-        if (cached != null) {
-            return cached.readDeferredChunkSlab(rx, rz, runtimeStateLookup);
-        }
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
-        LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
-        if (header != null) {
-            if (!header.isOccupied(rx, rz)) {
+        StampedLock lock = regionReadWriteLock(key);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long stamp = lock.readLock();
+            try {
+                if (knownMissingRegions.contains(key)) {
+                    return null;
+                }
+                LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
+                if (cached != null) {
+                    return cached.readDeferredChunkSlab(rx, rz, runtimeStateLookup);
+                }
+                LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
+                if (header != null) {
+                    if (!header.isOccupied(rx, rz)) {
+                        return null;
+                    }
+                    FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
+                    if (ch == null) {
+                        return null;
+                    }
+                    byte[] prefetched = getOrPromoteReadAheadRegionBytes(key, ch);
+                    if (prefetched != null) {
+                        return LcaRegionReader.readDeferredChunkSlabFromBytes(
+                                header, ch, prefetched, rx, rz, runtimeStateLookup);
+                    }
+                    return LcaRegionReader.readDeferredChunkSlabFromChannel(
+                            lcaFile, ch, rx, rz, runtimeStateLookup);
+                }
+                if (!autoMigrateLegacy || attempt > 0) {
+                    knownMissingRegions.add(key);
+                    return null;
+                }
+            } finally {
+                lock.unlockRead(stamp);
+            }
+            if (getOrOpenRegion(regionX, regionZ, false) == null) {
                 return null;
             }
-            try {
-                FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                byte[] prefetched = getOrPromoteReadAheadRegionBytes(key, ch);
-                if (prefetched != null) {
-                    return LcaRegionReader.readDeferredChunkSlabFromBytes(
-                            header, ch, prefetched, rx, rz, runtimeStateLookup);
-                }
-                return LcaRegionReader.readDeferredChunkSlabFromChannel(
-                        lcaFile, ch, rx, rz, runtimeStateLookup);
-            } catch (CorruptRegionEntryException | java.nio.channels.ClosedChannelException race) {
-                synchronized (regionLock(key)) {
-                    LcaRegionWriter.LcaLiveArchive lockedLive = getOpenRegionIfCached(regionX, regionZ);
-                    if (lockedLive != null) {
-                        return lockedLive.readDeferredChunkSlab(rx, rz, runtimeStateLookup);
-                    }
-                    LcaRegionReader.invalidateFileCache(lcaFile);
-                    closeReadChannel(key);
-                    FileChannel fresh = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                    return LcaRegionReader.readDeferredChunkSlabFromChannel(
-                            lcaFile, fresh, rx, rz, runtimeStateLookup);
-                }
-            }
         }
-        if (!autoMigrateLegacy) {
-            knownMissingRegions.add(key);
-            return null;
-        }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, false);
-        if (archive == null) {
-            return null;
-        }
-        return archive.readDeferredChunkSlab(rx, rz, runtimeStateLookup);
+        return null;
     }
 
     /**
-     * Zero-copy off-heap Mode A read path (`anvil-api-ADR-007`, `REQ-RTP-S-005`).
+     * Zero-copy off-heap `.lca` read path (`anvil-api-ADR-007`, `REQ-RTP-S-005`).
      *
      * <p>Promotes read-only `.lca` regions into a bounded direct off-heap {@link ByteBuffer}
      * read-ahead cache (`MAX_READ_AHEAD_REGIONS = 32`, `64 MiB` total cap) via a single sequential
      * {@code FileChannel.read(directBuf, 0)} and returns an $O(1)$ {@link LcaRegionReader.DirectOffHeapChunkView}
-     * without copying chunk bytes onto the Java heap. Returns {@code null} when the chunk is absent,
-     * stored in Mode B (`codec1 != 0`), or the region is currently write-open in {@code regionCache}
+     * without copying chunk bytes onto the Java heap. Returns {@code null} when the chunk is absent
      * (caller fails closed to {@link #readDeferredChunkSlab}).</p>
      */
     @SuppressWarnings("java:S1168")
@@ -1426,27 +1380,29 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
-        if (knownMissingRegions.contains(key)) {
-            return null;
-        }
-        LcaRegionWriter.LcaLiveArchive openArchive = getOpenRegionIfCached(regionX, regionZ);
-        if (openArchive != null) {
-            return openArchive.readDirectOffHeapChunkView(chunkX & 31, chunkZ & 31, runtimeStateLookup);
-        }
         int rx = chunkX & 31;
         int rz = chunkZ & 31;
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
-        LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
-        if (header == null) {
-            if (!autoMigrateLegacy) {
-                knownMissingRegions.add(key);
-            }
-            return null;
-        }
-        if (!header.isOccupied(rx, rz)) {
-            return null;
-        }
+        StampedLock lock = regionReadWriteLock(key);
+        long stamp = lock.readLock();
         try {
+            if (knownMissingRegions.contains(key)) {
+                return null;
+            }
+            LcaRegionWriter.LcaLiveArchive openArchive = getOpenRegionIfCached(regionX, regionZ);
+            if (openArchive != null) {
+                return openArchive.readDirectOffHeapChunkView(rx, rz, runtimeStateLookup);
+            }
+            LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
+            if (header == null) {
+                if (!autoMigrateLegacy) {
+                    knownMissingRegions.add(key);
+                }
+                return null;
+            }
+            if (!header.isOccupied(rx, rz)) {
+                return null;
+            }
             FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
             if (ch == null) {
                 return null;
@@ -1458,20 +1414,8 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             }
             return LcaRegionReader.readDirectOffHeapChunkViewFromChannel(
                     lcaFile, ch, rx, rz, runtimeStateLookup);
-        } catch (CorruptRegionEntryException | java.nio.channels.ClosedChannelException race) {
-            synchronized (regionLock(key)) {
-                if (getOpenRegionIfCached(regionX, regionZ) != null) {
-                    return null;
-                }
-                LcaRegionReader.invalidateFileCache(lcaFile);
-                closeReadChannel(key);
-                FileChannel fresh = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                if (fresh == null) {
-                    return null;
-                }
-                return LcaRegionReader.readDirectOffHeapChunkViewFromChannel(
-                        lcaFile, fresh, rx, rz, runtimeStateLookup);
-            }
+        } finally {
+            lock.unlockRead(stamp);
         }
     }
 
@@ -1485,8 +1429,18 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             int runtimeStateId,
             java.util.function.IntFunction<String> runtimeIdToCanonicalState
     ) throws IOException {
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.resolveRuntimeIdToDictId(runtimeStateId, runtimeIdToCanonicalState);
+        long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
+        int dictId;
+        long stamp = lock.writeLock();
+        try {
+            LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
+            dictId = archive.resolveRuntimeIdToDictId(runtimeStateId, runtimeIdToCanonicalState);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+        evictExcessRegions(key);
+        return dictId;
     }
 
     /**
@@ -1494,8 +1448,18 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
      * (`REQ-RTP-S-005`, `@scheduler_dispatch`).
      */
     public int registerBlockStateInRegion(int regionX, int regionZ, String canonicalBlockState) throws IOException {
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.registerOrGetBlockStateId(canonicalBlockState);
+        long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
+        int id;
+        long stamp = lock.writeLock();
+        try {
+            LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
+            id = archive.registerOrGetBlockStateId(canonicalBlockState);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+        evictExcessRegions(key);
+        return id;
     }
 
     /**
@@ -1503,8 +1467,18 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
      * (`REQ-RTP-S-005`, `@scheduler_dispatch`).
      */
     public int registerBiomeInRegion(int regionX, int regionZ, String canonicalBiome) throws IOException {
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return archive.registerOrGetBiomeId(canonicalBiome);
+        long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
+        int id;
+        long stamp = lock.writeLock();
+        try {
+            LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
+            id = archive.registerOrGetBiomeId(canonicalBiome);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+        evictExcessRegions(key);
+        return id;
     }
 
     /**
@@ -1562,18 +1536,27 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
     ) throws IOException {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        byte[] spliced = archive.spliceAndCommitChunkFrameCoW(
-                chunkX & 31,
-                chunkZ & 31,
-                coldChunkFrame,
-                dirtySectionMask,
-                dirtySectionVoxels,
-                updatedSectionSkyLight,
-                updatedSectionBlockLight,
-                updatedResidualNbtOrNull
-        );
-        markChunkPresence(chunkX, chunkZ, true);
+        long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
+        byte[] spliced;
+        long stamp = lock.writeLock();
+        try {
+            LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
+            spliced = archive.spliceAndCommitChunkFrameCoW(
+                    chunkX & 31,
+                    chunkZ & 31,
+                    coldChunkFrame,
+                    dirtySectionMask,
+                    dirtySectionVoxels,
+                    updatedSectionSkyLight,
+                    updatedSectionBlockLight,
+                    updatedResidualNbtOrNull
+            );
+            markChunkPresence(chunkX, chunkZ, true);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+        evictExcessRegions(key);
         return spliced;
     }
 
@@ -1586,66 +1569,72 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
-        if (knownMissingRegions.contains(key)) {
-            return null;
-        }
         int rx = chunkX & 31;
         int rz = chunkZ & 31;
-        LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
-        if (cached != null) {
-            return cached.readChunkNbtBytes(rx, rz);
-        }
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
-        LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
-        if (header != null) {
-            if (!header.isOccupied(rx, rz)) {
+        StampedLock lock = regionReadWriteLock(key);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long stamp = lock.readLock();
+            try {
+                if (knownMissingRegions.contains(key)) {
+                    return null;
+                }
+                LcaRegionWriter.LcaLiveArchive cached = getOpenRegionIfCached(regionX, regionZ);
+                if (cached != null) {
+                    return cached.readChunkNbtBytes(rx, rz);
+                }
+                LcaRegionReader.CachedFileHeader header = resolveReadHeader(regionX, regionZ, lcaFile);
+                if (header != null) {
+                    if (!header.isOccupied(rx, rz)) {
+                        return null;
+                    }
+                    FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
+                    if (ch == null) {
+                        return null;
+                    }
+                    SoftReference<ByteBuffer> directRef = readAheadRegionDirectBufs.get(key);
+                    ByteBuffer cachedDirect = directRef != null ? directRef.get() : null;
+                    if (cachedDirect != null) {
+                        return LcaRegionReader.readChunkNbtBytesFromDirectBuffer(header, ch, cachedDirect, rx, rz);
+                    }
+                    byte[] prefetched = getOrPromoteReadAheadRegionBytes(key, ch);
+                    if (prefetched != null) {
+                        return LcaRegionReader.INSTANCE.readChunkNbtBytes(prefetched, rx, rz);
+                    }
+                    return LcaRegionReader.readChunkNbtBytesFromChannel(lcaFile, ch, rx, rz);
+                }
+                if (!autoMigrateLegacy || attempt > 0) {
+                    knownMissingRegions.add(key);
+                    return null;
+                }
+            } finally {
+                lock.unlockRead(stamp);
+            }
+            if (getOrOpenRegion(regionX, regionZ, false) == null) {
                 return null;
             }
-            try {
-                FileChannel ch = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                byte[] prefetched = getOrPromoteReadAheadRegionBytes(key, ch);
-                if (prefetched != null) {
-                    return LcaRegionReader.INSTANCE.readChunkNbtBytes(prefetched, rx, rz);
-                }
-                return LcaRegionReader.readChunkNbtBytesFromChannel(lcaFile, ch, rx, rz);
-            } catch (CorruptRegionEntryException | java.nio.channels.ClosedChannelException race) {
-                synchronized (regionLock(key)) {
-                    LcaRegionWriter.LcaLiveArchive lockedLive = getOpenRegionIfCached(regionX, regionZ);
-                    if (lockedLive != null) {
-                        return lockedLive.readChunkNbtBytes(rx, rz);
-                    }
-                    LcaRegionReader.invalidateFileCache(lcaFile);
-                    closeReadChannel(key);
-                    FileChannel fresh = getOrOpenReadChannel(regionX, regionZ, lcaFile);
-                    return LcaRegionReader.readChunkNbtBytesFromChannel(lcaFile, fresh, rx, rz);
-                }
-            }
         }
-        if (!autoMigrateLegacy) {
-            knownMissingRegions.add(key);
-            return null;
-        }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, false);
-        if (archive == null) {
-            return null;
-        }
-        return archive.readChunkNbtBytes(rx, rz);
+        return null;
     }
 
-    private static Object[] createRegionLockStripes() {
-        Object[] stripes = new Object[REGION_LOCK_STRIPE_COUNT];
+    private static StampedLock[] createRegionReadWriteLocks() {
+        StampedLock[] stripes = new StampedLock[REGION_LOCK_STRIPE_COUNT];
         for (int i = 0; i < stripes.length; i++) {
-            stripes[i] = new Object();
+            stripes[i] = new StampedLock();
         }
         return stripes;
     }
 
-    private Object regionLock(long key) {
+    private static int regionLockStripeIndex(long key) {
         long h = key;
         h = (h ^ (h >>> 30)) * 0xBF58476D1CE4E5B9L;
         h = (h ^ (h >>> 27)) * 0x94D049BB133111EBL;
         h ^= (h >>> 31);
-        return regionLockStripes[(int) h & (REGION_LOCK_STRIPE_COUNT - 1)];
+        return (int) h & (REGION_LOCK_STRIPE_COUNT - 1);
+    }
+
+    private StampedLock regionReadWriteLock(long key) {
+        return regionReadWriteLocks[regionLockStripeIndex(key)];
     }
 
     /**
@@ -1660,11 +1649,15 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
         int written;
-        synchronized (regionLock(key)) {
+        long stamp = lock.writeLock();
+        try {
             LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
             written = archive.saveChunkCoW(chunkX & 31, chunkZ & 31, chunkRoot);
             markChunkPresence(chunkX, chunkZ, true);
+        } finally {
+            lock.unlockWrite(stamp);
         }
         evictExcessRegions(key);
         return written;
@@ -1702,8 +1695,10 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
         int written;
-        synchronized (regionLock(key)) {
+        long stamp = lock.writeLock();
+        try {
             LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
             written = archive.saveFreshChunkDirect(
                     chunkX & 31,
@@ -1721,19 +1716,21 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                     residualMetadataTailBytes
             );
             markChunkPresence(chunkX, chunkZ, true);
+        } finally {
+            lock.unlockWrite(stamp);
         }
         evictExcessRegions(key);
         return written;
     }
 
     /**
-     * Writes a chunk directly into `.lca` CoW storage using Unified LCA Mode A passthrough —
-     * splicing pre-encoded {@link LcaModeABlockSection} payloads and GPU/in-memory
+     * Writes a chunk directly into `.lca` CoW storage using unified `.lca` passthrough —
+     * splicing pre-encoded {@link LcaBlockSection} payloads and GPU/in-memory
      * {@code BLOCK_MODE_FLAT_BITPACK} ({@code mode 10}) byte arrays directly into a single pooled
      * staging buffer with zero CPU Hilbert/Roaring/Gray-code re-encoding and zero
      * {@code ByteArrayOutputStream} allocation ({@code anvil-api-ADR-003}, {@code REQ-RTP-S-004}).
      */
-    public int writeFreshChunkDirectModeA(
+    public int writeFreshChunkDirect(
             int chunkX,
             int chunkZ,
             int dataVersion,
@@ -1741,7 +1738,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             long inhabitedTime,
             String statusName,
             String[][] sectionBlockPalettes,
-            LcaModeABlockSection[] sectionPreEncodedModeA,
+            LcaBlockSection[] sectionPreEncoded,
             byte[][] sectionPreEncodedFlatBytes,
             int[] sectionPreEncodedFlatBits,
             long[][] sectionBlockData,
@@ -1751,15 +1748,15 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             byte[][] sectionBlockLight,
             byte[] residualMetadataTailBytes
     ) throws IOException {
-        return writeFreshChunkDirectModeA(
+        return writeFreshChunkDirect(
                 chunkX, chunkZ, dataVersion, lastUpdate, inhabitedTime, statusName,
-                sectionBlockPalettes, sectionPreEncodedModeA, sectionPreEncodedFlatBytes,
+                sectionBlockPalettes, sectionPreEncoded, sectionPreEncodedFlatBytes,
                 sectionPreEncodedFlatBits, null, null, null,
                 sectionBlockData, sectionBiomePalettes, sectionBiomeData,
                 sectionSkyLight, sectionBlockLight, residualMetadataTailBytes);
     }
 
-    public int writeFreshChunkDirectModeA(
+    public int writeFreshChunkDirect(
             int chunkX,
             int chunkZ,
             int dataVersion,
@@ -1767,7 +1764,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             long inhabitedTime,
             String statusName,
             String[][] sectionBlockPalettes,
-            LcaModeABlockSection[] sectionPreEncodedModeA,
+            LcaBlockSection[] sectionPreEncoded,
             byte[][] sectionPreEncodedFlatBytes,
             int[] sectionPreEncodedFlatBits,
             int[][] sectionPreResolvedDictIds,
@@ -1783,11 +1780,13 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
         int written;
-        synchronized (regionLock(key)) {
+        long stamp = lock.writeLock();
+        try {
             LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
             ensureArchiveDictionariesBoundLocked(archive);
-            written = archive.saveFreshChunkDirectModeA(
+            written = archive.saveFreshChunkDirect(
                     chunkX & 31,
                     chunkZ & 31,
                     dataVersion,
@@ -1795,7 +1794,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                     inhabitedTime,
                     statusName,
                     sectionBlockPalettes,
-                    sectionPreEncodedModeA,
+                    sectionPreEncoded,
                     sectionPreEncodedFlatBytes,
                     sectionPreEncodedFlatBits,
                     sectionPreResolvedDictIds,
@@ -1809,17 +1808,19 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                     residualMetadataTailBytes
             );
             markChunkPresence(chunkX, chunkZ, true);
+        } finally {
+            lock.unlockWrite(stamp);
         }
         evictExcessRegions(key);
         return written;
     }
 
     /**
-     * Zero-copy off-heap Mode A fresh chunk write path (`anvil-api-ADR-007`, `REQ-RTP-S-002`,
+     * Zero-copy off-heap `.lca` fresh chunk write path (`anvil-api-ADR-007`, `REQ-RTP-S-002`,
      * `REQ-RTP-S-004`, `REQ-RTP-S-005`). Guarantees {@code onFlushComplete} executes once even
      * if opening the region throws an exception.
      */
-    public int writeFreshChunkDirectOffHeapModeA(
+    public int writeFreshChunkDirectOffHeap(
             int chunkX,
             int chunkZ,
             int dataVersion,
@@ -1827,8 +1828,8 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             long inhabitedTime,
             String statusName,
             String[][] sectionBlockPalettes,
-            LcaModeABlockSection.DirectModeASectionRef[] sectionOffHeapModeA,
-            LcaModeABlockSection[] sectionPreEncodedModeA,
+            LcaBlockSection.DirectSectionRef[] sectionOffHeap,
+            LcaBlockSection[] sectionPreEncoded,
             byte[][] sectionPreEncodedFlatBytes,
             int[] sectionPreEncodedFlatBits,
             int[][] sectionPreResolvedDictIds,
@@ -1846,14 +1847,16 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
         int written;
         boolean delegated = false;
         try {
-            synchronized (regionLock(key)) {
+            long stamp = lock.writeLock();
+            try {
                 LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
                 ensureArchiveDictionariesBoundLocked(archive);
                 delegated = true;
-                written = archive.saveFreshChunkDirectOffHeapModeA(
+                written = archive.saveFreshChunkDirectOffHeap(
                         chunkX & 31,
                         chunkZ & 31,
                         dataVersion,
@@ -1861,8 +1864,8 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                         inhabitedTime,
                         statusName,
                         sectionBlockPalettes,
-                        sectionOffHeapModeA,
-                        sectionPreEncodedModeA,
+                        sectionOffHeap,
+                        sectionPreEncoded,
                         sectionPreEncodedFlatBytes,
                         sectionPreEncodedFlatBits,
                         sectionPreResolvedDictIds,
@@ -1878,6 +1881,8 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                         onFlushComplete
                 );
                 markChunkPresence(chunkX, chunkZ, true);
+            } finally {
+                lock.unlockWrite(stamp);
             }
         } finally {
             if (!delegated && onFlushComplete != null) {
@@ -1899,10 +1904,14 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
         int[] ids;
-        synchronized (regionLock(key)) {
+        long stamp = lock.writeLock();
+        try {
             LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
             ids = archive.preRegisterBlockStates(canonicalBlockStates);
+        } finally {
+            lock.unlockWrite(stamp);
         }
         evictExcessRegions(key);
         return ids;
@@ -1935,11 +1944,15 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
         int written;
-        synchronized (regionLock(key)) {
+        long stamp = lock.writeLock();
+        try {
             LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
             written = archive.saveChunkNbtBytes(chunkX & 31, chunkZ & 31, uncompressedNbtBytes, offset, length);
             markChunkPresence(chunkX, chunkZ, true);
+        } finally {
+            lock.unlockWrite(stamp);
         }
         evictExcessRegions(key);
         return written;
@@ -1961,10 +1974,15 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
         int written;
-        synchronized (regionLock(key)) {
+        long stamp = lock.writeLock();
+        try {
             LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
             written = archive.saveChunkNbtBuffer(chunkX & 31, chunkZ & 31, uncompressedNbt.duplicate());
+            markChunkPresence(chunkX, chunkZ, true);
+        } finally {
+            lock.unlockWrite(stamp);
         }
         evictExcessRegions(key);
         return written;
@@ -1995,8 +2013,19 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         if (uncompressedNbtBytes == null || length <= 0) {
             return new byte[0];
         }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return LcaStreamingNbtEncoder.encodeChunkSlab(archive, regionX, regionZ, uncompressedNbtBytes, offset, length);
+        long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
+        byte[] encoded;
+        long stamp = lock.writeLock();
+        try {
+            LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
+            encoded = LcaStreamingNbtEncoder.encodeChunkSlab(
+                    archive, regionX, regionZ, uncompressedNbtBytes, offset, length);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+        evictExcessRegions(key);
+        return encoded;
     }
 
     /**
@@ -2010,8 +2039,18 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         if (uncompressedNbt == null || !uncompressedNbt.hasRemaining()) {
             return new byte[0];
         }
-        LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegion(regionX, regionZ, true);
-        return LcaStreamingNbtEncoder.encodeChunkSlab(archive, regionX, regionZ, uncompressedNbt);
+        long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
+        byte[] encoded;
+        long stamp = lock.writeLock();
+        try {
+            LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
+            encoded = LcaStreamingNbtEncoder.encodeChunkSlab(archive, regionX, regionZ, uncompressedNbt);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+        evictExcessRegions(key);
+        return encoded;
     }
 
     /**
@@ -2028,11 +2067,15 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
         int written;
-        synchronized (regionLock(key)) {
+        long stamp = lock.writeLock();
+        try {
             LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, true);
             written = archive.commitPreEncodedChunkCoW(chunkX & 31, chunkZ & 31, preEncodedSlabBytes);
             markChunkPresence(chunkX, chunkZ, true);
+        } finally {
+            lock.unlockWrite(stamp);
         }
         evictExcessRegions(key);
         return written;
@@ -2068,8 +2111,10 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         int regionX = chunkX >> 5;
         int regionZ = chunkZ >> 5;
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
         boolean removed;
-        synchronized (regionLock(key)) {
+        long stamp = lock.writeLock();
+        try {
             LcaRegionWriter.LcaLiveArchive archive = getOrOpenRegionLocked(regionX, regionZ, false);
             if (archive == null) {
                 return false;
@@ -2078,6 +2123,8 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             if (removed) {
                 markChunkPresence(chunkX, chunkZ, false);
             }
+        } finally {
+            lock.unlockWrite(stamp);
         }
         evictExcessRegions(key);
         return removed;
@@ -2123,8 +2170,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
 
             LcaRegionWriter.LcaLiveArchive result;
             try {
-                synchronized (regionLock(key)) {
+                StampedLock lock = regionReadWriteLock(key);
+                long stamp = lock.writeLock();
+                try {
                     result = getOrOpenRegionLocked(regionX, regionZ, createIfAbsent);
+                } finally {
+                    lock.unlockWrite(stamp);
                 }
                 openingRegions.remove(key, inflight);
                 inflight.complete(result);
@@ -2161,11 +2212,11 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
         if (Files.exists(lcaFile) && Files.size(lcaFile) >= LcaRegionReader.SUPERBLOCK_SIZE
                 + LcaRegionReader.POINTER_DIRECTORY_SIZE + LcaRegionReader.FOOTER_SIZE) {
-            boolean upgraded = LcaRegionWriter.upgradeLegacyArchiveAtomically(lcaFile, lcd2Level);
+            boolean upgraded = LcaRegionWriter.upgradeLegacyArchiveAtomically(lcaFile);
             if (upgraded) {
-                invalidateRegionCacheState(regionX, regionZ);
+                invalidateRegionCacheStateLocked(regionX, regionZ, key);
             }
-            result = LcaRegionWriter.openLiveArchive(lcaFile, lcd2Level);
+            result = LcaRegionWriter.openLiveArchive(lcaFile);
         } else if (autoMigrateLegacy) {
             LcaRegionWriter.LcaLiveArchive migrated = tryMigrateLegacyRegion(regionX, regionZ, lcaFile);
             if (migrated != null) {
@@ -2181,7 +2232,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             }
             result = LcaRegionWriter.createEmptyLiveArchive(
                     lcaFile, regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
-                    lcd2Level, storageKind, LcaRegionWriter.DEFAULT_ROOT_DICT_CAPACITY_BYTES);
+                    storageKind, LcaRegionWriter.DEFAULT_ROOT_DICT_CAPACITY_BYTES);
         }
         knownMissingRegions.remove(key);
         knownPresentRegionFiles.add(key);
@@ -2224,7 +2275,10 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                 regionEvictionQueue.offer(eldestKey);
                 continue;
             }
-            synchronized (regionLock(eldestKey)) {
+            StampedLock eldestLock = regionReadWriteLock(eldestKey);
+            long stamp = eldestLock.writeLock();
+            try {
+                closeReadChannel(eldestKey);
                 LcaRegionWriter.LcaLiveArchive evicted = regionCache.get(eldestKey);
                 if (evicted != null) {
                     try {
@@ -2233,6 +2287,8 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                         regionCache.remove(eldestKey, evicted);
                     }
                 }
+            } finally {
+                eldestLock.unlockWrite(stamp);
             }
         }
     }
@@ -2265,7 +2321,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
 
         byte[] srcBytes = Files.readAllBytes(legacyFile);
         byte[] lcaBytes = LcaRegionWriter.transcodeFromReader(
-                legacyReader, srcBytes, regionX, regionZ, lcd2Level, storageKind);
+                legacyReader, srcBytes, regionX, regionZ, storageKind);
 
         Files.createDirectories(storageDirectory);
         Path tmpFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca.tmp");
@@ -2277,7 +2333,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                 Files.move(legacyFile, bakFile, StandardCopyOption.REPLACE_EXISTING);
             }
         }
-        return LcaRegionWriter.openLiveArchive(targetLcaFile, lcd2Level);
+        return LcaRegionWriter.openLiveArchive(targetLcaFile);
     }
 
     private void closeArchiveQuietlyWithCompaction(LcaRegionWriter.LcaLiveArchive archive) throws IOException {
@@ -2293,7 +2349,7 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         try {
             if (compactFragmentationThreshold > 0.0
                     && compactFragmentationThreshold < 1.0) {
-                archive.compactIfFragmented(compactFragmentationThreshold);
+                archive.compactIfFragmentedForClose(compactFragmentationThreshold, forceDiskSync);
             }
         } finally {
             if (forceDiskSync) {
@@ -2310,6 +2366,16 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
      */
     public void invalidateRegionCacheState(int regionX, int regionZ) {
         long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
+        long stamp = lock.writeLock();
+        try {
+            invalidateRegionCacheStateLocked(regionX, regionZ, key);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
+    private void invalidateRegionCacheStateLocked(int regionX, int regionZ, long key) {
         knownMissingRegions.remove(key);
         Path lcaFile = storageDirectory.resolve("r." + regionX + "." + regionZ + ".lca");
         LcaRegionReader.invalidateFileCache(lcaFile);
@@ -2327,9 +2393,16 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
      * Flushes a single open `.lca` region `(regionX, regionZ)` if currently cached.
      */
     public void flushRegion(int regionX, int regionZ) throws IOException {
-        LcaRegionWriter.LcaLiveArchive archive = regionCache.get(packRegionKey(regionX, regionZ));
-        if (archive != null) {
-            archive.flush();
+        long key = packRegionKey(regionX, regionZ);
+        StampedLock lock = regionReadWriteLock(key);
+        long stamp = lock.writeLock();
+        try {
+            LcaRegionWriter.LcaLiveArchive archive = regionCache.get(key);
+            if (archive != null) {
+                archive.flush();
+            }
+        } finally {
+            lock.unlockWrite(stamp);
         }
     }
 
@@ -2338,7 +2411,9 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
      */
     public void closeRegion(int regionX, int regionZ) throws IOException {
         long key = packRegionKey(regionX, regionZ);
-        synchronized (regionLock(key)) {
+        StampedLock lock = regionReadWriteLock(key);
+        long stamp = lock.writeLock();
+        try {
             closeReadChannel(key);
             recentRegionKeys.remove(key);
             regionPresenceBitsets.remove(key);
@@ -2350,6 +2425,8 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                     regionCache.remove(key, archive);
                 }
             }
+        } finally {
+            lock.unlockWrite(stamp);
         }
     }
 
@@ -2359,11 +2436,19 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
      * @return number of open regions that were compacted
      */
     public int compactOpenRegions(double maxFreeRatio) throws IOException {
-        List<LcaRegionWriter.LcaLiveArchive> archives = new ArrayList<>(regionCache.values());
+        List<Long> keys = new ArrayList<>(regionCache.keySet());
         int compacted = 0;
-        for (LcaRegionWriter.LcaLiveArchive archive : archives) {
-            if (archive.compactIfFragmented(maxFreeRatio)) {
-                compacted++;
+        for (Long key : keys) {
+            StampedLock lock = regionReadWriteLock(key);
+            long stamp = lock.writeLock();
+            try {
+                closeReadChannel(key);
+                LcaRegionWriter.LcaLiveArchive archive = regionCache.get(key);
+                if (archive != null && archive.compactIfFragmented(maxFreeRatio)) {
+                    compacted++;
+                }
+            } finally {
+                lock.unlockWrite(stamp);
             }
         }
         return compacted;
@@ -2373,13 +2458,20 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
      * Flushes all open `.lca` region files in this storage directory to disk.
      */
     public void flush() throws IOException {
-        List<LcaRegionWriter.LcaLiveArchive> archives = new ArrayList<>(regionCache.values());
+        List<Long> keys = new ArrayList<>(regionCache.keySet());
         IOException firstEx = null;
-        for (LcaRegionWriter.LcaLiveArchive archive : archives) {
+        for (Long key : keys) {
+            StampedLock lock = regionReadWriteLock(key);
+            long stamp = lock.writeLock();
             try {
-                archive.flush();
+                LcaRegionWriter.LcaLiveArchive archive = regionCache.get(key);
+                if (archive != null) {
+                    archive.flush();
+                }
             } catch (IOException e) {
                 if (firstEx == null) firstEx = e;
+            } finally {
+                lock.unlockWrite(stamp);
             }
         }
         if (firstEx != null) {
@@ -2396,8 +2488,19 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        List<FileChannel> readChannels = new ArrayList<>(readChannelCache.values());
-        readChannelCache.clear();
+        IOException firstEx = null;
+        List<Long> readKeys = new ArrayList<>(readChannelCache.keySet());
+        for (Long key : readKeys) {
+            StampedLock lock = regionReadWriteLock(key);
+            long stamp = lock.writeLock();
+            try {
+                closeReadChannel(key);
+            } catch (IOException e) {
+                if (firstEx == null) firstEx = e;
+            } finally {
+                lock.unlockWrite(stamp);
+            }
+        }
         recentReadChannelKeys.clear();
         readChannelEvictionQueue.clear();
         readChannelColdMisses.clear();
@@ -2408,19 +2511,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         readAheadDirectEvictionQueue.clear();
         readAheadDirectTotalBytes.set(0L);
         regionPresenceBitsets.clear();
-        IOException firstEx = null;
-        for (FileChannel ch : readChannels) {
-            if (ch != null) {
-                try {
-                    ch.close();
-                } catch (IOException e) {
-                    if (firstEx == null) firstEx = e;
-                }
-            }
-        }
         List<Long> keys = new ArrayList<>(regionCache.keySet());
         for (Long key : keys) {
-            synchronized (regionLock(key)) {
+            StampedLock lock = regionReadWriteLock(key);
+            long stamp = lock.writeLock();
+            try {
+                closeReadChannel(key);
                 recentRegionKeys.remove(key);
                 LcaRegionWriter.LcaLiveArchive archive = regionCache.get(key);
                 if (archive != null) {
@@ -2432,6 +2528,10 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                         regionCache.remove(key, archive);
                     }
                 }
+            } catch (IOException e) {
+                if (firstEx == null) firstEx = e;
+            } finally {
+                lock.unlockWrite(stamp);
             }
         }
         regionEvictionQueue.clear();
@@ -2586,24 +2686,6 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                 int minSectionY,
                 int sectionCount,
                 int defaultDataVersion,
-                boolean modeBLcd2,
-                boolean autoMigrateLegacy
-        ) {
-            this(
-                    dimensionDirectory,
-                    minSectionY,
-                    sectionCount,
-                    defaultDataVersion,
-                    modeBLcd2 ? 1 : 0,
-                    autoMigrateLegacy);
-        }
-
-        public LcaWorldStorageSession(
-                Path dimensionDirectory,
-                int minSectionY,
-                int sectionCount,
-                int defaultDataVersion,
-                int lcd2Level,
                 boolean autoMigrateLegacy
         ) {
             this.dimensionDirectory = dimensionDirectory;
@@ -2613,7 +2695,6 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                     minSectionY,
                     sectionCount,
                     defaultDataVersion,
-                    lcd2Level,
                     autoMigrateLegacy,
                     true,
                     DEFAULT_MAX_OPEN_REGIONS,
@@ -2624,7 +2705,6 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                     minSectionY,
                     sectionCount,
                     defaultDataVersion,
-                    lcd2Level,
                     autoMigrateLegacy,
                     true,
                     DEFAULT_MAX_OPEN_REGIONS,
@@ -2635,7 +2715,6 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
                     minSectionY,
                     sectionCount,
                     defaultDataVersion,
-                    lcd2Level,
                     autoMigrateLegacy,
                     true,
                     DEFAULT_MAX_OPEN_REGIONS,

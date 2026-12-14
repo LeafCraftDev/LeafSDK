@@ -22,9 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Verifies zero-copy off-heap Mode A {@link LcaSectionBacking#fromOffHeapModeASlice} parity,
+ * Verifies zero-copy off-heap Mode A {@link LcaSectionBacking#fromOffHeapSectionSlice} parity,
  * O(paletteSize) counts, 16-slot per-thread {@code ReadCache} promotion, vanilla wire serialization,
- * overlay mutation + off-thread compaction, {@link LcaSectionBacking#toDirectModeASectionRef()},
+ * overlay mutation + off-thread compaction, {@link LcaSectionBacking#toDirectSectionRef()},
  * and direct read-ahead buffer reuse in {@link LcaRegionFileStorage#getChunkDataInputStream}.
  *
  * @governedBy anvil-api-ADR-007
@@ -51,17 +51,17 @@ class LcaOffHeapSectionBackingTest {
             "minecraft:forest"
     };
 
-    private static LcaModeABlockSection.DirectModeASectionRef buildDirectDeltaRoaringRef(
+    private static LcaBlockSection.DirectSectionRef buildDirectDeltaRoaringRef(
             int[] yzxOrdinals, int paletteLen
     ) {
-        LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(yzxOrdinals);
+        LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(yzxOrdinals);
         byte[] rawPayload = encoded.blockPayloadRaw();
         ByteBuffer direct = ByteBuffer.allocateDirect(rawPayload.length + 16);
         int offset = 8;
         direct.position(offset);
         direct.put(rawPayload);
         direct.clear();
-        return new LcaModeABlockSection.DirectModeASectionRef(
+        return new LcaBlockSection.DirectSectionRef(
                 encoded.curveId(),
                 encoded.blockMode(),
                 encoded.flatBits(),
@@ -73,7 +73,7 @@ class LcaOffHeapSectionBackingTest {
         );
     }
 
-    private static LcaModeABlockSection.DirectModeASectionRef buildDirectFlatRef(int[] yzxOrdinals, int paletteLen) {
+    private static LcaBlockSection.DirectSectionRef buildDirectFlatRef(int[] yzxOrdinals, int paletteLen) {
         int flatBits = Math.max(1, 32 - Integer.numberOfLeadingZeros(paletteLen - 1));
         int flatByteCount = (4096 * flatBits + 7) >>> 3;
         byte[] packed = new byte[flatByteCount];
@@ -97,7 +97,7 @@ class LcaOffHeapSectionBackingTest {
         direct.position(offset);
         direct.put(packed);
         direct.clear();
-        return new LcaModeABlockSection.DirectModeASectionRef(
+        return new LcaBlockSection.DirectSectionRef(
                 LcaSectionCodec.CURVE_YZX,
                 LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK,
                 flatBits,
@@ -138,7 +138,7 @@ class LcaOffHeapSectionBackingTest {
     }
 
     @Test
-    @DisplayName("fromOffHeapModeASlice matches bit-exact voxels, O(P) counts, queries, wire, mutations, and DirectModeASectionRef")
+    @DisplayName("fromOffHeapSectionSlice matches bit-exact voxels, O(P) counts, queries, wire, mutations, and DirectSectionRef")
     void offHeapSectionBackingFullParityAndMutation(@TempDir Path tempDir) throws Exception {
         Map<String, Integer> runtimeIds = new HashMap<>();
         runtimeIds.put("minecraft:air", 0);
@@ -177,7 +177,7 @@ class LcaOffHeapSectionBackingTest {
 
         int sectionCount = 24;
         String[][] blockPalettes = new String[sectionCount][];
-        LcaModeABlockSection.DirectModeASectionRef[] offHeapRefs = new LcaModeABlockSection.DirectModeASectionRef[sectionCount];
+        LcaBlockSection.DirectSectionRef[] offHeapRefs = new LcaBlockSection.DirectSectionRef[sectionCount];
         int[][] preBlockIds = new int[sectionCount][];
         String[][] biomePalettes = new String[sectionCount][];
         int[][] preBiomeIds = new int[sectionCount][];
@@ -204,10 +204,10 @@ class LcaOffHeapSectionBackingTest {
             preBiomeIds[s] = new int[] {0};
         }
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir)) {
             writer.configureBufferedIo(true, 64, 4 * 1024 * 1024, true, 1);
             writer.bindPrioritizedDictionary(BLOCKS, BIOMES);
-            writer.writeFreshChunkDirectOffHeapModeA(
+            writer.writeFreshChunkDirectOffHeap(
                     2, 4, 4790, 123L, 45L, "minecraft:full",
                     blockPalettes, offHeapRefs, null, null, null, preBlockIds, null, null,
                     blockData, biomePalettes, preBiomeIds, biomeData, skyLight, blkLight, null, null
@@ -218,7 +218,7 @@ class LcaOffHeapSectionBackingTest {
         LcaSectionBacking.clearThreadLocalScratch();
         long stagingBefore = LcaRegionReader.DirectOffHeapChunkView.totalHeapChunkStagingCopies();
 
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(tempDir)) {
             reader.configureBufferedIo(true, 64, 4 * 1024 * 1024, true, 1);
             LcaRegionReader.DirectOffHeapChunkView view = reader.readDirectOffHeapChunkView(2, 4, lookup);
             assertNotNull(view);
@@ -230,16 +230,16 @@ class LcaOffHeapSectionBackingTest {
             );
 
             // Verify Delta-Roaring section 1
-            LcaModeABlockSection.OffHeapModeASlice slice1 = view.trySliceOffHeapModeASection(1);
+            LcaBlockSection.OffHeapSectionSlice slice1 = view.trySliceOffHeapSection(1);
             assertNotNull(slice1);
             assertTrue(slice1.slabBuf().isDirect());
-            LcaSectionBacking backing1 = LcaSectionBacking.fromOffHeapModeASlice(
+            LcaSectionBacking backing1 = LcaSectionBacking.fromOffHeapSectionSlice(
                     slice1, nonEmpty, tickingBlock, tickingFluid
             );
-            assertTrue(backing1.isOffHeapModeABacked());
+            assertTrue(backing1.isOffHeapLcaBacked());
             assertTrue(backing1.isColdBaseFrameOnly());
             assertFalse(backing1.hasMaterializedBaseFrame());
-            assertNotNull(backing1.toDirectModeASectionRef());
+            assertNotNull(backing1.toDirectSectionRef());
 
             int expectedNonEmpty1 = 0;
             int expectedTickBlock1 = 0;
@@ -297,12 +297,12 @@ class LcaOffHeapSectionBackingTest {
             assertArrayEquals(wireBytes1, backing1.cleanVanillaWireSlice(15));
 
             // Verify FlatBitPack section 2
-            LcaModeABlockSection.OffHeapModeASlice slice2 = view.trySliceOffHeapModeASection(2);
+            LcaBlockSection.OffHeapSectionSlice slice2 = view.trySliceOffHeapSection(2);
             assertNotNull(slice2);
-            LcaSectionBacking backing2 = LcaSectionBacking.fromOffHeapModeASlice(
+            LcaSectionBacking backing2 = LcaSectionBacking.fromOffHeapSectionSlice(
                     slice2, nonEmpty, tickingBlock, tickingFluid
             );
-            assertTrue(backing2.isOffHeapModeABacked());
+            assertTrue(backing2.isOffHeapLcaBacked());
             int[] expectedVoxels2 = new int[4096];
             for (int v = 0; v < 4096; v++) {
                 expectedVoxels2[v] = flatPalette[flatOrd[v]];
@@ -315,10 +315,10 @@ class LcaOffHeapSectionBackingTest {
             }
             assertEquals(backing2.computeVanillaSerializedSize(15), serializeWire(backing2, 15).length);
 
-            // Mutate section 1 -> toDirectModeASectionRef becomes null, counts/wire update accurately, compaction succeeds
+            // Mutate section 1 -> toDirectSectionRef becomes null, counts/wire update accurately, compaction succeeds
             int prev = backing1.setAndGetPreviousStateId(1, 2, 3, 70, 1L, null);
             assertEquals(expectedVoxels1[(2 << 8) | (3 << 4) | 1], prev);
-            assertNull(backing1.toDirectModeASectionRef(), "Dirty section must not export clean DirectModeASectionRef");
+            assertNull(backing1.toDirectSectionRef(), "Dirty section must not export clean DirectSectionRef");
             assertEquals(70, backing1.getStateId(1, 2, 3));
             assertTrue(backing1.testMaybeHas(id -> id == 70));
             assertEquals(backing1.computeVanillaSerializedSize(15), serializeWire(backing1, 15).length);

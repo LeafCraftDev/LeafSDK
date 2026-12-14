@@ -17,8 +17,7 @@ import java.util.Map;
  * frozen `LCA_LIGHT_TABLE_V1`, bounded fixed-point Eikonal BFS with `ADR-005` `B1`
  * `64-bit` octant-bitmask packed 4-bit residual coding, `boilerplateFlags16` bit `15`
  * columnar `block_ticks`/`fluid_ticks` & template-deduplicated `block_entities` streams,
- * per-`SectionFrame` adaptive successive rank-exclusion `Delta-Roaring`, and non-mutating
- * `ADR-005` `D` (`litLen[b]`) `Mode B` cost estimation.
+ * and per-`SectionFrame` adaptive successive rank-exclusion `Delta-Roaring`.
  *
  * @governedBy anvil-api-ADR-004
  * @governedBy anvil-api-ADR-005
@@ -69,19 +68,16 @@ final class LcaV3Codec {
     static final int MAX_STRUCT_LOCAL_STRINGS = 65_536;
     static final int MAX_STRUCT_NBT_DEPTH = 64;
 
-    // Feature mask for clean v3 profiling/testing:
-    // Default enables Columnar Tail in Mode A & Mode B, plus Eikonal+B1 in Mode B (keeping Mode A ultra-fast for live saves).
-    // RankExcl stays 100% supported on decode and opt-in for archival compaction.
+    // Feature mask for v3 profiling/testing:
+    // Default enables Columnar Tail; Eikonal light, RankExcl, and GrayBitplanes stay 100% supported on decode and opt-in on write.
     static final int FEATURE_EIKONAL_LIGHT = 1 << 0;
     static final int FEATURE_COLUMNAR_TAIL = 1 << 1;
     static final int FEATURE_RANK_EXCL = 1 << 2;
-    static final int FEATURE_EIKONAL_MODE_A = 1 << 3;
     static final int FEATURE_GRAY_BITPLANES = 1 << 4;
-    static final int DEFAULT_V3_FEATURES = FEATURE_EIKONAL_LIGHT | FEATURE_COLUMNAR_TAIL;
+    static final int DEFAULT_V3_FEATURES = FEATURE_COLUMNAR_TAIL;
     static final int ALL_V3_FEATURES = FEATURE_EIKONAL_LIGHT
             | FEATURE_COLUMNAR_TAIL
             | FEATURE_RANK_EXCL
-            | FEATURE_EIKONAL_MODE_A
             | FEATURE_GRAY_BITPLANES;
 
     @SuppressWarnings("java:S5164")
@@ -2558,23 +2554,6 @@ final class LcaV3Codec {
                             + ", decoded=0x" + Long.toHexString(decodedOctreeMask64) + ")");
         }
         return pos;
-    }
-
-    /**
-     * `anvil-api-ADR-005` Candidate `D`: Non-mutating `litLen[b]` bit-cost estimator for gating
-     * `Mode B` (`LCD2`) section candidates without running double-`LCD2` trial encoding (`0 µs` decode cost).
-     */
-    static long estimateHuffmanBitCost(byte[] buf, int off, int len, int[] litLen) {
-        if (litLen == null || litLen.length < 256) {
-            return (long) len << 3;
-        }
-        long bits = 0L;
-        int end = off + len;
-        for (int i = off; i < end; i++) {
-            int l = litLen[buf[i] & 0xFF];
-            bits += (l > 0) ? l : 8;
-        }
-        return bits;
     }
 
     // =========================================================================

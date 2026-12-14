@@ -51,6 +51,13 @@ ADR_GLOB_PATTERNS: tuple[str, ...] = (
     "helpers/*/docs/adr/*.md",
     "corpus-atlas/docs/adr/*.md",
     "media-atlas/docs/adr/*.md",
+    "GoldLeaf/docs/adr/*.md",
+    "Quicksilver/docs/adr/*.md",
+)
+
+NESTED_GIT_REPOS: tuple[str, ...] = (
+    "GoldLeaf",
+    "Quicksilver",
 )
 
 _ADR_FILENAME_ID_RE = re.compile(r"^((?:[A-Za-z0-9_-]+-)?ADR-\d+)\b", re.IGNORECASE)
@@ -59,28 +66,59 @@ _INLINE_GOV_ADR_RE = re.compile(r"@(?:governedBy|trace)\s+((?:[A-Za-z0-9_-]+-)?A
 _FENCED_CONTRACT_RE = re.compile(r"```adr-contract[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
 _BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]{2,140})`")
 
+_PRUNED_WALK_DIRS: frozenset[str] = frozenset({
+    ".git", "build", ".gradle", "node_modules", "__pycache__", ".atlas-swap", "out", "target",
+    "libraries", "versions", "cache", "logs", ".idea", "dist", "site", "devstack",
+})
+
+_EXTERNAL_PROSE_CLASSES: frozenset[str] = frozenset({
+    "Object", "String", "System", "Runtime", "Class", "ClassLoader", "Thread", "Throwable", "Exception",
+    "Method", "Field", "Constructor", "VarHandle", "MethodHandle", "ClassFile", "Cleaner", "WeakReference",
+    "Iterator", "Iterable", "Collection", "List", "Map", "Set", "Queue", "Deque", "Optional", "Stream",
+    "Future", "CompletableFuture", "CountDownLatch", "StampedLock", "ReentrantLock", "ReentrantReadWriteLock",
+    "ConcurrentHashMap", "ArrayBlockingQueue", "AtomicReference", "AtomicInteger", "AtomicLong", "AtomicBoolean",
+    "ByteBuffer", "FileChannel", "Path", "Files", "MemorySegment", "Arena", "Linker", "SymbolLookup",
+    "ByteBuf", "ByteBufAllocator", "Channel", "ChannelPipeline", "ChannelHandlerContext", "EventLoop",
+    "IoUringIoHandlerConfig", "OSNuma",
+    "Deflater", "Inflater", "Unsafe", "StreamCodec", "ByteBufCodecs", "LongOpenHashSet", "ReferenceOpenHashSet",
+})
+
 # Java AST extraction regexes (applied after comment/string stripping)
 _JAVA_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", re.MULTILINE)
 _JAVA_IMPORT_RE = re.compile(r"^\s*import\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_.*]*)\s*;", re.MULTILINE)
 _JAVA_TYPE_RE = re.compile(
-    r"\b(?:public|protected|private|static|final|abstract|sealed|non-sealed|strictfp|\s)+"
-    r"(class|interface|record|enum)\s+([A-Z][A-Za-z0-9_]*)\b"
+    r"(?:^|[;{}])\s*(?:@[A-Za-z0-9_$.]+(?:\([^)]*\))?\s*)*"
+    r"(?:(?:public|protected|private|static|final|abstract|sealed|non-sealed|strictfp)\s+)*"
+    r"(class|interface|record|enum)\s+([A-Z][A-Za-z0-9_]*)\b",
+    re.MULTILINE,
+)
+_JAVA_SUPER_RE = re.compile(
+    r"\b(?:class|interface|record)\s+([A-Z][A-Za-z0-9_]*)(?:<[^>{;]+>)?\s+"
+    r"(?:extends|implements)\s+([^{;]+)",
+    re.DOTALL,
 )
 _JAVA_RECORD_RE = re.compile(
     r"\brecord\s+([A-Z][A-Za-z0-9_]*)\s*(?:<[^>{;]+>)?\s*\(([^)]*)\)",
     re.DOTALL,
 )
 _JAVA_METHOD_RE = re.compile(
-    r"(?:^|[;{}])\s*(?:@[A-Za-z0-9_$.]+(?:\([^)]*\))?\s*)*"
-    r"(?:(?:public|protected|private|static|final|abstract|default|synchronized|native|strictfp)\s+)*"
-    r"(?:<[^>{;]+>\s+)?"
-    r"([A-Za-z_][A-Za-z0-9_$.<>, ?\[\]]*?)\s+"
-    r"([a-zA-Z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:throws\s+[^{;]+)?\s*(?:\{|;)",
+    r"(?:^|[;{}])[ \t\r\n]*(?:@[A-Za-z0-9_$.]+(?:\([^)\n]*\))?[ \t\r\n]*)*"
+    r"(?:(?:public|protected|private|static|final|abstract|default|synchronized|native|strictfp)[ \t]+)*"
+    r"(?:<[^>{;\n]+>[ \t]+)?"
+    r"(?:@[A-Za-z0-9_$.]+(?:\([^)\n]*\))?[ \t]+)*"
+    r"([A-Za-z_][A-Za-z0-9_$.<>,?\[\]@ ]{0,120}?)[ \t]+"
+    r"([a-zA-Z_][A-Za-z0-9_]*)[ \t]*\(([^)]*)\)[ \t]*(?:throws[ \t]+[^{;]+)?[ \t\r\n]*(?:\{|;)",
     re.MULTILINE,
 )
 _JAVA_FIELD_RE = re.compile(
-    r"^\s*(?:(?:public|protected|private|static|final|volatile|transient)\s+)+"
-    r"[A-Za-z_][A-Za-z0-9_$.<>, ?\[\]]*\s+([a-zA-Z_][A-Za-z0-9_]*)\s*(?:=|;)",
+    r"^[ \t]*(?:(?:public|protected|private|static|final|volatile|transient)[ \t]+)+"
+    r"(?:@[A-Za-z0-9_$.]+(?:\([^)\n]*\))?[ \t]+)*"
+    r"[A-Za-z_][A-Za-z0-9_$.<>,?\[\] ]{0,120}[ \t]+([a-zA-Z_][A-Za-z0-9_]*)[ \t]*(?:=|;)",
+    re.MULTILINE,
+)
+_JAVA_PKG_FIELD_RE = re.compile(
+    r"^[ \t]+(?:@[A-Za-z0-9_$.]+(?:\([^)\n]*\))?[ \t]+)*"
+    r"(?:[A-Z][A-Za-z0-9_$.<>,?\[\] ]{0,120})[ \t]+([a-z][A-Za-z0-9_]*)[ \t]*(?:=|;)",
     re.MULTILINE,
 )
 _JAVA_CONTROL_KEYWORDS = frozenset({
@@ -503,10 +541,11 @@ def parse_java_ast_surface(text: str) -> dict[str, Any]:
 
     primary_type = type_order[0] if type_order else ""
     all_fields: list[str] = []
-    for m_f in _JAVA_FIELD_RE.finditer(stripped):
-        fname = m_f.group(1)
-        if fname not in _JAVA_CONTROL_KEYWORDS and fname not in all_fields:
-            all_fields.append(fname)
+    for f_re in (_JAVA_FIELD_RE, _JAVA_PKG_FIELD_RE):
+        for m_f in f_re.finditer(stripped):
+            fname = m_f.group(1)
+            if fname not in _JAVA_CONTROL_KEYWORDS and fname not in all_fields:
+                all_fields.append(fname)
     if primary_type:
         for fn in all_fields:
             if fn not in types[primary_type]["fields"]:
@@ -539,12 +578,21 @@ def parse_java_ast_surface(text: str) -> dict[str, Any]:
             alias = f"{primary_type}.{tname}"
             types[alias] = types[tname]
 
+    supers: list[str] = []
+    for m_s in _JAVA_SUPER_RE.finditer(stripped):
+        raw_clause = re.sub(r"<[^>]*>", "", m_s.group(2))
+        for seg in re.split(r"\b(?:extends|implements|permits)\b|,", raw_clause):
+            tok = seg.strip().split(".")[-1]
+            if re.fullmatch(r"[A-Z][A-Za-z0-9_]*", tok) and tok not in supers:
+                supers.append(tok)
+
     return {
         "package": package_name,
         "imports": imports,
         "import_lines": import_lines,
         "primary_type": primary_type,
         "types": types,
+        "supers": supers,
         "methods": all_methods,
         "fields": all_fields,
         "stripped_code": stripped,
@@ -719,7 +767,7 @@ def _extract_normative_refs(adr_text: str) -> list[dict[str, Any]]:
                 continue
             # 3. Explicit repo file path (e.g. api/anvil-api/docs/adr/anvil-api-ADR-001-anvil-subsystem.md)
             if "/" in tok and re.fullmatch(
-                r"(?:resource|api|platforms|plugins|helpers|scripts|corpus-atlas|docs)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+",
+                r"(?:resource|api|platforms|plugins|helpers|scripts|corpus-atlas|docs|GoldLeaf|Quicksilver)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+",
                 tok,
             ):
                 seen.add(tok)
@@ -882,6 +930,7 @@ class _AstResolver:
         self._java_cache: dict[str, dict[str, Any]] = {}
         self._js_cache: dict[str, dict[str, Any]] = {}
         self._py_cache: dict[str, dict[str, Any]] = {}
+        self._dir_java_index: dict[str, dict[str, list[str]]] = {}
         self._all_java_scanned = False
 
     def read_text(self, rel_path: str) -> str | None:
@@ -995,8 +1044,35 @@ class _AstResolver:
             except sqlite3.Error:
                 pass
 
-        # 3. Fallback disk glob for `<Outer>.java` (works without SQLite in CI/unit tests)
+        # 3. Fallback cached disk walk for `<Outer>.java` (skips `.gradle`/`build`/`.git`, works without SQLite)
         if not candidates:
+            target_fname = f"{outer_name}.java"
+
+            def _index_root(sr: pathlib.Path) -> dict[str, list[str]]:
+                key = str(sr)
+                idx = self._dir_java_index.get(key)
+                if idx is not None:
+                    return idx
+                idx = {}
+                for root_dir, dirnames, filenames in os.walk(sr):
+                    dirnames[:] = [d for d in dirnames if d not in _PRUNED_WALK_DIRS]
+                    for fn in filenames:
+                        if not fn.endswith(".java"):
+                            continue
+                        abs_f = pathlib.Path(root_dir) / fn
+                        try:
+                            rp = _norm_path(str(abs_f.relative_to(self.repo_root)))
+                        except ValueError:
+                            continue
+                        idx.setdefault(fn, []).append(rp)
+                self._dir_java_index[key] = idx
+                return idx
+
+            def _walk_for_java(sr: pathlib.Path) -> None:
+                for rp in _index_root(sr).get(target_fname, ()):
+                    if rp not in candidates:
+                        candidates.append(rp)
+
             search_roots: list[pathlib.Path] = []
             for g in (scope_globs or []):
                 base = g.split("*", 1)[0].rstrip("/")
@@ -1005,30 +1081,18 @@ class _AstResolver:
             if not search_roots:
                 search_roots = [self.repo_root]
             for sr in search_roots:
-                for p in sr.rglob(f"{outer_name}.java"):
-                    try:
-                        rp = _norm_path(str(p.relative_to(self.repo_root)))
-                    except ValueError:
-                        continue
-                    if rp not in candidates:
-                        candidates.append(rp)
+                _walk_for_java(sr)
             # Cross-module fallback (e.g. product ADR citing api/maps-api WorldBlockFeed)
             if not candidates and search_roots != [self.repo_root]:
-                for top_dir in ("api", "platforms", "resource", "plugins", "helpers"):
+                for top_dir in ("api", "platforms", "resource", "plugins", "helpers", "GoldLeaf", "Quicksilver"):
                     td = self.repo_root / top_dir
                     if not td.is_dir():
                         continue
-                    for p in td.rglob(f"{outer_name}.java"):
-                        try:
-                            rp = _norm_path(str(p.relative_to(self.repo_root)))
-                        except ValueError:
-                            continue
-                        if rp not in candidates:
-                            candidates.append(rp)
+                    _walk_for_java(td)
 
         # 4. If `class_name` is a bare nested type (e.g. `RegionScaleSpec`) not matching filename,
-        #    search `.java` files within `scope_globs`
-        if not candidates and scope_globs:
+        #    search `.java` files within `scope_globs` (skip `Outer.Inner` since `Outer.java` was already searched)
+        if not candidates and scope_globs and "." not in class_name:
             for rp in self.iter_files_matching_globs(scope_globs, suffixes=(".java",)):
                 txt = self.read_text(rp)
                 if txt and re.search(rf"\b(?:class|interface|record|enum)\s+{re.escape(class_name)}\b", txt):
@@ -1073,10 +1137,12 @@ class _AstResolver:
                 continue
             if not start_dir.is_dir():
                 continue
+            allow_minecraft = "minecraft" in g
             for root_dir, dirnames, filenames in os.walk(start_dir):
+                is_src_dir = os.path.basename(root_dir) == "src"
                 dirnames[:] = [
                     d for d in dirnames
-                    if d not in (".git", "build", ".gradle", "node_modules", "__pycache__", ".atlas-swap", "out", "target")
+                    if d not in _PRUNED_WALK_DIRS and (allow_minecraft or not (is_src_dir and d == "minecraft"))
                 ]
                 for fn in filenames:
                     if suffixes and not fn.endswith(suffixes):
@@ -1200,10 +1266,16 @@ def _check_symbol_exists(
 
     found_any_name = False
     observed_sigs: list[str] = []
+    super_queue: list[str] = []
     for rp in paths:
         surf = resolver.get_java_surface(rp)
         if not surf:
             continue
+        if want_params is None and want_ret is None and m_name in surf.get("fields", []):
+            return True, ""
+        for sup in surf.get("supers", []):
+            if sup not in super_queue:
+                super_queue.append(sup)
         for m in surf["methods"]:
             if m["name"] != m_name:
                 continue
@@ -1213,11 +1285,13 @@ def _check_symbol_exists(
             if want_params is not None:
                 if len(m["params"]) != len(want_params):
                     continue
-                # Compare simple type names if specified
+                # Compare simple type names if specified (single-letter generic type vars like T match concrete types)
                 param_ok = True
                 for got_p, exp_p in zip(m["params"], want_params):
                     got_s = got_p.split(".")[-1]
                     exp_s = exp_p.split(".")[-1]
+                    if len(got_s) == 1 and got_s.isupper():
+                        continue
                     if got_s != exp_s and got_p != exp_p:
                         param_ok = False
                         break
@@ -1228,6 +1302,32 @@ def _check_symbol_exists(
                 if got_r != want_ret and got_r.split(".")[-1] != want_ret.split(".")[-1]:
                     continue
             return True, ""
+
+    # Check inherited methods/fields on direct/transitive superinterfaces/superclasses (up to 2 hops)
+    if not found_any_name and super_queue:
+        visited_supers: set[str] = {cls_name}
+        frontier = list(super_queue)
+        for _hop in range(2):
+            next_frontier: list[str] = []
+            for sup in frontier:
+                if sup in visited_supers or sup in _EXTERNAL_PROSE_CLASSES:
+                    continue
+                visited_supers.add(sup)
+                for srp in resolver.find_class_paths(sup, scope_globs=scope_globs):
+                    ssurf = resolver.get_java_surface(srp)
+                    if not ssurf:
+                        continue
+                    if want_params is None and want_ret is None and m_name in ssurf.get("fields", []):
+                        return True, ""
+                    for m in ssurf["methods"]:
+                        if m["name"] == m_name:
+                            return True, ""
+                    for nsup in ssurf.get("supers", []):
+                        if nsup not in visited_supers and nsup not in next_frontier:
+                            next_frontier.append(nsup)
+            frontier = next_frontier
+            if not frontier:
+                break
 
     if found_any_name:
         return (
@@ -1440,7 +1540,7 @@ def evaluate_adr_contract_block(
                     continue
                 cand_files = resolver.iter_files_matching_globs(
                     in_globs,
-                    suffixes=(".java", ".js", ".mjs", ".ts", ".html", ".htm", ".py"),
+                    suffixes=(".java", ".js", ".mjs", ".ts", ".html", ".htm", ".py", ".c", ".h"),
                 )
                 if restrict_files is not None:
                     cand_files = [f for f in cand_files if f in restrict_files]
@@ -1451,6 +1551,8 @@ def evaluate_adr_contract_block(
                     if rp.endswith(".java"):
                         surf = resolver.get_java_surface(rp)
                         clean_code = surf["stripped_code"] if surf else ""
+                    elif rp.endswith((".c", ".h")):
+                        clean_code = _strip_c_style_comments_and_strings(raw_txt, strip_strings=True)
                     elif rp.endswith((".html", ".htm", ".js", ".mjs", ".ts")):
                         surf = resolver.get_js_surface(rp)
                         clean_code = surf["stripped_code"] if surf else ""
@@ -1545,7 +1647,28 @@ def check_docs_to_ast_parity(
                     })
             elif rkind == "class_method":
                 raw_ref = ref["raw"]
-                ok, reason = _check_symbol_exists(resolver, raw_ref, scope_globs)
+                cls_base = ref["class_name"].split(".", 1)[0]
+                if cls_base in _EXTERNAL_PROSE_CLASSES:
+                    continue
+                check_spec = raw_ref
+                if "(" in raw_ref and ")" in raw_ref:
+                    inner_p = raw_ref.split("(", 1)[1].rsplit(")", 1)[0].strip()
+                    if not inner_p:
+                        # Prose shorthand `Class#method()` refers to the method by name
+                        # (strict zero-arg arity stays enforced inside Layer-2 `adr-contract` blocks).
+                        check_spec = f"{ref['class_name']}#{ref['method_name']}"
+                    else:
+                        p_parts = _split_top_level_commas(inner_p)
+                        # Prose references like `foo(...)` or `getBlockAt(x, y, z)` use illustrative
+                        # ellipses or lowercase variable names rather than Java type signatures;
+                        # match by method name for Layer-1 prose while Layer-2 `adr-contract` stays strict.
+                        _PRIMITIVES = {"byte", "short", "int", "long", "float", "double", "boolean", "char", "void"}
+                        if "..." in inner_p or any(
+                            len(pt.split()) == 1 and pt[0].islower() and pt.rstrip("[]") not in _PRIMITIVES
+                            for pt in p_parts
+                        ):
+                            check_spec = f"{ref['class_name']}#{ref['method_name']}"
+                ok, reason = _check_symbol_exists(resolver, check_spec, scope_globs)
                 if not ok:
                     violations.append({
                         "rule_id": "ADR-DOC-DRIFT",
@@ -1594,12 +1717,13 @@ def check_ast_to_docs_parity(
         cur_surf = parse_java_ast_surface(content_text)
         cur_types = set(cur_surf["types"].keys())
         cur_methods = {m["name"] for m in cur_surf["methods"]}
+        cur_fields = set(cur_surf.get("fields", []))
         for d in governing:
             for ref in d["normative_refs"]:
                 if ref["kind"] == "class_method":
                     r_cls = ref["class_name"].split(".", 1)[0]
                     if r_cls == stem or r_cls in cur_types:
-                        if ref["method_name"] not in cur_methods:
+                        if ref["method_name"] not in cur_methods and ref["method_name"] not in cur_fields:
                             violations.append({
                                 "rule_id": "ADR-CODE-DRIFT",
                                 "adr_id": d["adr_id"],
@@ -1730,30 +1854,40 @@ def evaluate_overlay_contracts(
 
 
 def _git_changed_files(repo_root: pathlib.Path) -> list[str]:
-    """Returns modified + staged + untracked files relative to HEAD."""
+    """Returns modified + staged + untracked files relative to HEAD across root and nested git repos."""
     files: set[str] = set()
-    for cmd in (
-        ["git", "diff", "--name-only", "HEAD"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
-    ):
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-                check=False,
-            )
-            if proc.returncode == 0:
-                for ln in proc.stdout.splitlines():
-                    s = _norm_path(ln.strip())
-                    if s:
-                        files.add(s)
-        except (OSError, subprocess.SubprocessError):
-            pass
+    roots_to_scan: list[tuple[pathlib.Path, str]] = [(repo_root, "")]
+    for sub in NESTED_GIT_REPOS:
+        sub_dir = repo_root / sub
+        if (sub_dir / ".git").exists():
+            roots_to_scan.append((sub_dir, f"{sub}/"))
+    for scan_root, prefix in roots_to_scan:
+        for cmd in (
+            ["git", "diff", "--name-only", "HEAD"],
+            ["git", "ls-files", "--others", "--exclude-standard"],
+        ):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(scan_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    for ln in proc.stdout.splitlines():
+                        s = _norm_path(ln.strip())
+                        if not s:
+                            continue
+                        full_rel = f"{prefix}{s}"
+                        if any(part in _PRUNED_WALK_DIRS for part in full_rel.split("/")):
+                            continue
+                        files.add(full_rel)
+            except (OSError, subprocess.SubprocessError):
+                pass
     return sorted(files)
 
 

@@ -962,7 +962,7 @@ class LcaSectionBackingAndCompactionTest {
     void lcaSectionFrameColdBackingAndStarlightBoundaryStateRoundTrip(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
         java.nio.file.Path regionDir = tempDir.resolve("region");
         java.nio.file.Files.createDirectories(regionDir);
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             java.util.LinkedHashMap<String, Object> root = new java.util.LinkedHashMap<>();
             root.put("DataVersion", 4671);
             root.put("xPos", 0);
@@ -1301,18 +1301,18 @@ class LcaSectionBackingAndCompactionTest {
 
     @Test
     @DisplayName("Off-heap Mode A backing 1st-write cold-base reads use lazy R5b index and spill int[8] -> int[32]")
-    void offHeapModeAFirstWriteUsesLazyR5bIndexAndSpillsInt8ToHash32() throws Exception {
+    void offHeapSectionFirstWriteUsesLazyR5bIndexAndSpillsInt8ToHash32() throws Exception {
         int[] voxels = new int[4096];
         java.util.Arrays.fill(voxels, 10);
         for (int i = 0; i < 64; i += 3) {
             voxels[i] = 20;
         }
         voxels[4095] = 30;
-        LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         byte[] payload = encoded.blockPayloadRaw();
         java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(payload.length);
         direct.put(payload);
-        LcaModeABlockSection.OffHeapModeASlice slice = LcaModeABlockSection.validateAndSlicePayloadFromBuffer(
+        LcaBlockSection.OffHeapSectionSlice slice = LcaBlockSection.validateAndSlicePayloadFromBuffer(
                 direct,
                 0,
                 payload.length,
@@ -1321,7 +1321,7 @@ class LcaSectionBackingAndCompactionTest {
                 encoded.octreeMask64(),
                 encoded.paletteRuntimeIds(),
                 null);
-        LcaSectionBacking backing = LcaSectionBacking.fromOffHeapModeASlice(
+        LcaSectionBacking backing = LcaSectionBacking.fromOffHeapSectionSlice(
                 slice, id -> id != 0, id -> id == 30, id -> false);
 
         // 1st write into occupied octant returns exact cold-base prior state via lazy R5b index

@@ -1,6 +1,6 @@
 # anvil-api-ADR-003 - `.lca` Binary Specification: 3D Hilbert, Adaptive Delta-Roaring, Gray-Code Light & Octree Streaming
 
-**Status:** Accepted
+**Status:** Accepted (amended by [anvil-api-ADR-008](anvil-api-ADR-008-single-authoritative-on-disk-lca-format.md): on-disk Mode B / `codec1 = 1` removed; pointer bit 28 and superblock bit 3 reserved `0`)
 **Date:** 2026-10-30
 **Extends:** [anvil-api-ADR-001](anvil-api-ADR-001-anvil-subsystem.md) (Anvil Read-Only Subsystem), [anvil-api-ADR-002](anvil-api-ADR-002-multi-format-region-support.md) (Multi-Format Region Support)
 **Related:** [leafrtp-ADR-065](../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-065-layered-spiral-hilbert-rle-index.md) (Layered Spiral-Hilbert RLE Index), [leafrtp-ADR-072](../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-072-hybrid-bit-packed-and-16-bit-run-container-hazard-table.md) (Hybrid Bit-Packed and 16-Bit Run Container Hazard Table), [leafconfig-ADR-001](../../../../resource/LeafConfig/docs/adr/leafconfig-ADR-001-universal-server-config-atlas-and-web-ide.md) (Universal Server Config Atlas & 3D World Map Workspace)

@@ -84,7 +84,7 @@ class PaperLcaRegionFileHookTest {
         Mockito.when(nether.getMinHeight()).thenReturn(0);
         Mockito.when(nether.getMaxHeight()).thenReturn(256);
 
-        try (PaperLcaRegionFileHook hook = new PaperLcaRegionFileHook(false, true, 4671)) {
+        try (PaperLcaRegionFileHook hook = new PaperLcaRegionFileHook(true, 4671)) {
             LcaRegionFileStorage.LcaWorldStorageSession owSession = hook.attachWorld(overworld);
             LcaRegionFileStorage.LcaWorldStorageSession netherSession = hook.attachWorld(nether);
             assertEquals(2, hook.attachedWorldCount());

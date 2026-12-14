@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Verifies {@link LcaDeltaRoaringReadIndex} and lazy {@link LcaOffHeapModeAView} integration
+ * Verifies {@link LcaDeltaRoaringReadIndex} and lazy {@link LcaOffHeapSectionView} integration
  * across real {@code .mca} fixtures, high-cardinality palettes, endianness, and eviction invariants.
  */
 final class LcaDeltaRoaringReadIndexTest {
@@ -44,7 +44,7 @@ final class LcaDeltaRoaringReadIndexTest {
         }
         voxels[(15 << 8) | (15 << 4) | 15] = 300;
 
-        LcaOffHeapModeAView view = encodeToOffHeapView(voxels, ByteOrder.BIG_ENDIAN);
+        LcaOffHeapSectionView view = encodeToOffHeapView(voxels, ByteOrder.BIG_ENDIAN);
         assertFalse(view.hasReadIndex(), "Unread section must not allocate R5b index");
         int baseFootprint = view.estimatedFootprintBytes();
 
@@ -105,7 +105,7 @@ final class LcaDeltaRoaringReadIndexTest {
             }
 
             for (ByteOrder order : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
-                LcaOffHeapModeAView view = encodeToOffHeapView(voxels, order);
+                LcaOffHeapSectionView view = encodeToOffHeapView(voxels, order);
                 int[] expectedOrd = new int[SECTION_VOXELS];
                 view.materializeOrdinals(expectedOrd);
 
@@ -117,7 +117,7 @@ final class LcaDeltaRoaringReadIndexTest {
                 }
 
                 // Also test direct R5b build with both aggressive skip (minRuns=1) and no-skip (MAX_VALUE)
-                LcaModeABlockSection.OffHeapModeASlice slice = view.slice();
+                LcaBlockSection.OffHeapSectionSlice slice = view.slice();
                 if ((slice.blockMode() & 3) != LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK) {
                     assertReadIndexWithThresholds(slice, view);
                 }
@@ -168,7 +168,7 @@ final class LcaDeltaRoaringReadIndexTest {
         }
 
         for (ByteOrder order : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
-            LcaOffHeapModeAView view = encodeToOffHeapView(voxels, order);
+            LcaOffHeapSectionView view = encodeToOffHeapView(voxels, order);
             for (int yzx = 0; yzx < SECTION_VOXELS; yzx++) {
                 assertEquals(voxels[yzx], view.getStateId(yzx), "Mismatch at order=" + order + " yzx=" + yzx);
             }
@@ -240,7 +240,7 @@ final class LcaDeltaRoaringReadIndexTest {
             wide265[yzx] = 6000 + ord;
         }
         for (int[] sample : new int[][]{sparseWide, wide265}) {
-            LcaOffHeapModeAView view = encodeToOffHeapView(sample, ByteOrder.LITTLE_ENDIAN);
+            LcaOffHeapSectionView view = encodeToOffHeapView(sample, ByteOrder.LITTLE_ENDIAN);
             int[] expected = new int[SECTION_VOXELS];
             view.materializeOrdinals(expected);
             for (int yzx = 0; yzx < SECTION_VOXELS; yzx++) {
@@ -261,7 +261,7 @@ final class LcaDeltaRoaringReadIndexTest {
                 "resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/nether_lava_r.0.0.mca",
                 "resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/end_void_r.0.0.mca"
         };
-        java.util.ArrayList<LcaModeABlockSection.OffHeapModeASlice> slices = new java.util.ArrayList<>();
+        java.util.ArrayList<LcaBlockSection.OffHeapSectionSlice> slices = new java.util.ArrayList<>();
         java.util.ArrayList<Integer> activeWordsList = new java.util.ArrayList<>();
         HashMap<String, Integer> idMap = new HashMap<>();
         Function<String, Integer> lookup =
@@ -274,7 +274,7 @@ final class LcaDeltaRoaringReadIndexTest {
             }
             byte[] mcaBytes = Files.readAllBytes(p);
             byte[] lcaV3 = LcaRegionWriter.transcodeFromMcaWithVersion(
-                    mcaBytes, 0, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
+                    mcaBytes, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
             Path tmpLca = Files.createTempFile("lca-r6-bench-", ".lca");
             Files.write(tmpLca, lcaV3);
             int addedFromFixture = 0;
@@ -288,7 +288,7 @@ final class LcaDeltaRoaringReadIndexTest {
                         }
                         chunk.bind();
                         for (int s = 0; s < chunk.sectionCount() && addedFromFixture < 150; s++) {
-                            LcaModeABlockSection.OffHeapModeASlice slice = chunk.trySliceOffHeapModeASection(s);
+                            LcaBlockSection.OffHeapSectionSlice slice = chunk.trySliceOffHeapSection(s);
                             if (slice == null
                                     || slice.blockMode() == LcaSectionCodec.BLOCK_MODE_UNIFORM
                                     || slice.blockMode() == LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK
@@ -318,7 +318,7 @@ final class LcaDeltaRoaringReadIndexTest {
         // Warmup build JIT before measuring steady-state build time
         for (int warm = 0; warm < 2; warm++) {
             for (int i = 0; i < n; i++) {
-                LcaModeABlockSection.OffHeapModeASlice sl = slices.get(i);
+                LcaBlockSection.OffHeapSectionSlice sl = slices.get(i);
                 r6Idx[i] = LcaDeltaRoaringReadIndex.build(
                         sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(),
                         sl.containerOffsets(), activeWordsList.get(i));
@@ -331,7 +331,7 @@ final class LcaDeltaRoaringReadIndexTest {
 
         long t0 = System.nanoTime();
         for (int i = 0; i < n; i++) {
-            LcaModeABlockSection.OffHeapModeASlice sl = slices.get(i);
+            LcaBlockSection.OffHeapSectionSlice sl = slices.get(i);
             r6Idx[i] = LcaDeltaRoaringReadIndex.build(
                     sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(),
                     sl.containerOffsets(), activeWordsList.get(i));
@@ -344,7 +344,7 @@ final class LcaDeltaRoaringReadIndexTest {
 
         long t1 = System.nanoTime();
         for (int i = 0; i < n; i++) {
-            LcaModeABlockSection.OffHeapModeASlice sl = slices.get(i);
+            LcaBlockSection.OffHeapSectionSlice sl = slices.get(i);
             r5Idx[i] = LcaDeltaRoaringReadIndex.buildWithMaxBitmapPairs(
                     sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(),
                     sl.containerOffsets(), activeWordsList.get(i),
@@ -370,7 +370,7 @@ final class LcaDeltaRoaringReadIndexTest {
             for (int i = 0; i < probes; i++) {
                 int s = probeSec[i];
                 int idx = probeIdx[i];
-                LcaModeABlockSection.OffHeapModeASlice sl = slices.get(s);
+                LcaBlockSection.OffHeapSectionSlice sl = slices.get(s);
                 int q6 = r6Idx[s].queryOrdinalInMemory(idx);
                 if (q6 < 0) {
                     q6 = r6Idx[s].queryOrdinal(sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(), sl.containerOffsets(), idx);
@@ -390,7 +390,7 @@ final class LcaDeltaRoaringReadIndexTest {
             int idx = probeIdx[i];
             int q6 = r6Idx[s].queryOrdinalInMemory(idx);
             if (q6 < 0) {
-                LcaModeABlockSection.OffHeapModeASlice sl = slices.get(s);
+                LcaBlockSection.OffHeapSectionSlice sl = slices.get(s);
                 q6 = r6Idx[s].queryOrdinal(sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(), sl.containerOffsets(), idx);
             }
             sum6 += q6;
@@ -401,7 +401,7 @@ final class LcaDeltaRoaringReadIndexTest {
         long sum5 = 0L;
         for (int i = 0; i < probes; i++) {
             int s = probeSec[i];
-            LcaModeABlockSection.OffHeapModeASlice sl = slices.get(s);
+            LcaBlockSection.OffHeapSectionSlice sl = slices.get(s);
             sum5 += r5Idx[s].queryOrdinal(sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(), sl.containerOffsets(), probeIdx[i]);
         }
         long q5Ns = System.nanoTime() - q5Start;
@@ -434,7 +434,7 @@ final class LcaDeltaRoaringReadIndexTest {
     private static int verifyMcaFixture(Path mcaPath, int maxSections) throws IOException {
         byte[] mcaBytes = Files.readAllBytes(mcaPath);
         byte[] lcaV3 = LcaRegionWriter.transcodeFromMcaWithVersion(
-                mcaBytes, 0, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
+                mcaBytes, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
         Path tmpLca = Files.createTempFile("lca-r5b-fixture-", ".lca");
         Files.write(tmpLca, lcaV3);
 
@@ -454,7 +454,7 @@ final class LcaDeltaRoaringReadIndexTest {
                     chunk.bind();
                     int secCount = chunk.sectionCount();
                     for (int s = 0; s < secCount && verified < maxSections; s++) {
-                        LcaModeABlockSection.OffHeapModeASlice slice = chunk.trySliceOffHeapModeASection(s);
+                        LcaBlockSection.OffHeapSectionSlice slice = chunk.trySliceOffHeapSection(s);
                         if (slice == null) {
                             continue;
                         }
@@ -463,7 +463,7 @@ final class LcaDeltaRoaringReadIndexTest {
                                 || slice.paletteRuntimeIds().length <= 1) {
                             continue;
                         }
-                        LcaOffHeapModeAView view = new LcaOffHeapModeAView(slice);
+                        LcaOffHeapSectionView view = new LcaOffHeapSectionView(slice);
                         int[] materializedOrd = new int[SECTION_VOXELS];
                         int[] materializedStates = new int[SECTION_VOXELS];
                         view.materializeOrdinals(materializedOrd);
@@ -487,8 +487,8 @@ final class LcaDeltaRoaringReadIndexTest {
     }
 
     private static void assertReadIndexWithThresholds(
-            LcaModeABlockSection.OffHeapModeASlice slice,
-            LcaOffHeapModeAView view) {
+            LcaBlockSection.OffHeapSectionSlice slice,
+            LcaOffHeapSectionView view) {
         int curveId = slice.curveId() & 3;
         long octreeMask = slice.octreeMask64();
         int activeVoxels = computeActiveVoxels(curveId, octreeMask);
@@ -585,14 +585,14 @@ final class LcaDeltaRoaringReadIndexTest {
         return SECTION_VOXELS;
     }
 
-    private static LcaOffHeapModeAView encodeToOffHeapView(int[] voxels, ByteOrder order) {
-        LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+    private static LcaOffHeapSectionView encodeToOffHeapView(int[] voxels, ByteOrder order) {
+        LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         byte[] payload = encoded.blockPayloadRaw();
         ByteBuffer direct = ByteBuffer.allocateDirect(payload.length + 16).order(order);
         direct.position(8);
         direct.put(payload);
         try {
-            LcaModeABlockSection.OffHeapModeASlice slice = LcaModeABlockSection.validateAndSlicePayloadFromBuffer(
+            LcaBlockSection.OffHeapSectionSlice slice = LcaBlockSection.validateAndSlicePayloadFromBuffer(
                     direct,
                     8,
                     8 + payload.length,
@@ -601,7 +601,7 @@ final class LcaDeltaRoaringReadIndexTest {
                     encoded.octreeMask64(),
                     encoded.paletteRuntimeIds(),
                     null);
-            return new LcaOffHeapModeAView(slice);
+            return new LcaOffHeapSectionView(slice);
         } catch (CorruptRegionEntryException ex) {
             throw new AssertionError("Failed to slice freshly encoded Mode A payload", ex);
         }

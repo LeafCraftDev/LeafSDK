@@ -31,7 +31,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 class Mc264BiomeLcaParityTest {
 
     @Test
-    @DisplayName("Real 26.4-pre-1 r.0.0.mca round-trips bit-identically across LCA V3 Mode A, Mode B, transcodeToMca, and LcaWorldStorageSession")
+    @DisplayName("Real 26.4-pre-1 r.0.0.mca round-trips bit-identically across LCA V3, transcodeToMca, and LcaWorldStorageSession")
     void real26_4FixtureFullVoxelAndBiomeRoundTrip(@TempDir Path tempDir) throws IOException {
         byte[] mcaBytes = loadReal264Fixture();
         LcaRegionReader.register();
@@ -51,40 +51,38 @@ class Mc264BiomeLcaParityTest {
         assertTrue(perBlockSectionCount >= 20,
                 "real 26.4 fixture must contain >= 20 multi-biome 16x16x16 sections, found " + perBlockSectionCount);
 
-        for (boolean modeB : new boolean[] {false, true}) {
-            byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, modeB);
-            assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaSectionCodec.readUint16BE(lcaBytes, 0x08),
-                    "26.4 biomes must stay on LCA V3 (0x0003)");
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
+        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaSectionCodec.readUint16BE(lcaBytes, 0x08),
+                "26.4 biomes must stay on LCA V3 (0x0003)");
 
-            // Export back to .mca and verify full voxel + per-block biome parity
-            byte[] exportedMca = LcaRegionWriter.transcodeToMca(lcaBytes);
+        // Export back to .mca and verify full voxel + per-block biome parity
+        byte[] exportedMca = LcaRegionWriter.transcodeToMca(lcaBytes);
 
-            for (int cz : new int[] {0, 1}) {
-                AnvilChunkView expected = AnvilReader.readChunkView(mcaBytes, 0, cz);
-                AnvilChunkView fromLca = LcaRegionReader.readChunkView(lcaBytes, 0, cz);
-                AnvilChunkView fromExportedMca = AnvilReader.readChunkView(exportedMca, 0, cz);
-                assertNotNull(expected);
-                assertNotNull(fromLca);
-                assertNotNull(fromExportedMca);
+        for (int cz : new int[] {0, 1}) {
+            AnvilChunkView expected = AnvilReader.readChunkView(mcaBytes, 0, cz);
+            AnvilChunkView fromLca = LcaRegionReader.readChunkView(lcaBytes, 0, cz);
+            AnvilChunkView fromExportedMca = AnvilReader.readChunkView(exportedMca, 0, cz);
+            assertNotNull(expected);
+            assertNotNull(fromLca);
+            assertNotNull(fromExportedMca);
 
-                assertChunkViewsVoxelAndBiomeEqual("modeB=" + modeB + " lcaView (0," + cz + ")", expected, fromLca);
-                assertChunkViewsVoxelAndBiomeEqual(
-                        "modeB=" + modeB + " exportedMca (0," + cz + ")", expected, fromExportedMca);
+            assertChunkViewsVoxelAndBiomeEqual("lcaView (0," + cz + ")", expected, fromLca);
+            assertChunkViewsVoxelAndBiomeEqual(
+                    "exportedMca (0," + cz + ")", expected, fromExportedMca);
 
-                // Verify direct NBT byte path preserves DataVersion, lowercase status, and exact biomes
-                byte[] directNbt = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, cz);
-                assertNotNull(directNbt);
-                LinkedHashMap<String, Object> directRoot = Nbt.readRootCompound(directNbt);
-                assertEquals(DataVersionSupport.MC_26_4_DATA_VERSION, AnvilReader.getDataVersion(directRoot));
-                assertEquals("minecraft:full", directRoot.get("status"));
-                assertNull(directRoot.get("Status"));
-            }
+            // Verify direct NBT byte path preserves DataVersion, lowercase status, and exact biomes
+            byte[] directNbt = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, cz);
+            assertNotNull(directNbt);
+            LinkedHashMap<String, Object> directRoot = Nbt.readRootCompound(directNbt);
+            assertEquals(DataVersionSupport.MC_26_4_DATA_VERSION, AnvilReader.getDataVersion(directRoot));
+            assertEquals("minecraft:full", directRoot.get("status"));
+            assertNull(directRoot.get("Status"));
         }
 
         // Verify streaming NBT encoder (LcaWorldStorageSession) preserves real 26.4 chunks identically
         Path streamDir = Files.createDirectories(tempDir.resolve("streaming_26_4"));
         try (LcaRegionFileStorage.LcaWorldStorageSession ws = new LcaRegionFileStorage.LcaWorldStorageSession(
-                streamDir, -4, 24, DataVersionSupport.MC_26_4_DATA_VERSION, 0, true)) {
+                streamDir, -4, 24, DataVersionSupport.MC_26_4_DATA_VERSION, true)) {
             for (int cz : new int[] {0, 1}) {
                 AnvilReader.ChunkEntry src = AnvilReader.readChunkEntry(mcaBytes, 0, cz);
                 assertNotNull(src);
@@ -122,54 +120,52 @@ class Mc264BiomeLcaParityTest {
             expectedByChunk.put(cx, noiseByY);
         }
 
-        for (boolean modeB : new boolean[] {false, true}) {
-            byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, modeB);
-            assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaSectionCodec.readUint16BE(lcaBytes, 0x08),
-                    "26.4 proto-chunks with noise_biomes must stay on LCA V3 (0x0003)");
-            byte[] exportedMca = LcaRegionWriter.transcodeToMca(lcaBytes);
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
+        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaSectionCodec.readUint16BE(lcaBytes, 0x08),
+                "26.4 proto-chunks with noise_biomes must stay on LCA V3 (0x0003)");
+        byte[] exportedMca = LcaRegionWriter.transcodeToMca(lcaBytes);
 
-            for (int cx : protoXs) {
-                Map<Integer, Map<String, Object>> expected = expectedByChunk.get(cx);
+        for (int cx : protoXs) {
+            Map<Integer, Map<String, Object>> expected = expectedByChunk.get(cx);
 
-                // 1. LcaRegionReader#readChunk
-                AnvilReader.ChunkEntry fromLca = LcaRegionReader.INSTANCE.readChunk(lcaBytes, cx, 0);
-                assertNotNull(fromLca);
-                assertNull(fromLca.root.get("_lca_section_extras"),
-                        "internal _lca_section_extras key must never leak onto decoded root");
-                assertNoiseBiomesBySectionEqual("modeB=" + modeB + " readChunk (" + cx + ",0)",
-                        expected, extractNoiseBiomesBySectionY(fromLca.root));
+            // 1. LcaRegionReader#readChunk
+            AnvilReader.ChunkEntry fromLca = LcaRegionReader.INSTANCE.readChunk(lcaBytes, cx, 0);
+            assertNotNull(fromLca);
+            assertNull(fromLca.root.get("_lca_section_extras"),
+                    "internal _lca_section_extras key must never leak onto decoded root");
+            assertNoiseBiomesBySectionEqual("readChunk (" + cx + ",0)",
+                    expected, extractNoiseBiomesBySectionY(fromLca.root));
 
-                // 2. LcaRegionReader#readChunkNbtBytes
-                byte[] nbtBytes = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, cx, 0);
-                assertNotNull(nbtBytes);
-                LinkedHashMap<String, Object> nbtRoot = Nbt.readRootCompound(nbtBytes);
-                assertNull(nbtRoot.get("_lca_section_extras"),
-                        "internal _lca_section_extras key must never leak onto readChunkNbtBytes root");
-                assertNoiseBiomesBySectionEqual("modeB=" + modeB + " readChunkNbtBytes (" + cx + ",0)",
-                        expected, extractNoiseBiomesBySectionY(nbtRoot));
+            // 2. LcaRegionReader#readChunkNbtBytes
+            byte[] nbtBytes = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, cx, 0);
+            assertNotNull(nbtBytes);
+            LinkedHashMap<String, Object> nbtRoot = Nbt.readRootCompound(nbtBytes);
+            assertNull(nbtRoot.get("_lca_section_extras"),
+                    "internal _lca_section_extras key must never leak onto readChunkNbtBytes root");
+            assertNoiseBiomesBySectionEqual("readChunkNbtBytes (" + cx + ",0)",
+                    expected, extractNoiseBiomesBySectionY(nbtRoot));
 
-                // 3. LcaRegionWriter#transcodeToMca
-                AnvilReader.ChunkEntry fromExportedMca = AnvilReader.readChunkEntry(exportedMca, cx, 0);
-                assertNotNull(fromExportedMca);
-                assertNull(fromExportedMca.root.get("_lca_section_extras"));
-                assertNoiseBiomesBySectionEqual("modeB=" + modeB + " transcodeToMca (" + cx + ",0)",
-                        expected, extractNoiseBiomesBySectionY(fromExportedMca.root));
-            }
+            // 3. LcaRegionWriter#transcodeToMca
+            AnvilReader.ChunkEntry fromExportedMca = AnvilReader.readChunkEntry(exportedMca, cx, 0);
+            assertNotNull(fromExportedMca);
+            assertNull(fromExportedMca.root.get("_lca_section_extras"));
+            assertNoiseBiomesBySectionEqual("transcodeToMca (" + cx + ",0)",
+                    expected, extractNoiseBiomesBySectionY(fromExportedMca.root));
+        }
 
-            // Full chunks (0,0) and (0,1) have no noise_biomes and must never emit _lca_section_extras
-            for (int cz : new int[] {0, 1}) {
-                byte[] fullNbt = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, cz);
-                assertNotNull(fullNbt);
-                LinkedHashMap<String, Object> fullRoot = Nbt.readRootCompound(fullNbt);
-                assertNull(fullRoot.get("_lca_section_extras"));
-                assertTrue(extractNoiseBiomesBySectionY(fullRoot).isEmpty());
-            }
+        // Full chunks (0,0) and (0,1) have no noise_biomes and must never emit _lca_section_extras
+        for (int cz : new int[] {0, 1}) {
+            byte[] fullNbt = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, cz);
+            assertNotNull(fullNbt);
+            LinkedHashMap<String, Object> fullRoot = Nbt.readRootCompound(fullNbt);
+            assertNull(fullRoot.get("_lca_section_extras"));
+            assertTrue(extractNoiseBiomesBySectionY(fullRoot).isEmpty());
         }
 
         // 4. Streaming NBT encoder path (LcaWorldStorageSession)
         Path streamDir = Files.createDirectories(tempDir.resolve("streaming_26_4_proto"));
         try (LcaRegionFileStorage.LcaWorldStorageSession ws = new LcaRegionFileStorage.LcaWorldStorageSession(
-                streamDir, -4, 24, DataVersionSupport.MC_26_4_DATA_VERSION, 0, true)) {
+                streamDir, -4, 24, DataVersionSupport.MC_26_4_DATA_VERSION, true)) {
             for (int cx : protoXs) {
                 AnvilReader.ChunkEntry src = AnvilReader.readChunkEntry(mcaBytes, cx, 0);
                 assertNotNull(src);
@@ -355,38 +351,36 @@ class Mc264BiomeLcaParityTest {
 
         byte[] mcaBytes = AnvilTestFixtures.writeSingleChunkRegion(root);
 
-        for (boolean modeB : new boolean[] {false, true}) {
-            byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, modeB);
-            assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaSectionCodec.readUint16BE(lcaBytes, 0x08));
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
+        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaSectionCodec.readUint16BE(lcaBytes, 0x08));
 
-            AnvilChunkView lcaView = LcaRegionReader.readChunkView(lcaBytes, 0, 0);
-            assertNotNull(lcaView);
-            assertEquals(24, lcaView.biomeSections().size());
-            for (int i = 0; i < 24; i++) {
-                assertBiomeSectionVoxelEqual("modeB=" + modeB + " view secIdx=" + i,
-                        expectedBiomes.get(i), lcaView.biomeSections().get(i));
-            }
+        AnvilChunkView lcaView = LcaRegionReader.readChunkView(lcaBytes, 0, 0);
+        assertNotNull(lcaView);
+        assertEquals(24, lcaView.biomeSections().size());
+        for (int i = 0; i < 24; i++) {
+            assertBiomeSectionVoxelEqual("view secIdx=" + i,
+                    expectedBiomes.get(i), lcaView.biomeSections().get(i));
+        }
 
-            // Verify readChunkNbtBytes + transcodeToMca dynamic nbtOutBuf growth
-            byte[] nbtBytes = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, 0);
-            assertNotNull(nbtBytes);
-            LinkedHashMap<String, Object> nbtRoot = Nbt.readRootCompound(nbtBytes);
-            assertEquals("minecraft:full", nbtRoot.get("status"));
-            assertNull(nbtRoot.get("Status"));
+        // Verify readChunkNbtBytes + transcodeToMca dynamic nbtOutBuf growth
+        byte[] nbtBytes = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, 0);
+        assertNotNull(nbtBytes);
+        LinkedHashMap<String, Object> nbtRoot = Nbt.readRootCompound(nbtBytes);
+        assertEquals("minecraft:full", nbtRoot.get("status"));
+        assertNull(nbtRoot.get("Status"));
 
-            byte[] reMca = LcaRegionWriter.transcodeToMca(lcaBytes);
-            AnvilChunkView reMcaView = AnvilReader.readChunkView(reMca, 0, 0);
-            assertNotNull(reMcaView);
-            for (int i = 0; i < 24; i++) {
-                assertBiomeSectionVoxelEqual("modeB=" + modeB + " reMca secIdx=" + i,
-                        expectedBiomes.get(i), reMcaView.biomeSections().get(i));
-            }
+        byte[] reMca = LcaRegionWriter.transcodeToMca(lcaBytes);
+        AnvilChunkView reMcaView = AnvilReader.readChunkView(reMca, 0, 0);
+        assertNotNull(reMcaView);
+        for (int i = 0; i < 24; i++) {
+            assertBiomeSectionVoxelEqual("reMca secIdx=" + i,
+                    expectedBiomes.get(i), reMcaView.biomeSections().get(i));
         }
 
         // Verify LcaWorldStorageSession streaming encoder with all 24 high-entropy 4,096-biome sections
         Path streamDir = Files.createDirectories(tempDir.resolve("streaming_synth"));
         try (LcaRegionFileStorage.LcaWorldStorageSession ws = new LcaRegionFileStorage.LcaWorldStorageSession(
-                streamDir, -4, 24, DataVersionSupport.MC_26_4_DATA_VERSION, 0, true)) {
+                streamDir, -4, 24, DataVersionSupport.MC_26_4_DATA_VERSION, true)) {
             byte[] rawNbt = Nbt.writeNamedRoot("", root);
             ws.voxelStorage().writeChunkNbtBytes(0, 0, rawNbt);
             byte[] readBack = ws.voxelStorage().readChunkNbtBytes(0, 0);

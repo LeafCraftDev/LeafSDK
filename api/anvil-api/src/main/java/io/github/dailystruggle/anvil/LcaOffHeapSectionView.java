@@ -8,12 +8,12 @@ import java.util.function.IntConsumer;
 import java.util.function.IntPredicate;
 
 /**
- * Zero-copy off-heap Mode A block section view held by {@link LcaSectionBacking} directly over a
- * validated {@link LcaModeABlockSection.OffHeapModeASlice} (`anvil-api-ADR-007`).
+ * Zero-copy off-heap `.lca` block section view held by {@link LcaSectionBacking} directly over a
+ * validated {@link LcaBlockSection.OffHeapSectionSlice} (`anvil-api-ADR-007`).
  *
  * <p>Provides zero-copy random queries, O(paletteSize) counts and predicates via single-pass
  * {@code paletteVoxelCounts}, and direct vanilla wire serialization without ever copying the
- * Mode A section payload into heap {@code byte[]} or per-thread decoded read caches.</p>
+ * `.lca` section payload into heap {@code byte[]} or per-thread decoded read caches.</p>
  *
  * @governedBy anvil-api-ADR-003
  * @governedBy anvil-api-ADR-007
@@ -22,7 +22,7 @@ import java.util.function.IntPredicate;
  * @trace REQ-RTP-S-004
  * @trace REQ-RTP-S-005
  */
-final class LcaOffHeapModeAView {
+final class LcaOffHeapSectionView {
 
     private static final int SECTION_VOXELS = LcaSectionCodec.SECTION_VOXELS;
 
@@ -30,7 +30,7 @@ final class LcaOffHeapModeAView {
         // ReadCache removed
     }
 
-    private final LcaModeABlockSection.OffHeapModeASlice slice;
+    private final LcaBlockSection.OffHeapSectionSlice slice;
     private final ByteBuffer slabBuf;
     private final boolean littleEndianBuf;
     private final int payloadOffset;
@@ -52,7 +52,7 @@ final class LcaOffHeapModeAView {
     private volatile byte[] lazyCompactBaseFrame;
     private volatile LcaDeltaRoaringReadIndex readIndex;
 
-    LcaOffHeapModeAView(LcaModeABlockSection.OffHeapModeASlice slice) {
+    LcaOffHeapSectionView(LcaBlockSection.OffHeapSectionSlice slice) {
         this.slice = Objects.requireNonNull(slice, "slice");
         this.slabBuf = slice.slabBuf();
         this.littleEndianBuf = this.slabBuf.order() == ByteOrder.LITTLE_ENDIAN;
@@ -116,7 +116,7 @@ final class LcaOffHeapModeAView {
         this.activeVoxels = active;
     }
 
-    LcaModeABlockSection.OffHeapModeASlice slice() {
+    LcaBlockSection.OffHeapSectionSlice slice() {
         return this.slice;
     }
 
@@ -152,8 +152,8 @@ final class LcaOffHeapModeAView {
                 + (idx != null ? idx.estimatedHeapBytes() : 0);
     }
 
-    LcaModeABlockSection.DirectModeASectionRef toDirectModeASectionRef() {
-        return new LcaModeABlockSection.DirectModeASectionRef(
+    LcaBlockSection.DirectSectionRef toDirectSectionRef() {
+        return new LcaBlockSection.DirectSectionRef(
                 this.curveId,
                 this.blockMode,
                 this.flatBits,

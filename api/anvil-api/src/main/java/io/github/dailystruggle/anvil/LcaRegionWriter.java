@@ -70,57 +70,30 @@ public final class LcaRegionWriter {
 
     private LcaRegionWriter() {}
 
-    static boolean resolveEffectiveModeB(boolean requestedModeB) {
-        return requestedModeB;
-    }
-
-    static int normalizeLcd2Level(int lcd2Level) {
-        return lcd2Level <= 0 ? 0 : Math.min(22, lcd2Level);
-    }
-
     /**
-     * Transcodes a vanilla `.mca` region buffer into `.lca` (`Mode A: Uncompressed direct random access` when
-     * `modeBLcd2 == false`, or `Mode B: + LCD2 0x4C44` when `modeBLcd2 == true`).
+     * Transcodes a vanilla `.mca` region buffer into `.lca` (`ADR-115`, `S-005` off-thread).
      */
-    public static byte[] transcodeFromMca(byte[] mcaBytes, int regionX, int regionZ, boolean modeBLcd2) throws IOException {
-        int level = modeBLcd2 ? 1 : 0;
-        return transcodeFromReader(AnvilReader.INSTANCE, mcaBytes, regionX, regionZ, level);
-    }
-
-    /**
-     * Transcodes a vanilla `.mca` region buffer into `.lca` at the specified `lcd2Level` (`0` for Mode A uncompressed direct random access, `>= 1` for Mode B `LCD2` `0x4C44`; `ADR-115`, `S-005` off-thread).
-     */
-    public static byte[] transcodeFromMca(byte[] mcaBytes, int regionX, int regionZ, int lcd2Level) throws IOException {
-        return transcodeFromReader(AnvilReader.INSTANCE, mcaBytes, regionX, regionZ, lcd2Level);
+    public static byte[] transcodeFromMca(byte[] mcaBytes, int regionX, int regionZ) throws IOException {
+        return transcodeFromReader(AnvilReader.INSTANCE, mcaBytes, regionX, regionZ);
     }
 
     static byte[] transcodeFromMcaWithVersion(
-            byte[] mcaBytes, int regionX, int regionZ, int lcd2Level, int formatVersion
+            byte[] mcaBytes, int regionX, int regionZ, int formatVersion
     ) throws IOException {
         return transcodeFromReaderWithVersion(
-                AnvilReader.INSTANCE, mcaBytes, regionX, regionZ, lcd2Level,
+                AnvilReader.INSTANCE, mcaBytes, regionX, regionZ,
                 LcaRegionReader.STORAGE_KIND_REGION_VOXEL, formatVersion);
     }
 
     /**
      * Transcodes all generated chunks from any {@link RegionFileReader} (`.mca`, `.linear`) into a
-     * compact `.lca` region byte array.
+     * compact `.lca` region byte array (`ADR-115`, `S-005` off-thread).
      */
     public static byte[] transcodeFromReader(
-            RegionFileReader reader, byte[] srcBytes, int regionX, int regionZ, boolean modeBLcd2
+            RegionFileReader reader, byte[] srcBytes, int regionX, int regionZ
     ) throws IOException {
         return transcodeFromReader(
-                reader, srcBytes, regionX, regionZ, modeBLcd2 ? 1 : 0, LcaRegionReader.STORAGE_KIND_REGION_VOXEL);
-    }
-
-    /**
-     * Transcodes all generated chunks from any {@link RegionFileReader} into `.lca` at `lcd2Level` (`ADR-115`, `S-005` off-thread).
-     */
-    public static byte[] transcodeFromReader(
-            RegionFileReader reader, byte[] srcBytes, int regionX, int regionZ, int lcd2Level
-    ) throws IOException {
-        return transcodeFromReader(
-                reader, srcBytes, regionX, regionZ, lcd2Level, LcaRegionReader.STORAGE_KIND_REGION_VOXEL);
+                reader, srcBytes, regionX, regionZ, LcaRegionReader.STORAGE_KIND_REGION_VOXEL);
     }
 
     /**
@@ -133,22 +106,10 @@ public final class LcaRegionWriter {
             byte[] srcBytes,
             int regionX,
             int regionZ,
-            boolean modeBLcd2,
-            int storageKind
-    ) throws IOException {
-        return transcodeFromReader(reader, srcBytes, regionX, regionZ, modeBLcd2 ? 1 : 0, storageKind);
-    }
-
-    public static byte[] transcodeFromReader(
-            RegionFileReader reader,
-            byte[] srcBytes,
-            int regionX,
-            int regionZ,
-            int lcd2Level,
             int storageKind
     ) throws IOException {
         return transcodeFromReaderWithVersion(
-                reader, srcBytes, regionX, regionZ, lcd2Level, storageKind, LcaRegionReader.LCA_FORMAT_VERSION);
+                reader, srcBytes, regionX, regionZ, storageKind, LcaRegionReader.LCA_FORMAT_VERSION);
     }
 
     static byte[] transcodeFromReaderWithVersion(
@@ -156,7 +117,6 @@ public final class LcaRegionWriter {
             byte[] srcBytes,
             int regionX,
             int regionZ,
-            int lcd2Level,
             int storageKind,
             int formatVersion
     ) throws IOException {
@@ -199,7 +159,7 @@ public final class LcaRegionWriter {
 
         int sectionCount = Math.max(1, maxSectionY - minSectionY + 1);
         LcaLiveArchive archive = createEmptyLiveArchiveWithVersion(
-                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion, lcd2Level,
+                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
                 storageKind, DEFAULT_ROOT_DICT_CAPACITY_BYTES, formatVersion);
         for (int rz = 0; rz < 32; rz++) {
             for (int rx = 0; rx < 32; rx++) {
@@ -276,11 +236,10 @@ public final class LcaRegionWriter {
             int regionZ,
             int minSectionY,
             int sectionCount,
-            int defaultDataVersion,
-            boolean modeBLcd2
+            int defaultDataVersion
     ) {
         return createEmptyLiveArchive(
-                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion, modeBLcd2,
+                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
                 LcaRegionReader.STORAGE_KIND_REGION_VOXEL, DEFAULT_ROOT_DICT_CAPACITY_BYTES);
     }
 
@@ -294,11 +253,10 @@ public final class LcaRegionWriter {
             int minSectionY,
             int sectionCount,
             int defaultDataVersion,
-            boolean modeBLcd2,
             int rootDictCapacityBytes
     ) {
         return createEmptyLiveArchive(
-                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion, modeBLcd2,
+                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
                 LcaRegionReader.STORAGE_KIND_REGION_VOXEL, rootDictCapacityBytes);
     }
 
@@ -306,21 +264,6 @@ public final class LcaRegionWriter {
      * Creates a new empty mutable `.lca` live archive with explicit `storageKind`
      * (`0 = REGION_VOXEL`, `1 = ENTITIES`, `2 = POI`) and root dictionary slack capacity.
      */
-    public static LcaLiveArchive createEmptyLiveArchive(
-            int regionX,
-            int regionZ,
-            int minSectionY,
-            int sectionCount,
-            int defaultDataVersion,
-            boolean modeBLcd2,
-            int storageKind,
-            int rootDictCapacityBytes
-    ) {
-        return createEmptyLiveArchive(
-                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
-                modeBLcd2 ? 1 : 0, storageKind, rootDictCapacityBytes);
-    }
-
     // Factory method: caller owns and closes the returned LcaLiveArchive
     @SuppressWarnings({"java:S2095", "resource"})
     public static LcaLiveArchive createEmptyLiveArchive(
@@ -329,13 +272,12 @@ public final class LcaRegionWriter {
             int minSectionY,
             int sectionCount,
             int defaultDataVersion,
-            int lcd2Level,
             int storageKind,
             int rootDictCapacityBytes
     ) {
         int alignedDictCap = Math.max(256, (rootDictCapacityBytes + 255) & ~255);
         return new LcaLiveArchive(
-                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion, lcd2Level, storageKind, alignedDictCap);
+                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion, storageKind, alignedDictCap);
     }
 
     @SuppressWarnings({"java:S2095", "resource"})
@@ -345,7 +287,6 @@ public final class LcaRegionWriter {
             int minSectionY,
             int sectionCount,
             int defaultDataVersion,
-            int lcd2Level,
             int storageKind,
             int rootDictCapacityBytes,
             int formatVersion
@@ -353,7 +294,7 @@ public final class LcaRegionWriter {
         int alignedDictCap = Math.max(256, (rootDictCapacityBytes + 255) & ~255);
         return new LcaLiveArchive(
                 regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
-                lcd2Level, storageKind, alignedDictCap, formatVersion);
+                storageKind, alignedDictCap, formatVersion);
     }
 
     /**
@@ -367,28 +308,11 @@ public final class LcaRegionWriter {
             int regionZ,
             int minSectionY,
             int sectionCount,
-            int defaultDataVersion,
-            boolean modeBLcd2
-    ) throws IOException {
-        return createEmptyLiveArchive(
-                lcaFile, regionX, regionZ, minSectionY, sectionCount, defaultDataVersion, modeBLcd2 ? 1 : 0,
-                LcaRegionReader.STORAGE_KIND_REGION_VOXEL, DEFAULT_ROOT_DICT_CAPACITY_BYTES);
-    }
-
-    public static LcaLiveArchive createEmptyLiveArchive(
-            Path lcaFile,
-            int regionX,
-            int regionZ,
-            int minSectionY,
-            int sectionCount,
-            int defaultDataVersion,
-            boolean modeBLcd2,
-            int storageKind,
-            int rootDictCapacityBytes
+            int defaultDataVersion
     ) throws IOException {
         return createEmptyLiveArchive(
                 lcaFile, regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
-                modeBLcd2 ? 1 : 0, storageKind, rootDictCapacityBytes);
+                LcaRegionReader.STORAGE_KIND_REGION_VOXEL, DEFAULT_ROOT_DICT_CAPACITY_BYTES);
     }
 
     // Factory method: caller owns and closes the returned LcaLiveArchive
@@ -400,12 +324,11 @@ public final class LcaRegionWriter {
             int minSectionY,
             int sectionCount,
             int defaultDataVersion,
-            int lcd2Level,
             int storageKind,
             int rootDictCapacityBytes
     ) throws IOException {
         LcaLiveArchive archive = createEmptyLiveArchive(
-                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion, lcd2Level,
+                regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
                 storageKind, rootDictCapacityBytes);
         if (lcaFile != null) {
             archive.bindBackingFile(lcaFile, true);
@@ -433,8 +356,31 @@ public final class LcaRegionWriter {
      * CoW slab writes positionally over the open {@link FileChannel} without retaining the multi-megabyte
      * slab pool in heap.</p>
      */
+    // Factory method: FileChannel ownership transfers to the returned LcaLiveArchive on success
+    @SuppressWarnings({"java:S2095", "java:S2093", "resource"})
     public static LcaLiveArchive openLiveArchive(Path lcaFile) throws IOException {
-        return openLiveArchive(lcaFile, -1);
+        if (peekFormatVersion(lcaFile) == LcaRegionReader.LCA_FORMAT_VERSION_V2) {
+            upgradeLegacyArchiveAtomically(lcaFile);
+        }
+        FileChannel ch = FileChannel.open(lcaFile, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        boolean ok = false;
+        try {
+            long size = ch.size();
+            if (size < LcaRegionReader.SUPERBLOCK_SIZE
+                    + LcaRegionReader.POINTER_DIRECTORY_SIZE
+                    + LcaRegionReader.FOOTER_SIZE
+                    || size > Integer.MAX_VALUE - 262144) {
+                throw new CorruptRegionEntryException("Invalid .lca file size: " + size + " in " + lcaFile);
+            }
+            int validLen = (int) size;
+            LcaLiveArchive archive = new LcaLiveArchive(lcaFile, ch, validLen);
+            ok = true;
+            return archive;
+        } finally {
+            if (!ok) {
+                ch.close();
+            }
+        }
     }
 
     /**
@@ -752,12 +698,9 @@ public final class LcaRegionWriter {
      * {@code REQ-RTP-S-004}).
      *
      * <p>Returns {@code true} if the file was upgraded from {@code 0x0002} to {@code 0x0003}, or
-     * {@code false} if the file is already {@code >= 0x0003} or not an `.lca` archive.
-     * Passing {@code preferredLcd2Level < 0} preserves the legacy archive's Mode A / Mode B setting.
+     * {@code false} if the file is already {@code >= 0x0003} or not an `.lca` archive.</p>
      */
-    public static boolean upgradeLegacyArchiveAtomically(
-            Path lcaFile, int preferredLcd2Level
-    ) throws IOException {
+    public static boolean upgradeLegacyArchiveAtomically(Path lcaFile) throws IOException {
         int version = peekFormatVersion(lcaFile);
         if (version < 0 || version >= LcaRegionReader.LCA_FORMAT_VERSION_V3) {
             return false;
@@ -769,8 +712,6 @@ public final class LcaRegionWriter {
         byte[] oldBytes = Files.readAllBytes(lcaFile);
         LcaSectionCodec.ParsedHeaderAndDict parsed =
                 LcaRegionReader.INSTANCE.parseAndValidateSuperblockAndDict(oldBytes, oldBytes.length);
-        int defaultLcd2 = (parsed.flags & 8) != 0 ? 1 : 0;
-        int effectiveLcd2 = preferredLcd2Level >= 0 ? preferredLcd2Level : defaultLcd2;
 
         LcaLiveArchive upgraded = createEmptyLiveArchiveWithVersion(
                 parsed.regionX,
@@ -778,7 +719,6 @@ public final class LcaRegionWriter {
                 parsed.minSectionY,
                 parsed.sectionCount,
                 parsed.defaultDataVersion,
-                effectiveLcd2,
                 parsed.storageKind,
                 DEFAULT_ROOT_DICT_CAPACITY_BYTES,
                 LcaRegionReader.LCA_FORMAT_VERSION_V3);
@@ -804,33 +744,6 @@ public final class LcaRegionWriter {
         return true;
     }
 
-    // Factory method: FileChannel ownership transfers to the returned LcaLiveArchive on success
-    @SuppressWarnings({"java:S2095", "java:S2093", "resource"})
-    public static LcaLiveArchive openLiveArchive(Path lcaFile, int preferredLcd2Level) throws IOException {
-        if (peekFormatVersion(lcaFile) == LcaRegionReader.LCA_FORMAT_VERSION_V2) {
-            upgradeLegacyArchiveAtomically(lcaFile, preferredLcd2Level);
-        }
-        FileChannel ch = FileChannel.open(lcaFile, StandardOpenOption.READ, StandardOpenOption.WRITE);
-        boolean ok = false;
-        try {
-            long size = ch.size();
-            if (size < LcaRegionReader.SUPERBLOCK_SIZE
-                    + LcaRegionReader.POINTER_DIRECTORY_SIZE
-                    + LcaRegionReader.FOOTER_SIZE
-                    || size > Integer.MAX_VALUE - 262144) {
-                throw new CorruptRegionEntryException("Invalid .lca file size: " + size + " in " + lcaFile);
-            }
-            int validLen = (int) size;
-            LcaLiveArchive archive = new LcaLiveArchive(lcaFile, ch, validLen, preferredLcd2Level);
-            ok = true;
-            return archive;
-        } finally {
-            if (!ok) {
-                ch.close();
-            }
-        }
-    }
-
     /**
      * Opens an existing `.lca` file at `lcaFile` if present and non-empty, or creates and binds
      * a new disk-backed `.lca` archive at `lcaFile`.
@@ -842,30 +755,14 @@ public final class LcaRegionWriter {
             int minSectionY,
             int sectionCount,
             int defaultDataVersion,
-            boolean modeBLcd2,
-            int storageKind
-    ) throws IOException {
-        return openOrCreateLiveArchive(
-                lcaFile, regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
-                modeBLcd2 ? 1 : 0, storageKind);
-    }
-
-    public static LcaLiveArchive openOrCreateLiveArchive(
-            Path lcaFile,
-            int regionX,
-            int regionZ,
-            int minSectionY,
-            int sectionCount,
-            int defaultDataVersion,
-            int lcd2Level,
             int storageKind
     ) throws IOException {
         if (Files.exists(lcaFile) && Files.size(lcaFile) >= LcaRegionReader.SUPERBLOCK_SIZE
                 + LcaRegionReader.POINTER_DIRECTORY_SIZE + LcaRegionReader.FOOTER_SIZE) {
-            return openLiveArchive(lcaFile, lcd2Level);
+            return openLiveArchive(lcaFile);
         }
         return createEmptyLiveArchive(
-                lcaFile, regionX, regionZ, minSectionY, sectionCount, defaultDataVersion, lcd2Level,
+                lcaFile, regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
                 storageKind, DEFAULT_ROOT_DICT_CAPACITY_BYTES);
     }
 
@@ -893,9 +790,6 @@ public final class LcaRegionWriter {
         private final int minSectionY;
         private final int sectionCount;
         private final int defaultDataVersion;
-        private final boolean modeBLcd2;
-        private final boolean writeModeBLcd2;
-        private final int lcd2Level;
         private final int storageKind;
         private final int rootDictCapacityBytes;
         private final int secDedTableOffset;
@@ -944,11 +838,9 @@ public final class LcaRegionWriter {
 
         private static final class PendingChunkSnapshot {
             final byte[] payload;
-            final boolean modeB;
 
-            PendingChunkSnapshot(byte[] payload, boolean modeB) {
+            PendingChunkSnapshot(byte[] payload) {
                 this.payload = payload;
-                this.modeB = modeB;
             }
         }
 
@@ -1000,7 +892,6 @@ public final class LcaRegionWriter {
         private int writeBackMaxChunks = DEFAULT_WRITE_BACK_MAX_CHUNKS;
         private int writeBackMaxBytes = DEFAULT_WRITE_BACK_MAX_BYTES;
         private byte[][] pendingPayloads;
-        private boolean[] pendingPayloadModeB;
         private PendingGatherChunk[] pendingGatherChunks;
         private volatile int pendingWriteCount = 0;
         private int pendingWriteBytes = 0;
@@ -1040,8 +931,6 @@ public final class LcaRegionWriter {
             final List<byte[]> propTupleEntries = new ArrayList<>();
             final List<byte[]> stateEntries = new ArrayList<>();
             final List<byte[]> biomeEntries = new ArrayList<>();
-            byte[] patternBytes = LcaSectionCodec.EMPTY_BYTES;
-            int patternLen = 0;
             int usedPayloadBytes;
             long linkTrailer = 0L;
             volatile boolean channelDirty = false;
@@ -1078,24 +967,9 @@ public final class LcaRegionWriter {
             int availableSlackBytes() {
                 return Math.max(0, maxUsedPayloadWithSecDed() - usedPayloadBytes);
             }
-
-            void appendPatternSlice(byte[] src, int srcOff, int len) {
-                if (len <= 0) {
-                    return;
-                }
-                if (patternLen + len > patternBytes.length) {
-                    int nextCap = Math.max(patternLen + len, Math.max(256, patternBytes.length << 1));
-                    patternBytes = Arrays.copyOf(patternBytes, nextCap);
-                }
-                System.arraycopy(src, srcOff, patternBytes, patternLen, len);
-                patternLen += len;
-                usedPayloadBytes += len;
-            }
         }
 
         private final List<DictSegmentMeta> dictSegments = new ArrayList<>();
-        private LcaSectionCodec.AtomicDictState atomicDictState;
-        private int syncedPatternBytes = 0;
         private final int formatVersion;
 
         int formatVersion() {
@@ -1106,26 +980,10 @@ public final class LcaRegionWriter {
             return formatVersion >= LcaRegionReader.LCA_FORMAT_VERSION_V3;
         }
 
-        boolean writeModeBLcd2() {
-            return writeModeBLcd2;
-        }
-
-        int[] atomicDictLitLen() {
-            return (atomicDictState != null && atomicDictState.huffmanInitialized)
-                    ? atomicDictState.litLen
-                    : null;
-        }
-
         byte[] buildGlobalStatePackedLightV1() {
             return LcaV3Codec.buildStatePackedLightV1(idToBlockState);
         }
 
-        private LcaSectionCodec.AtomicDictState ensureAtomicDictState() {
-            if (this.atomicDictState == null) {
-                this.atomicDictState = new LcaSectionCodec.AtomicDictState();
-            }
-            return this.atomicDictState;
-        }
         private final TreeMap<Integer, Integer> freeByStart = new TreeMap<>();
         private final TreeMap<Integer, TreeSet<Integer>> freeBySize = new TreeMap<>();
         private boolean freeSlabPoolInitialized = false;
@@ -1141,7 +999,6 @@ public final class LcaRegionWriter {
         private long reusedSlabSaves = 0;
         private long eofAppendSaves = 0;
         private long liveSecDedHealedPointers = 0;
-        private long liveChunkHeaderHealedWords = 0;
         private long liveSlabScanReconstructions = 0;
         private long liveCoWRollbacks = 0;
         private long crashFooterRepairs = 0;
@@ -1158,12 +1015,11 @@ public final class LcaRegionWriter {
                 int minSectionY,
                 int sectionCount,
                 int defaultDataVersion,
-                boolean modeBLcd2,
                 int storageKind,
                 int rootDictCapacityBytes
         ) {
             this(regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
-                    modeBLcd2 ? 1 : 0, storageKind, rootDictCapacityBytes);
+                    storageKind, rootDictCapacityBytes, LcaRegionReader.LCA_FORMAT_VERSION);
         }
 
         LcaLiveArchive(
@@ -1172,21 +1028,6 @@ public final class LcaRegionWriter {
                 int minSectionY,
                 int sectionCount,
                 int defaultDataVersion,
-                int lcd2Level,
-                int storageKind,
-                int rootDictCapacityBytes
-        ) {
-            this(regionX, regionZ, minSectionY, sectionCount, defaultDataVersion,
-                    lcd2Level, storageKind, rootDictCapacityBytes, LcaRegionReader.LCA_FORMAT_VERSION);
-        }
-
-        LcaLiveArchive(
-                int regionX,
-                int regionZ,
-                int minSectionY,
-                int sectionCount,
-                int defaultDataVersion,
-                int lcd2Level,
                 int storageKind,
                 int rootDictCapacityBytes,
                 int formatVersion
@@ -1197,10 +1038,6 @@ public final class LcaRegionWriter {
             this.minSectionY = minSectionY;
             this.sectionCount = sectionCount;
             this.defaultDataVersion = defaultDataVersion;
-            int normLevel = normalizeLcd2Level(lcd2Level);
-            this.modeBLcd2 = resolveEffectiveModeB(normLevel > 0);
-            this.writeModeBLcd2 = this.modeBLcd2;
-            this.lcd2Level = this.writeModeBLcd2 ? normLevel : 0;
             this.storageKind = storageKind & 0xFF;
             this.rootDictCapacityBytes = rootDictCapacityBytes;
             this.secDedTableOffset = (LcaRegionReader.DICT_ROOT_OFFSET + rootDictCapacityBytes + 255) & ~255;
@@ -1236,9 +1073,6 @@ public final class LcaRegionWriter {
             this.minSectionY = parsed.minSectionY;
             this.sectionCount = parsed.sectionCount;
             this.defaultDataVersion = parsed.defaultDataVersion;
-            this.modeBLcd2 = (parsed.flags & 8) != 0;
-            this.writeModeBLcd2 = resolveEffectiveModeB(this.modeBLcd2);
-            this.lcd2Level = this.writeModeBLcd2 ? 1 : 0;
             this.storageKind = parsed.storageKind;
 
             long dictOffsetAndLen = (long) LcaRegionReader.LONG_BE_VIEW.get(existingBytes, 0x20);
@@ -1284,13 +1118,6 @@ public final class LcaRegionWriter {
                 segOffset = (segOffset & ~0xFF) + (nextRelSlabs32 << LcaRegionReader.SLAB_SHIFT);
                 segCap = nextCapSlabs24 << LcaRegionReader.SLAB_SHIFT;
             }
-            if (parsed.dictPatternArena != null && parsed.dictPatternArena.length > 0) {
-                LcaSectionCodec.AtomicDictState ds = ensureAtomicDictState();
-                ds.loadFromExistingArena(parsed.dictPatternArena);
-                this.syncedPatternBytes = ds.usedBytes;
-            } else {
-                this.syncedPatternBytes = 0;
-            }
 
             // Scan 1,024 chunk pointers in < 2 us to find activeEndSlab; TreeMap free-slab pool is built lazily on first write
             for (int i = 0; i < 1024; i++) {
@@ -1311,10 +1138,6 @@ public final class LcaRegionWriter {
         }
 
         LcaLiveArchive(Path lcaFile, FileChannel ch, int validByteLength) throws IOException {
-            this(lcaFile, ch, validByteLength, -1);
-        }
-
-        LcaLiveArchive(Path lcaFile, FileChannel ch, int validByteLength, int preferredLcd2Level) throws IOException {
             int initRead = Math.min(validByteLength, 32768);
             byte[] initBuf = new byte[initRead];
             readChannelRangeStatic(ch, 0L, initBuf, 0, initRead, lcaFile);
@@ -1338,16 +1161,9 @@ public final class LcaRegionWriter {
             this.formatVersion = parsedFormatVersion;
             this.storageKind = initBuf[0x0A] & 0xFF;
             int flags = initBuf[0x0B] & 0xFF;
-            boolean fileFlagModeB = (flags & 8) != 0;
-            int normPref;
-            if (preferredLcd2Level < 0) {
-                normPref = fileFlagModeB ? 1 : 0;
-            } else {
-                normPref = normalizeLcd2Level(preferredLcd2Level);
+            if ((flags & 0x08) != 0) {
+                throw new CorruptRegionEntryException("CBIT T1: Unsupported reserved superblock flags bit 3 set in " + lcaFile);
             }
-            this.modeBLcd2 = fileFlagModeB;
-            this.writeModeBLcd2 = resolveEffectiveModeB(normPref > 0);
-            this.lcd2Level = this.writeModeBLcd2 ? normPref : 0;
             this.regionX = LcaSectionCodec.readIntBE(initBuf, 0x0C);
             this.regionZ = LcaSectionCodec.readIntBE(initBuf, 0x10);
             this.minSectionY = LcaSectionCodec.readIntBE(initBuf, 0x14);
@@ -1450,7 +1266,6 @@ public final class LcaRegionWriter {
                 segOffset = (segOffset & ~0xFF) + (nextRelSlabs32 << LcaRegionReader.SLAB_SHIFT);
                 segCap = nextCapSlabs24 << LcaRegionReader.SLAB_SHIFT;
             }
-            rebuildAtomicDictFromSegments();
 
             this.backingFile = lcaFile;
             this.channel = ch;
@@ -1497,7 +1312,9 @@ public final class LcaRegionWriter {
                     long slabStartLong = ptr >>> 29;
                     int byteLen = (int) ((ptr >>> 8) & 0xFFFFFL);
                     long byteEnd = (slabStartLong << LcaRegionReader.SLAB_SHIFT) + byteLen;
-                    if (slabStartLong < this.slabPoolBaseSlab
+                    boolean reservedBitSet = ((ptr >>> 28) & 1L) != 0L;
+                    if (reservedBitSet
+                            || slabStartLong < this.slabPoolBaseSlab
                             || slabStartLong > Integer.MAX_VALUE
                             || byteLen < 24
                             || byteEnd > effectivePayloadLimit
@@ -1592,6 +1409,9 @@ public final class LcaRegionWriter {
         private boolean isSlabValidForChunkOnChannel(
                 FileChannel ch, long ptr, int expectedChunkIdx, int effectivePayloadLimit
         ) throws IOException {
+            if (((ptr >>> 28) & 1L) != 0L) {
+                return false;
+            }
             long slabStart = ptr >>> 29;
             int byteLen = (int) ((ptr >>> 8) & 0xFFFFFL);
             if (slabStart < this.slabPoolBaseSlab || byteLen < 24) {
@@ -1602,23 +1422,13 @@ public final class LcaRegionWriter {
                 return false;
             }
             int headerLen = 24 + (this.sectionCount << 1);
-            int headerWords = (headerLen + 7) >>> 3;
-            int readLen = Math.min(byteLen, headerLen + headerWords);
+            int readLen = Math.min(byteLen, headerLen);
             if (byteOffset + readLen > effectivePayloadLimit) {
                 return false;
             }
             byte[] hdr = new byte[readLen];
             readChannelRangeStatic(ch, byteOffset, hdr, 0, readLen, this.backingFile);
             int dvWord = LcaSectionCodec.readIntBE(hdr, 0);
-            if (((dvWord & LcaRegionReader.CHUNK_FRAME_SELF_TAG_MASK) != LcaRegionReader.CHUNK_FRAME_SELF_TAG_MAGIC
-                    || ((dvWord >>> 16) & 0x03FF) != expectedChunkIdx)
-                    && ((ptr >>> 28) & 1L) != 0
-                    && readLen >= headerLen + headerWords) {
-                int healed = LcaSectionCodec.verifyAndHealChunkHeaderSecDed(hdr, 0, headerLen, headerLen);
-                if (healed > 0) {
-                    dvWord = LcaSectionCodec.readIntBE(hdr, 0);
-                }
-            }
             return (dvWord & LcaRegionReader.CHUNK_FRAME_SELF_TAG_MASK) == LcaRegionReader.CHUNK_FRAME_SELF_TAG_MAGIC
                     && ((dvWord >>> 16) & 0x03FF) == expectedChunkIdx;
         }
@@ -1628,13 +1438,12 @@ public final class LcaRegionWriter {
         ) throws IOException {
             int maxRecoveredEndSlab = this.slabPoolBaseSlab;
             int headerLen = 24 + (this.sectionCount << 1);
-            int headerWords = (headerLen + 7) >>> 3;
             int maxSlab = effectivePayloadLimit >>> LcaRegionReader.SLAB_SHIFT;
             long[] bestPtrByChunk = new long[1024];
             int[] bestGenByChunk = new int[1024];
             Arrays.fill(bestGenByChunk, -1);
 
-            byte[] probe = new byte[headerLen + headerWords + 4];
+            byte[] probe = new byte[headerLen + 4];
             for (int slab = this.slabPoolBaseSlab; slab < maxSlab; slab++) {
                 long bytePos = (long) slab << LcaRegionReader.SLAB_SHIFT;
                 if (bytePos + headerLen > effectivePayloadLimit) {
@@ -1642,21 +1451,7 @@ public final class LcaRegionWriter {
                 }
                 int toRead = (int) Math.min(probe.length, effectivePayloadLimit - bytePos);
                 readChannelRangeStatic(ch, bytePos, probe, 0, toRead, this.backingFile);
-                boolean slabModeB = LcaRegionReader.probeLooksLikeModeB(probe, headerLen, headerWords, toRead);
-                int healed = 0;
                 int dvWord = LcaSectionCodec.readIntBE(probe, 0);
-                if (slabModeB && toRead >= headerLen + headerWords) {
-                    byte[] scratch = Arrays.copyOfRange(probe, 0, headerLen + headerWords);
-                    int candHealed = LcaSectionCodec.verifyAndHealChunkHeaderSecDed(scratch, 0, headerLen, headerLen);
-                    if (candHealed >= 0) {
-                        int candDv = LcaSectionCodec.readIntBE(scratch, 0);
-                        if ((candDv & LcaRegionReader.CHUNK_FRAME_SELF_TAG_MASK) == LcaRegionReader.CHUNK_FRAME_SELF_TAG_MAGIC) {
-                            System.arraycopy(scratch, 0, probe, 0, headerLen + headerWords);
-                            dvWord = candDv;
-                            healed = candHealed;
-                        }
-                    }
-                }
                 if ((dvWord & LcaRegionReader.CHUNK_FRAME_SELF_TAG_MASK) != LcaRegionReader.CHUNK_FRAME_SELF_TAG_MAGIC) {
                     continue;
                 }
@@ -1664,13 +1459,9 @@ public final class LcaRegionWriter {
                 if (!needsOpenScan[chunkIdx]) {
                     continue;
                 }
-                if (healed > 0) {
-                    writeChannelRange(bytePos, probe, 0, headerLen + headerWords);
-                    this.liveChunkHeaderHealedWords += healed;
-                }
-                int estLen = estimateSlabLengthOnChannel(ch, bytePos, effectivePayloadLimit, slabModeB);
+                int estLen = estimateSlabLengthOnChannel(ch, bytePos, effectivePayloadLimit);
                 if (estLen >= headerLen && bytePos + estLen <= effectivePayloadLimit) {
-                    bestPtrByChunk[chunkIdx] = packChunkPointer64(slab, slabModeB, estLen, 1);
+                    bestPtrByChunk[chunkIdx] = packChunkPointer64(slab, estLen, 1);
                     bestGenByChunk[chunkIdx] = slab;
                 }
             }
@@ -1704,45 +1495,15 @@ public final class LcaRegionWriter {
         }
 
         private int estimateSlabLengthOnChannel(
-                FileChannel ch, long bytePos, int effectivePayloadLimit, boolean slabModeB
+                FileChannel ch, long bytePos, int effectivePayloadLimit
         ) throws IOException {
             long availLimit = Math.min(effectivePayloadLimit, ch.size());
             int maxRem = (int) Math.min(65536L, availLimit - bytePos);
             if (maxRem < 24) return 0;
             byte[] buf = new byte[maxRem];
             readChannelRangeStatic(ch, bytePos, buf, 0, maxRem, this.backingFile);
-            int exact = LcaRegionReader.estimateSelfDescribingChunkLengthStatic(
-                    buf, 0, this.sectionCount, slabModeB, maxRem);
-            int headerLen = 24 + (this.sectionCount << 1);
-            if (exact > headerLen && exact <= maxRem) {
-                return exact;
-            }
-            if (slabModeB) {
-                int headerWords = (headerLen + 7) >>> 3;
-                int compStart = headerLen + headerWords;
-                int maxSlabs = maxRem >>> LcaRegionReader.SLAB_SHIFT;
-                for (int s = 1; s <= maxSlabs; s++) {
-                    int candEnd = s << LcaRegionReader.SLAB_SHIFT;
-                    if (candEnd < maxRem) {
-                        long maybeCanary = (long) LcaRegionReader.LONG_BE_VIEW.get(buf, candEnd);
-                        int maybeDv = LcaSectionCodec.readIntBE(buf, candEnd);
-                        if (maybeCanary == LcaRegionReader.LCA_FOOTER_CANARY_MAGIC
-                                || (maybeDv & LcaRegionReader.CHUNK_FRAME_SELF_TAG_MASK) == LcaRegionReader.CHUNK_FRAME_SELF_TAG_MAGIC) {
-                            return trimTrailingSlabZeros(buf, compStart, candEnd);
-                        }
-                    }
-                }
-                return trimTrailingSlabZeros(buf, compStart, maxRem);
-            }
-            return exact;
-        }
-
-        private static int trimTrailingSlabZeros(byte[] buf, int minLen, int paddedEnd) {
-            int end = paddedEnd;
-            while (end > minLen && buf[end - 1] == 0) {
-                end--;
-            }
-            return Math.max(minLen, end);
+            return LcaRegionReader.estimateSelfDescribingChunkLengthStatic(
+                    buf, 0, this.sectionCount, maxRem);
         }
 
         private static void readChannelRangeStatic(
@@ -1828,22 +1589,6 @@ public final class LcaRegionWriter {
 
         public int defaultDataVersion() {
             return defaultDataVersion;
-        }
-
-        public boolean modeBLcd2() {
-            return modeBLcd2;
-        }
-
-        public int lcd2Level() {
-            return lcd2Level;
-        }
-
-        boolean isWriteModeBLcd2() {
-            return writeModeBLcd2;
-        }
-
-        byte[] encodeModeBWithAtomicDictForStreaming(byte[] chunkFrame, int headerLen) {
-            return encodeModeBWithAtomicDict(chunkFrame, headerLen, Math.max(1, lcd2Level));
         }
 
         /**
@@ -2157,10 +1902,6 @@ public final class LcaRegionWriter {
             return liveSecDedHealedPointers;
         }
 
-        public long liveChunkHeaderHealedWords() {
-            return liveChunkHeaderHealedWords;
-        }
-
         public long liveSlabScanReconstructions() {
             return liveSlabScanReconstructions;
         }
@@ -2292,7 +2033,7 @@ public final class LcaRegionWriter {
 
         /**
          * Binds and pre-registers a deterministic worldgen block-state dictionary on this region
-         * archive, enabling O(1) GPU-resolved dictionary IDs on {@link #saveFreshChunkDirectModeA}.
+         * archive, enabling O(1) GPU-resolved dictionary IDs on {@link #saveFreshChunkDirect}.
          */
         public synchronized int[] bindWorldgenBlockDictionary(String[] canonicalStates) {
             if (canonicalStates == null || canonicalStates.length == 0) {
@@ -2347,7 +2088,7 @@ public final class LcaRegionWriter {
 
         /**
          * Binds and pre-registers a frequency-prioritized biome dictionary on this region archive
-         * so {@link #saveFreshChunkDirectOffHeapModeA} maps biomes via flat integer IDs without
+         * so {@link #saveFreshChunkDirectOffHeap} maps biomes via flat integer IDs without
          * per-section string hashing (`anvil-api-ADR-007`).
          */
         public synchronized int[] bindPrioritizedBiomeDictionary(String[] canonicalBiomes) {
@@ -2419,7 +2160,7 @@ public final class LcaRegionWriter {
             if (pendingGatherChunks != null) {
                 PendingGatherChunk g = pendingGatherChunks[chunkIdx];
                 if (g != null) {
-                    return new PendingChunkSnapshot(g.materializeBytes(), false);
+                    return new PendingChunkSnapshot(g.materializeBytes());
                 }
             }
             if (pendingPayloads == null) {
@@ -2429,7 +2170,7 @@ public final class LcaRegionWriter {
             if (pay == null) {
                 return null;
             }
-            return new PendingChunkSnapshot(pay, pendingPayloadModeB[chunkIdx]);
+            return new PendingChunkSnapshot(pay);
         }
 
         private synchronized void releaseAllPendingGatherPins() {
@@ -2466,7 +2207,6 @@ public final class LcaRegionWriter {
             byte[][] payloads = new byte[count][];
             PendingGatherChunk[] gatherItems = new PendingGatherChunk[count];
             int[] exactLens = new int[count];
-            boolean[] modeBs = new boolean[count];
             int[] slabsNeeded = new int[count];
             long[] oldPtrs = new long[count];
             int[] oldSlabStarts = new int[count];
@@ -2485,7 +2225,6 @@ public final class LcaRegionWriter {
                     payloads[cursor] = pay;
                     int exactLen = gather != null ? gather.exactByteLen : pay.length;
                     exactLens[cursor] = exactLen;
-                    modeBs[cursor] = gather == null && pendingPayloadModeB[idx];
                     if (gather != null) {
                         hasAnyGather = true;
                     }
@@ -2670,7 +2409,7 @@ public final class LcaRegionWriter {
             for (int k = 0; k < cursor; k++) {
                 int idx = dirtyIndices[k];
                 int nextGen = (oldGens[k] + 1) & 0xFF;
-                long newPtr = packChunkPointer64(assignedStarts[k], modeBs[k], exactLens[k], nextGen);
+                long newPtr = packChunkPointer64(assignedStarts[k], exactLens[k], nextGen);
                 newPtrs[k] = newPtr;
                 buffer[secDedTableOffset + idx] = (byte) LcaSectionCodec.computeHammingSecDed8(newPtr);
                 LcaRegionReader.setVolatileLongBE(buffer, LcaRegionReader.POINTER_DIRECTORY_OFFSET + (idx << 3), newPtr);
@@ -2807,6 +2546,32 @@ public final class LcaRegionWriter {
             }
         }
 
+        /**
+         * Strictly non-blocking, lock-free, zero-I/O in-memory chunk presence check for tick-thread
+         * callers ({@code goldleaf-ADR-040}, {@code goldleaf-ADR-050} {@code NETVFS-06}, {@code S-005}).
+         */
+        boolean hasChunkNonBlocking(int rx, int rz) {
+            if ((rx | rz | (31 - rx) | (31 - rz)) < 0) {
+                return false;
+            }
+            int chunkIdx = (rx & 31) | ((rz & 31) << 5);
+            if (pendingWriteCount > 0 && hasPendingPayload(chunkIdx)) {
+                return true;
+            }
+            byte[] buf = this.buffer;
+            int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
+            if (buf == null || ptrByteOffset + 8 > buf.length) {
+                return false;
+            }
+            long ptr = LcaRegionReader.getVolatileLongBE(buf, ptrByteOffset);
+            long byteOffset = (ptr >>> 29) << LcaRegionReader.SLAB_SHIFT;
+            int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
+            long maxEnd = (long) activeEndSlab << LcaRegionReader.SLAB_SHIFT;
+            return byteOffset >= LcaRegionReader.DICT_ROOT_OFFSET
+                    && exactByteLen20 > 0
+                    && byteOffset + exactByteLen20 <= maxEnd;
+        }
+
         public boolean hasChunk(int rx, int rz) {
             if ((rx | rz | (31 - rx) | (31 - rz)) < 0) {
                 return false;
@@ -2915,11 +2680,10 @@ public final class LcaRegionWriter {
                 int len = Math.min(buffer.length, activeByteLength());
                 byte[] copy = Arrays.copyOf(buffer, len);
                 LcaRegionReader.RecoveryReport rep = LcaRegionReader.healRegionBitRot(copy);
-                if (rep.secDedHealedPointers() + rep.slabScanReconstructedPointers() + rep.chunkHeaderSecDedHealedWords() > 0) {
+                if (rep.secDedHealedPointers() + rep.slabScanReconstructedPointers() > 0) {
                     System.arraycopy(copy, 0, buffer, 0, len);
                     this.liveSecDedHealedPointers += rep.secDedHealedPointers();
                     this.liveSlabScanReconstructions += rep.slabScanReconstructedPointers();
-                    this.liveChunkHeaderHealedWords += rep.chunkHeaderSecDedHealedWords();
                     this.selfHealingDiagnostics.addAll(rep.diagnostics());
                     return true;
                 }
@@ -2928,7 +2692,7 @@ public final class LcaRegionWriter {
         }
 
         private byte[] readAndHealChannelSlab(
-                FileChannel ch, Path bf, int rx, int rz, long payloadStartOffset, int codec1, int exactByteLen20
+                FileChannel ch, Path bf, long payloadStartOffset, int exactByteLen20
         ) throws IOException {
             byte[] rawSlab = null;
             SoftReference<SlabReadAheadSnapshot> ref = this.readAheadRef;
@@ -2957,22 +2721,6 @@ public final class LcaRegionWriter {
             if (rawSlab == null) {
                 rawSlab = new byte[exactByteLen20];
                 readChannelRangeStatic(ch, payloadStartOffset, rawSlab, 0, exactByteLen20, bf);
-            }
-            if (codec1 == 1) {
-                int headerLen = 24 + (this.sectionCount << 1);
-                int headerWords = (headerLen + 7) >>> 3;
-                if (rawSlab.length >= headerLen + headerWords) {
-                    int healedWords = LcaSectionCodec.verifyAndHealChunkHeaderSecDed(rawSlab, 0, headerLen, headerLen);
-                    if (healedWords > 0) {
-                        synchronized (this) {
-                            this.liveChunkHeaderHealedWords += healedWords;
-                            this.dirty = true;
-                            this.selfHealingDiagnostics.add("Tier-1 ChunkFrame header SEC-DED healed "
-                                    + healedWords + " word(s) on hot read in (" + rx + "," + rz + ")");
-                            writeChannelRange(payloadStartOffset, rawSlab, 0, headerLen);
-                        }
-                    }
-                }
             }
             return rawSlab;
         }
@@ -3012,11 +2760,8 @@ public final class LcaRegionWriter {
                     biomes.add(biomeId);
                     singletonBiomePalettes.add(List.of(biomeId));
                 }
-                int flags = 1 | (modeBLcd2 ? 8 : 0) | 16;
+                int flags = 1 | 16;
                 long slabPoolBaseOffset = (long) slabPoolBaseSlab << LcaRegionReader.SLAB_SHIFT;
-                byte[] patternArenaSnap = (atomicDictState != null && atomicDictState.usedBytes > 0)
-                        ? Arrays.copyOf(atomicDictState.arena, atomicDictState.usedBytes)
-                        : LcaSectionCodec.EMPTY_BYTES;
                 if (isFactoredV3Dict()) {
                     String[] baseArr = this.idToBaseBlock.toArray(new String[0]);
                     String[] propArr = this.idToPropTuple.toArray(new String[0]);
@@ -3037,7 +2782,6 @@ public final class LcaRegionWriter {
                             Collections.unmodifiableList(singletonBasePalettes),
                             Collections.unmodifiableList(biomes),
                             Collections.unmodifiableList(singletonBiomePalettes),
-                            patternArenaSnap,
                             baseArr,
                             propArr,
                             sBaseIds,
@@ -3053,8 +2797,7 @@ public final class LcaRegionWriter {
                             Collections.unmodifiableList(baseBlockNames),
                             Collections.unmodifiableList(singletonBasePalettes),
                             Collections.unmodifiableList(biomes),
-                            Collections.unmodifiableList(singletonBiomePalettes),
-                            patternArenaSnap
+                            Collections.unmodifiableList(singletonBiomePalettes)
                     );
                 }
                 this.cachedParsedDict = d;
@@ -3069,7 +2812,7 @@ public final class LcaRegionWriter {
 
         @FunctionalInterface
         private interface HeaderOnlySlabDecoder<T> {
-            T decode(int ptrByteOffset, long ptr, int codec1, int exactByteLen20, int generation8, byte[] rawSlab)
+            T decode(int ptrByteOffset, long ptr, int exactByteLen20, int generation8, byte[] rawSlab)
                     throws IOException;
         }
 
@@ -3094,7 +2837,6 @@ public final class LcaRegionWriter {
                 int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
                 long ptr = resolveAndHealLivePointer(chunkIdx);
                 long slabOffset35 = ptr >>> 29;
-                int codec1 = (int) ((ptr >>> 28) & 1L);
                 int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
                 int generation8 = (int) (ptr & 0xFFL);
                 if (slabOffset35 == 0 || exactByteLen20 == 0) {
@@ -3104,6 +2846,7 @@ public final class LcaRegionWriter {
                     }
                     return null;
                 }
+                LcaRegionReader.verifyReservedPointerBitZero(ptr, rx, rz);
                 long payloadStartOffset = slabOffset35 << LcaRegionReader.SLAB_SHIFT;
                 long maxEnd = (long) this.activeEndSlab << LcaRegionReader.SLAB_SHIFT;
                 int hazardSlot = LcaRegionReader.pinHazardSlab((int) slabOffset35);
@@ -3115,7 +2858,7 @@ public final class LcaRegionWriter {
                                 "CBIT T3/T4: Chunk pointer (" + rx + "," + rz + ") out of bounds");
                     }
                     byte[] rawSlab = readAndHealChannelSlab(
-                            ch, bf, rx, rz, payloadStartOffset, codec1, exactByteLen20);
+                            ch, bf, payloadStartOffset, exactByteLen20);
                     VarHandle.loadLoadFence();
                     long ptrAfter = LcaRegionReader.getVolatileLongBE(this.buffer, ptrByteOffset);
                     int epochAfter = this.compactionEpoch;
@@ -3125,7 +2868,7 @@ public final class LcaRegionWriter {
                         }
                         continue;
                     }
-                    return decoder.decode(ptrByteOffset, ptr, codec1, exactByteLen20, generation8, rawSlab);
+                    return decoder.decode(ptrByteOffset, ptr, exactByteLen20, generation8, rawSlab);
                 } catch (java.nio.channels.ClosedChannelException e) {
                     if (bf != null) {
                         return fileFallback.read(bf);
@@ -3165,10 +2908,9 @@ public final class LcaRegionWriter {
                 PendingChunkSnapshot pending = getPendingPayload(chunkIdx);
                 if (pending != null) {
                     int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
-                    int codec1 = pending.modeB ? 1 : 0;
                     return LcaRegionReader.decodeChunkFromRawSlab(
                             getOrBuildParsedHeaderAndDict(),
-                            rx, rz, ptrByteOffset, 0L, codec1, pending.payload.length, 0, pending.payload);
+                            rx, rz, ptrByteOffset, 0L, pending.payload.length, 0, pending.payload);
                 }
             }
             if (headerOnlyChannelMode) {
@@ -3179,10 +2921,10 @@ public final class LcaRegionWriter {
                         rz,
                         chunkIdx,
                         file -> LcaRegionReader.readChunkFromFile(file, rx, rz),
-                        (ptrByteOffset, ptr, codec1, exactByteLen20, generation8, rawSlab) ->
+                        (ptrByteOffset, ptr, exactByteLen20, generation8, rawSlab) ->
                                 LcaRegionReader.decodeChunkFromRawSlab(
                                         getOrBuildParsedHeaderAndDict(),
-                                        rx, rz, ptrByteOffset, ptr, codec1, exactByteLen20, generation8, rawSlab));
+                                        rx, rz, ptrByteOffset, ptr, exactByteLen20, generation8, rawSlab));
             }
             for (int attempt = 0; attempt < 2; attempt++) {
                 int epochBefore = this.compactionEpoch;
@@ -3231,10 +2973,9 @@ public final class LcaRegionWriter {
                 PendingChunkSnapshot pending = getPendingPayload(chunkIdx);
                 if (pending != null) {
                     int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
-                    int codec1 = pending.modeB ? 1 : 0;
                     return LcaRegionReader.decodeChunkNbtBytesFromRawSlab(
                             getOrBuildParsedHeaderAndDict(),
-                            rx, rz, ptrByteOffset, 0L, codec1, pending.payload.length, 0, pending.payload);
+                            rx, rz, ptrByteOffset, 0L, pending.payload.length, 0, pending.payload);
                 }
             }
             FileChannel ch;
@@ -3251,10 +2992,10 @@ public final class LcaRegionWriter {
                         rz,
                         chunkIdx,
                         file -> LcaRegionReader.readChunkNbtBytesFromFile(file, rx, rz),
-                        (ptrByteOffset, ptr, codec1, exactByteLen20, generation8, rawSlab) ->
+                        (ptrByteOffset, ptr, exactByteLen20, generation8, rawSlab) ->
                                 LcaRegionReader.decodeChunkNbtBytesFromRawSlab(
                                         getOrBuildParsedHeaderAndDict(),
-                                        rx, rz, ptrByteOffset, ptr, codec1, exactByteLen20, generation8, rawSlab));
+                                        rx, rz, ptrByteOffset, ptr, exactByteLen20, generation8, rawSlab));
             }
             for (int attempt = 0; attempt < 2; attempt++) {
                 int epochBefore = this.compactionEpoch;
@@ -3292,9 +3033,8 @@ public final class LcaRegionWriter {
 
         /**
          * Reads the raw uncompressed `.lca` `ChunkFrame` at `(rx, rz)` using positional `FileChannel`
-         * reads + `pinHazardSlab` (Mode A zero-copy read, Mode B pure-Java `LCD2` `0x4C44` unpack)
-         * without synthesizing Mojang NBT (`leafanvil-ADR-005`, `leafanvil-ADR-006`, `REQ-RTP-S-002`,
-         * `REQ-RTP-S-005`, `@scheduler_dispatch`).
+         * reads + `pinHazardSlab` without synthesizing Mojang NBT (`leafanvil-ADR-005`,
+         * `leafanvil-ADR-006`, `REQ-RTP-S-002`, `REQ-RTP-S-005`, `@scheduler_dispatch`).
          */
         @SuppressWarnings("java:S1168")
         public RawChunkFrameSnapshot readRawChunkFrame(
@@ -3309,28 +3049,13 @@ public final class LcaRegionWriter {
             if (pendingWriteCount > 0) {
                 PendingChunkSnapshot pending = getPendingPayload(chunkIdx);
                 if (pending != null) {
-                    LcaSectionCodec.ParsedHeaderAndDict meta = getOrBuildParsedHeaderAndDict();
                     int[] dictIdToRuntime = resolveDictIdToRuntimeId(runtimeStateLookup);
                     byte[] rawSlab = pending.payload;
-                    if (!pending.modeB) {
-                        int rawDvWord = LcaSectionCodec.readIntBE(rawSlab, 0);
-                        int dv = LcaRegionReader.decodeAndVerifySelfDescribingChunkHeader(rawDvWord, rx, rz);
-                        int resRel = LcaSectionCodec.readUint16BE(rawSlab, 22);
-                        return new RawChunkFrameSnapshot(
-                                rawSlab, dv, minSectionY, sectionCount, resRel, dictIdToRuntime, this.formatVersion);
-                    }
-                    int headerLen = 24 + (sectionCount << 1);
-                    int headerWords = (headerLen + 7) >>> 3;
-                    int compStart = headerLen + headerWords;
-                    int compLen = rawSlab.length - compStart;
-                    byte[] fullFrame = compLen <= 0
-                            ? Arrays.copyOf(rawSlab, headerLen)
-                            : LcaSectionCodec.decodeModeBBodyToFullFrame(rawSlab, 0, headerLen, compStart, compLen, meta);
-                    int rawDvWord = LcaSectionCodec.readIntBE(fullFrame, 0);
+                    int rawDvWord = LcaSectionCodec.readIntBE(rawSlab, 0);
                     int dv = LcaRegionReader.decodeAndVerifySelfDescribingChunkHeader(rawDvWord, rx, rz);
-                    int resRel = LcaSectionCodec.readUint16BE(fullFrame, 22);
+                    int resRel = LcaSectionCodec.readUint16BE(rawSlab, 22);
                     return new RawChunkFrameSnapshot(
-                            fullFrame, dv, minSectionY, sectionCount, resRel, dictIdToRuntime, this.formatVersion);
+                            rawSlab, dv, minSectionY, sectionCount, resRel, dictIdToRuntime, this.formatVersion);
                 }
             }
             FileChannel ch = this.channel;
@@ -3343,28 +3068,13 @@ public final class LcaRegionWriter {
                         rz,
                         chunkIdx,
                         file -> LcaRegionReader.readRawChunkFrameFromFile(file, rx, rz, runtimeStateLookup),
-                        (ptrByteOffset, ptr, codec1, exactByteLen20, generation8, rawSlab) -> {
-                            LcaSectionCodec.ParsedHeaderAndDict meta = getOrBuildParsedHeaderAndDict();
+                        (ptrByteOffset, ptr, exactByteLen20, generation8, rawSlab) -> {
                             int[] dictIdToRuntime = resolveDictIdToRuntimeId(runtimeStateLookup);
-                            if (codec1 == 0) {
-                                int rawDvWord = LcaSectionCodec.readIntBE(rawSlab, 0);
-                                int dv = LcaRegionReader.decodeAndVerifySelfDescribingChunkHeader(rawDvWord, rx, rz);
-                                int resRel = LcaSectionCodec.readUint16BE(rawSlab, 22);
-                                return new RawChunkFrameSnapshot(
-                                        rawSlab, dv, minSectionY, sectionCount, resRel, dictIdToRuntime, this.formatVersion);
-                            }
-                            int headerLen = 24 + (sectionCount << 1);
-                            int headerWords = (headerLen + 7) >>> 3;
-                            int compStart = headerLen + headerWords;
-                            int compLen = rawSlab.length - compStart;
-                            byte[] fullFrame = compLen <= 0
-                                    ? Arrays.copyOf(rawSlab, headerLen)
-                                    : LcaSectionCodec.decodeModeBBodyToFullFrame(rawSlab, 0, headerLen, compStart, compLen, meta);
-                            int rawDvWord = LcaSectionCodec.readIntBE(fullFrame, 0);
+                            int rawDvWord = LcaSectionCodec.readIntBE(rawSlab, 0);
                             int dv = LcaRegionReader.decodeAndVerifySelfDescribingChunkHeader(rawDvWord, rx, rz);
-                            int resRel = LcaSectionCodec.readUint16BE(fullFrame, 22);
+                            int resRel = LcaSectionCodec.readUint16BE(rawSlab, 22);
                             return new RawChunkFrameSnapshot(
-                                    fullFrame, dv, minSectionY, sectionCount, resRel, dictIdToRuntime, this.formatVersion);
+                                    rawSlab, dv, minSectionY, sectionCount, resRel, dictIdToRuntime, this.formatVersion);
                         });
             }
             byte[] frame;
@@ -3425,12 +3135,12 @@ public final class LcaRegionWriter {
         }
 
         /**
-         * Zero-copy off-heap Mode A read path for an open {@link LcaLiveArchive} (`anvil-api-ADR-007`).
+         * Zero-copy off-heap `.lca` read path for an open {@link LcaLiveArchive} (`anvil-api-ADR-007`).
          *
-         * <p>Serves committed Mode A chunks directly from a CoW-safe off-heap {@link ByteBuffer}
+         * <p>Serves committed `.lca` chunks directly from a CoW-safe off-heap {@link ByteBuffer}
          * slab-pool snapshot (invalidated on flush/compaction) with hazard-pin and compaction-epoch
          * retry, eliminating fallback to heap {@link #readDeferredChunkSlab} after writes. Returns
-         * {@code null} for absent chunks or Mode B ({@code codec1 != 0}) entries.</p>
+         * {@code null} for absent chunks.</p>
          */
         @SuppressWarnings("java:S1168")
         public LcaRegionReader.DirectOffHeapChunkView readDirectOffHeapChunkView(
@@ -3445,9 +3155,6 @@ public final class LcaRegionWriter {
             if (pendingWriteCount > 0) {
                 PendingChunkSnapshot pending = getPendingPayload(chunkIdx);
                 if (pending != null) {
-                    if (pending.modeB) {
-                        return null;
-                    }
                     ByteBuffer directBuf = ByteBuffer.allocateDirect(pending.payload.length);
                     directBuf.put(pending.payload).flip();
                     LcaSectionCodec.ParsedHeaderAndDict meta = getOrBuildParsedHeaderAndDict();
@@ -3470,7 +3177,6 @@ public final class LcaRegionWriter {
                 int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
                 long ptr = resolveAndHealLivePointer(chunkIdx);
                 long slabOffset35 = ptr >>> 29;
-                int codec1 = (int) ((ptr >>> 28) & 1L);
                 int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
                 if (slabOffset35 == 0 || exactByteLen20 == 0) {
                     if (attempt == 0 && this.compactionEpoch != epochBefore) {
@@ -3479,9 +3185,7 @@ public final class LcaRegionWriter {
                     }
                     return null;
                 }
-                if (codec1 != 0) {
-                    return null;
-                }
+                LcaRegionReader.verifyReservedPointerBitZero(ptr, rx, rz);
                 long payloadStartOffset = slabOffset35 << LcaRegionReader.SLAB_SHIFT;
                 long maxEnd = (long) this.activeEndSlab << LcaRegionReader.SLAB_SHIFT;
                 int hazardSlot = LcaRegionReader.pinHazardSlab((int) slabOffset35);
@@ -3558,8 +3262,7 @@ public final class LcaRegionWriter {
 
         /**
          * Reads the raw `.lca` chunk slab at `(rx, rz)` with full hazard-pin and compaction-epoch
-         * tear-free validation, deferring Mode B decompression and zero-NBT metadata decoding to
-         * worker threads (`REQ-RTP-S-005`).
+         * tear-free validation, deferring zero-NBT metadata decoding to worker threads (`REQ-RTP-S-005`).
          */
         @SuppressWarnings("java:S1168")
         public LcaRegionReader.DeferredChunkSlab readDeferredChunkSlab(
@@ -3575,11 +3278,10 @@ public final class LcaRegionWriter {
                 PendingChunkSnapshot pending = getPendingPayload(chunkIdx);
                 if (pending != null) {
                     int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
-                    int codec1 = pending.modeB ? 1 : 0;
                     LcaSectionCodec.ParsedHeaderAndDict meta = getOrBuildParsedHeaderAndDict();
                     int[] dictIdToRuntime = resolveDictIdToRuntimeId(runtimeStateLookup);
                     return new LcaRegionReader.DeferredChunkSlab(
-                            rx, rz, ptrByteOffset, 0L, codec1, 0, pending.payload, meta, dictIdToRuntime);
+                            rx, rz, ptrByteOffset, 0L, 0, pending.payload, meta, dictIdToRuntime);
                 }
             }
             FileChannel ch = this.channel;
@@ -3592,11 +3294,11 @@ public final class LcaRegionWriter {
                         rz,
                         chunkIdx,
                         file -> LcaRegionReader.readDeferredChunkSlabFromFile(file, rx, rz, runtimeStateLookup),
-                        (ptrByteOffset, ptr, codec1, exactByteLen20, generation8, rawSlab) -> {
+                        (ptrByteOffset, ptr, exactByteLen20, generation8, rawSlab) -> {
                             LcaSectionCodec.ParsedHeaderAndDict meta = getOrBuildParsedHeaderAndDict();
                             int[] dictIdToRuntime = resolveDictIdToRuntimeId(runtimeStateLookup);
                             return new LcaRegionReader.DeferredChunkSlab(
-                                    rx, rz, ptrByteOffset, ptr, codec1, generation8, rawSlab, meta, dictIdToRuntime);
+                                    rx, rz, ptrByteOffset, ptr, generation8, rawSlab, meta, dictIdToRuntime);
                         });
             }
             byte[] frame;
@@ -3611,7 +3313,7 @@ public final class LcaRegionWriter {
             int[] dictIdToRuntime = resolveDictIdToRuntimeId(runtimeStateLookup);
             int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
             return new LcaRegionReader.DeferredChunkSlab(
-                    rx, rz, ptrByteOffset, 0L, 0, 0, frame, meta, dictIdToRuntime);
+                    rx, rz, ptrByteOffset, 0L, 0, frame, meta, dictIdToRuntime);
         }
 
         /**
@@ -3657,10 +3359,7 @@ public final class LcaRegionWriter {
                 byte[] cleanFrame = coldChunkFrame.clone();
                 patchChunkFrameSelfTag(cleanFrame, chunkIdx);
                 if (!hasChunk(rx, rz)) {
-                    byte[] payload = writeModeBLcd2
-                            ? encodeModeBWithAtomicDict(cleanFrame, sectionDirEnd, Math.max(1, lcd2Level))
-                            : cleanFrame;
-                    commitPreEncodedChunkCoW(rx, rz, payload);
+                    commitPreEncodedChunkCoW(rx, rz, cleanFrame);
                 }
                 return cleanFrame;
             }
@@ -3714,10 +3413,7 @@ public final class LcaRegionWriter {
                                     updatedResidualNbtOrNull, 0,
                                     newChunkFrame, paddedPrefixLen, updatedResidualNbtOrNull.length);
                         }
-                        byte[] finalPayload = writeModeBLcd2
-                                ? encodeModeBWithAtomicDict(newChunkFrame, sectionDirEnd, Math.max(1, lcd2Level))
-                                : newChunkFrame;
-                        commitPreEncodedChunkCoW(rx, rz, finalPayload);
+                        commitPreEncodedChunkCoW(rx, rz, newChunkFrame);
                         cachedHeightmapRef[chunkIdx] = null;
                         cachedResidualBytes[chunkIdx] = null;
                         return newChunkFrame;
@@ -4013,8 +3709,7 @@ public final class LcaRegionWriter {
                 LcaSectionCodec.EncodedSection enc = LcaSectionCodec.encodeSection(
                         rawBlockPalIds, packedBlockData, biomeIds, dec.packedBiomeLongs,
                         effectiveSkyLight, effectiveBlkLight, defaultBiomeDictId, secBiomeTmplIdx,
-                        this.formatVersion, secLightV1, writeModeBLcd2 ? atomicDictLitLen() : null,
-                        this.directFlatBitPack);
+                        this.formatVersion, secLightV1, this.directFlatBitPack);
                 if (enc.inlineEntry16 != 0) {
                     newInlineEntries[s] = enc.inlineEntry16;
                 } else {
@@ -4124,10 +3819,7 @@ public final class LcaRegionWriter {
                         newChunkFrame, sectionDirEnd + secBodyBytes.length, residualTailBytes.length);
             }
 
-            byte[] finalPayload = writeModeBLcd2
-                    ? encodeModeBWithAtomicDict(newChunkFrame, sectionDirEnd, Math.max(1, lcd2Level))
-                    : newChunkFrame;
-            commitPreEncodedChunkCoW(rx, rz, finalPayload);
+            commitPreEncodedChunkCoW(rx, rz, newChunkFrame);
             cachedHeightmapRef[chunkIdx] = null;
             cachedResidualBytes[chunkIdx] = null;
             return newChunkFrame;
@@ -4255,7 +3947,6 @@ public final class LcaRegionWriter {
             int propTupleBookmark = idToPropTuple.size();
             int stateBookmark = idToBlockState.size();
             int biomeBookmark = idToBiome.size();
-            int patternBookmark = syncedPatternBytes;
             int segBookmark = dictSegments.size();
             try {
                 byte[] payload = LcaStreamingNbtEncoder.encodeChunkSlabAtLocalCoords(this, rx, rz, uncompressedNbt);
@@ -4266,7 +3957,7 @@ public final class LcaRegionWriter {
                 return written;
             } catch (RuntimeException | Error | IOException e) {
                 rollbackDictionaryToBookmark(
-                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, patternBookmark, segBookmark);
+                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, segBookmark);
                 if (e instanceof UncheckedIOException uio) {
                     throw uio.getCause() != null ? uio.getCause() : new IOException(uio);
                 }
@@ -4329,7 +4020,7 @@ public final class LcaRegionWriter {
         }
 
         /**
-         * Compacts this archive in-place if the free-slab fragmentation ratio is `>= maxFreeRatio`
+         * Compacts this archive if the free-slab fragmentation ratio is `>= maxFreeRatio`
          * (`0.0 .. 1.0`). Returns `true` if compaction was performed.
          */
         public synchronized boolean compactIfFragmented(double maxFreeRatio) throws IOException {
@@ -4340,31 +4031,98 @@ public final class LcaRegionWriter {
             return true;
         }
 
+        synchronized boolean compactIfFragmentedForClose(
+                double maxFreeRatio, boolean forceSync
+        ) throws IOException {
+            if (fragmentationRatio() < maxFreeRatio) {
+                return false;
+            }
+            compactInternal(forceSync, false);
+            return true;
+        }
+
+        private static byte[] encodeDictSegmentSnapshot(DictSegmentMeta seg, long linkTrailerWithSecDed) {
+            int capBytes = seg.capacityBytes();
+            byte[] staged = new byte[capBytes];
+            ByteBuffer bb = ByteBuffer.wrap(staged);
+            int pos;
+            if (seg.factoredV3) {
+                bb.putShort(0, (short) seg.stateEntries.size());
+                bb.putShort(2, (short) seg.biomeEntries.size());
+                bb.putShort(4, (short) seg.baseBlockEntries.size());
+                bb.putShort(6, (short) seg.usedPayloadBytes);
+                bb.putShort(8, (short) seg.propTupleEntries.size());
+                pos = 10;
+                for (byte[] bbEntry : seg.baseBlockEntries) {
+                    System.arraycopy(bbEntry, 0, staged, pos, bbEntry.length);
+                    pos += bbEntry.length;
+                }
+                for (byte[] ptEntry : seg.propTupleEntries) {
+                    System.arraycopy(ptEntry, 0, staged, pos, ptEntry.length);
+                    pos += ptEntry.length;
+                }
+                for (byte[] sEntry : seg.stateEntries) {
+                    System.arraycopy(sEntry, 0, staged, pos, sEntry.length);
+                    pos += sEntry.length;
+                }
+                for (byte[] bEntry : seg.biomeEntries) {
+                    System.arraycopy(bEntry, 0, staged, pos, bEntry.length);
+                    pos += bEntry.length;
+                }
+            } else {
+                bb.putInt(0, seg.stateEntries.size());
+                bb.putShort(4, (short) seg.biomeEntries.size());
+                bb.putShort(6, (short) seg.usedPayloadBytes);
+                pos = 8;
+                for (byte[] sEntry : seg.stateEntries) {
+                    System.arraycopy(sEntry, 0, staged, pos, sEntry.length);
+                    pos += sEntry.length;
+                }
+                for (byte[] bEntry : seg.biomeEntries) {
+                    System.arraycopy(bEntry, 0, staged, pos, bEntry.length);
+                    pos += bEntry.length;
+                }
+            }
+            LcaSectionCodec.writeDictSegmentSecDedSyndromes(staged, capBytes, seg.usedPayloadBytes);
+            bb.putLong(capBytes - 8, linkTrailerWithSecDed);
+            return staged;
+        }
+
+        private static void writeFullChannelRange(
+                FileChannel targetChannel, long fileOffset, byte[] src, int srcOffset, int length
+        ) throws IOException {
+            ByteBuffer bb = ByteBuffer.wrap(src, srcOffset, length);
+            long pos = fileOffset;
+            while (bb.hasRemaining()) {
+                int written = targetChannel.write(bb, pos);
+                if (written <= 0) {
+                    throw new IOException("Short write while writing compacted .lca image at offset " + pos);
+                }
+                pos += written;
+            }
+        }
+
         /**
          * Repacks all live `256B` chunk slabs contiguously without re-encoding voxels ({@code < 0.2 ms}),
-         * eliminating free-list holes and truncating the backing file to the compacted EOF.
+         * eliminating free-list holes. Disk-backed archives write the compacted image to a sibling
+         * `.compact.tmp` file, close the live FD, atomically swap onto `backingFile`, and reopen
+         * so concurrent/crash faults never corrupt or truncate the live `.lca` file in place
+         * (`goldleaf-ADR-050` `NETVFS-04`, `REQ-RTP-S-004`).
          */
         public synchronized void compact() throws IOException {
+            compactInternal(false, true);
+        }
+
+        private synchronized void compactInternal(
+                boolean forceSync, boolean reopenAfterSwap
+        ) throws IOException {
             if (pendingWriteCount > 0) {
                 flushPendingWrites();
             }
-            this.readAheadRef = null;
-            this.directReadAheadRef = null;
-            dirty = true;
-            // Reclaim all grace-ring and unpinned deferred slabs first
-            Arrays.fill(graceSlabStarts, 0);
-            Arrays.fill(graceSlabCounts, 0);
-            Arrays.fill(graceRetireEpochs, 0L);
-            graceCursor = 0;
-            deferredRetireSlabs.clear();
-            freeByStart.clear();
-            freeBySize.clear();
-            freeSlabPoolInitialized = true;
 
-            // Collect all live chunk slabs in index order (single coalesced pread in headerOnlyChannelMode)
+            // Collect all live chunk slabs in index order before mutating archive metadata
             byte[][] liveChunkPayloads = new byte[1024][];
             int[] liveChunkGens = new int[1024];
-            boolean[] liveChunkModeB = new boolean[1024];
             int totalLiveSlabCount = 0;
             int poolBaseByteOff = slabPoolBaseSlab << LcaRegionReader.SLAB_SHIFT;
             int poolEndByteOff = activeEndSlab << LcaRegionReader.SLAB_SHIFT;
@@ -4392,129 +4150,222 @@ public final class LcaRegionWriter {
                         liveChunkPayloads[i] = Arrays.copyOfRange(buffer, byteOff, byteOff + byteLen);
                     }
                     liveChunkGens[i] = (int) (ptr & 0xFFL);
-                    liveChunkModeB[i] = ((ptr >>> 28) & 1L) != 0;
                     totalLiveSlabCount += (byteLen + 255) >>> LcaRegionReader.SLAB_SHIFT;
                 }
             }
 
-            // Relocate any continuation dictionary segments contiguously to the start of the slab pool
+            // Compute relocated continuation dictionary segment offsets and link trailers locally
+            int dictCount = dictSegments.size();
+            int[] newDictOffsets = new int[dictCount];
+            long[] newDictTrailers = new long[dictCount];
             int cursorSlab = slabPoolBaseSlab;
-            for (int s = 1; s < dictSegments.size(); s++) {
+            if (dictCount > 0) {
+                newDictOffsets[0] = dictSegments.get(0).byteOffset;
+            }
+            for (int s = 1; s < dictCount; s++) {
                 DictSegmentMeta seg = dictSegments.get(s);
                 int segSlabs = (seg.capacityBytes() + 255) >>> LcaRegionReader.SLAB_SHIFT;
-                seg.byteOffset = cursorSlab << LcaRegionReader.SLAB_SHIFT;
+                newDictOffsets[s] = cursorSlab << LcaRegionReader.SLAB_SHIFT;
                 cursorSlab += segSlabs;
             }
-            for (int s = 0; s < dictSegments.size(); s++) {
-                DictSegmentMeta seg = dictSegments.get(s);
-                if (s + 1 < dictSegments.size()) {
+            for (int s = 0; s < dictCount; s++) {
+                if (s + 1 < dictCount) {
                     DictSegmentMeta nextSeg = dictSegments.get(s + 1);
-                    int relSlabs32 = nextSeg.baseSlab() - seg.baseSlab();
+                    int nextBaseSlab = newDictOffsets[s + 1] >>> LcaRegionReader.SLAB_SHIFT;
+                    int curBaseSlab = newDictOffsets[s] >>> LcaRegionReader.SLAB_SHIFT;
+                    int relSlabs32 = nextBaseSlab - curBaseSlab;
                     int contSlabs = (nextSeg.capacityBytes() + 255) >>> LcaRegionReader.SLAB_SHIFT;
-                    seg.linkTrailer = ((long) relSlabs32 << 32)
+                    newDictTrailers[s] = (((long) relSlabs32 << 32)
                             | ((contSlabs & 0xFFFFFFL) << 8)
-                            | 1L;
+                            | 1L) | 2L;
                 } else {
-                    seg.linkTrailer = 0L;
+                    newDictTrailers[s] = 2L;
                 }
             }
 
-            if (backingFile != null) {
-                LcaRegionReader.invalidateFileCache(backingFile);
+            int chunkStartSlab = cursorSlab;
+            int chunkStartByteOff = chunkStartSlab << LcaRegionReader.SLAB_SHIFT;
+            int totalChunkPoolBytes = (totalLiveSlabCount << LcaRegionReader.SLAB_SHIFT) + LcaRegionReader.FOOTER_SIZE;
+            byte[] packedChunkPool = new byte[totalChunkPoolBytes];
+            long[] newPtrs = new long[1024];
+            byte[] newSecDed = new byte[LcaRegionReader.SECDED_TABLE_SIZE];
+            for (int i = 0; i < 1024; i++) {
+                byte[] payload = liveChunkPayloads[i];
+                if (payload == null) {
+                    newPtrs[i] = 0L;
+                    newSecDed[i] = (byte) LcaSectionCodec.computeHammingSecDed8(0L);
+                    continue;
+                }
+                int slabs = (payload.length + 255) >>> LcaRegionReader.SLAB_SHIFT;
+                int targetSlab = cursorSlab;
+                cursorSlab += slabs;
+                int relDst = (targetSlab - chunkStartSlab) << LcaRegionReader.SLAB_SHIFT;
+                System.arraycopy(payload, 0, packedChunkPool, relDst, payload.length);
+                long newPtr = packChunkPointer64(targetSlab, payload.length, liveChunkGens[i]);
+                newPtrs[i] = newPtr;
+                newSecDed[i] = (byte) LcaSectionCodec.computeHammingSecDed8(newPtr);
             }
-            compactionEpoch++;
-            try {
-                if (headerOnlyChannelMode && channel != null && channel.isOpen()) {
-                    for (int s = 0; s < dictSegments.size(); s++) {
+            int newEndSlab = cursorSlab;
+            int footerRelOff = (newEndSlab - chunkStartSlab) << LcaRegionReader.SLAB_SHIFT;
+            LcaRegionReader.setVolatileLongBE(packedChunkPool, footerRelOff, LcaRegionReader.LCA_FOOTER_CANARY_MAGIC);
+
+            byte[][] stagedDicts = new byte[dictCount][];
+            for (int s = 0; s < dictCount; s++) {
+                stagedDicts[s] = encodeDictSegmentSnapshot(dictSegments.get(s), newDictTrailers[s]);
+            }
+
+            // Disk-backed atomic CoW swap via sibling .compact.tmp (zero in-place truncation)
+            if (backingFile != null && channel != null && channel.isOpen()) {
+                int headerLen = slabPoolBaseSlab << LcaRegionReader.SLAB_SHIFT;
+                byte[] newHeader = new byte[headerLen];
+                System.arraycopy(buffer, 0, newHeader, 0, Math.min(headerLen, buffer.length));
+                for (int i = 0; i < 1024; i++) {
+                    LcaRegionReader.setVolatileLongBE(
+                            newHeader, LcaRegionReader.POINTER_DIRECTORY_OFFSET + (i << 3), newPtrs[i]);
+                }
+                System.arraycopy(newSecDed, 0, newHeader, secDedTableOffset, LcaRegionReader.SECDED_TABLE_SIZE);
+                if (dictCount > 0) {
+                    System.arraycopy(stagedDicts[0], 0, newHeader, newDictOffsets[0], stagedDicts[0].length);
+                }
+
+                Path fileName = backingFile.getFileName();
+                Path tmpFile = backingFile.resolveSibling(
+                        (fileName != null ? fileName.toString() : "region.lca") + ".compact.tmp");
+                boolean closedOldChannel = false;
+                try {
+                    try (FileChannel tmpCh = FileChannel.open(
+                            tmpFile,
+                            StandardOpenOption.CREATE,
+                            StandardOpenOption.WRITE,
+                            StandardOpenOption.TRUNCATE_EXISTING)) {
+                        writeFullChannelRange(tmpCh, 0L, newHeader, 0, newHeader.length);
+                        for (int s = 1; s < dictCount; s++) {
+                            writeFullChannelRange(tmpCh, newDictOffsets[s], stagedDicts[s], 0, stagedDicts[s].length);
+                        }
+                        writeFullChannelRange(tmpCh, chunkStartByteOff, packedChunkPool, 0, packedChunkPool.length);
+                        if (forceSync && isFsyncOnCloseEnabled()) {
+                            tmpCh.force(true);
+                        }
+                    }
+
+                    // Close live FD strictly before atomic rename (Windows AccessDeniedException & Linux inode safety)
+                    LcaRegionReader.invalidateFileCache(backingFile);
+                    try {
+                        channel.close();
+                    } finally {
+                        channel = null;
+                        closedOldChannel = true;
+                    }
+                    moveAtomicallyWithFallback(tmpFile, backingFile);
+                    if (forceSync && isFsyncOnCloseEnabled()) {
+                        syncPosixDirectoryBestEffort(backingFile.getParent());
+                    }
+                    if (reopenAfterSwap) {
+                        channel = FileChannel.open(
+                                backingFile, StandardOpenOption.READ, StandardOpenOption.WRITE);
+                    }
+                } catch (IOException | RuntimeException | Error ex) {
+                    cleanupTempFileAfterFailure(tmpFile, ex);
+                    if (closedOldChannel && channel == null && Files.exists(backingFile)) {
+                        try {
+                            channel = FileChannel.open(
+                                    backingFile, StandardOpenOption.READ, StandardOpenOption.WRITE);
+                        } catch (IOException reopenEx) {
+                            ex.addSuppressed(reopenEx);
+                        }
+                    }
+                    throw ex;
+                }
+
+                compactionEpoch++;
+                try {
+                    this.readAheadRef = null;
+                    this.directReadAheadRef = null;
+                    this.cachedParsedDict = null;
+                    Arrays.fill(graceSlabStarts, 0);
+                    Arrays.fill(graceSlabCounts, 0);
+                    Arrays.fill(graceRetireEpochs, 0L);
+                    graceCursor = 0;
+                    deferredRetireSlabs.clear();
+                    freeByStart.clear();
+                    freeBySize.clear();
+                    freeSlabPoolInitialized = true;
+                    Arrays.fill(prevChunkPointers, 0L);
+
+                    for (int s = 0; s < dictCount; s++) {
                         DictSegmentMeta seg = dictSegments.get(s);
-                        byte[] staged = stageDictSegmentInBuffer(seg);
-                        writeChannelRange(seg.byteOffset(), staged, 0, seg.capacityBytes());
+                        seg.byteOffset = newDictOffsets[s];
+                        seg.linkTrailer = newDictTrailers[s];
+                        seg.stagedScratch = stagedDicts[s];
                         seg.channelDirty = false;
                     }
                     this.dictModifiedSinceSync = false;
-                    int chunkStartSlab = cursorSlab;
-                    int chunkStartByteOff = chunkStartSlab << LcaRegionReader.SLAB_SHIFT;
-                    int totalChunkPoolBytes = (totalLiveSlabCount << LcaRegionReader.SLAB_SHIFT) + LcaRegionReader.FOOTER_SIZE;
-                    byte[] packedChunkPool = new byte[totalChunkPoolBytes];
-                    long[] newPtrs = new long[1024];
-                    for (int i = 0; i < 1024; i++) {
-                        byte[] payload = liveChunkPayloads[i];
-                        if (payload == null) {
-                            newPtrs[i] = 0L;
-                            continue;
+
+                    if (headerOnlyChannelMode) {
+                        ensureBufferCapacity(newHeader.length);
+                        System.arraycopy(newHeader, 0, buffer, 0, newHeader.length);
+                    } else {
+                        int newLen = (newEndSlab << LcaRegionReader.SLAB_SHIFT) + LcaRegionReader.FOOTER_SIZE;
+                        ensureBufferCapacity(newLen + 4096);
+                        System.arraycopy(newHeader, 0, buffer, 0, newHeader.length);
+                        for (int s = 1; s < dictCount; s++) {
+                            System.arraycopy(stagedDicts[s], 0, buffer, newDictOffsets[s], stagedDicts[s].length);
                         }
-                        int slabs = (payload.length + 255) >>> LcaRegionReader.SLAB_SHIFT;
-                        int targetSlab = cursorSlab;
-                        cursorSlab += slabs;
-                        int relDst = (targetSlab - chunkStartSlab) << LcaRegionReader.SLAB_SHIFT;
-                        System.arraycopy(payload, 0, packedChunkPool, relDst, payload.length);
-                        newPtrs[i] = packChunkPointer64(targetSlab, liveChunkModeB[i], payload.length, liveChunkGens[i]);
-                    }
-                    int newEndSlab = cursorSlab;
-                    int footerRelOff = (newEndSlab - chunkStartSlab) << LcaRegionReader.SLAB_SHIFT;
-                    LcaRegionReader.setVolatileLongBE(packedChunkPool, footerRelOff, LcaRegionReader.LCA_FOOTER_CANARY_MAGIC);
-                    // Write compacted slabs to disk BEFORE publishing new pointers to lock-free readers
-                    writeChannelRange(chunkStartByteOff, packedChunkPool, 0, packedChunkPool.length);
-                    VarHandle.releaseFence();
-                    Arrays.fill(prevChunkPointers, 0L);
-                    for (int i = 0; i < 1024; i++) {
-                        int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (i << 3);
-                        long newPtr = newPtrs[i];
-                        buffer[secDedTableOffset + i] = (byte) LcaSectionCodec.computeHammingSecDed8(newPtr);
-                        LcaRegionReader.setVolatileLongBE(buffer, ptrByteOffset, newPtr);
+                        System.arraycopy(packedChunkPool, 0, buffer, chunkStartByteOff, packedChunkPool.length);
                     }
                     activeEndSlab = newEndSlab;
                     lastSyncedFooterOffset = activeEndSlab << LcaRegionReader.SLAB_SHIFT;
-                    writeChannelRange(
-                            LcaRegionReader.POINTER_DIRECTORY_OFFSET,
-                            buffer,
-                            LcaRegionReader.POINTER_DIRECTORY_OFFSET,
-                            LcaRegionReader.POINTER_DIRECTORY_SIZE);
-                    writeChannelRange(
-                            secDedTableOffset,
-                            buffer,
-                            secDedTableOffset,
-                            LcaRegionReader.SECDED_TABLE_SIZE);
-                    channel.truncate(activeByteLength());
-                    return;
-                }
-
-                ensureBufferCapacity(((cursorSlab + totalLiveSlabCount) << LcaRegionReader.SLAB_SHIFT) + LcaRegionReader.FOOTER_SIZE + 4096);
-                for (int s = 0; s < dictSegments.size(); s++) {
-                    flushDictSegment(dictSegments.get(s));
-                }
-                Arrays.fill(prevChunkPointers, 0L);
-                for (int i = 0; i < 1024; i++) {
-                    byte[] payload = liveChunkPayloads[i];
-                    int ptrByteOffset = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (i << 3);
-                    if (payload == null) {
-                        buffer[secDedTableOffset + i] = (byte) LcaSectionCodec.computeHammingSecDed8(0L);
-                        LcaRegionReader.setVolatileLongBE(buffer, ptrByteOffset, 0L);
-                        continue;
+                    dirty = false;
+                    diskChannelWriteCount++;
+                    if (forceSync && isFsyncOnCloseEnabled()) {
+                        diskChannelForceCount++;
+                        lastForcedWriteCount = diskChannelWriteCount;
                     }
-                    int slabs = (payload.length + 255) >>> LcaRegionReader.SLAB_SHIFT;
-                    int targetSlab = cursorSlab;
-                    cursorSlab += slabs;
-                    int dstOff = targetSlab << LcaRegionReader.SLAB_SHIFT;
-                    int padded = slabs << LcaRegionReader.SLAB_SHIFT;
-                    System.arraycopy(payload, 0, buffer, dstOff, payload.length);
-                    if (padded > payload.length) {
-                        Arrays.fill(buffer, dstOff + payload.length, dstOff + padded, (byte) 0);
-                    }
+                } finally {
                     VarHandle.releaseFence();
-                    long newPtr = packChunkPointer64(targetSlab, liveChunkModeB[i], payload.length, liveChunkGens[i]);
-                    buffer[secDedTableOffset + i] = (byte) LcaSectionCodec.computeHammingSecDed8(newPtr);
-                    LcaRegionReader.setVolatileLongBE(buffer, ptrByteOffset, newPtr);
+                    compactionEpoch++;
+                    LcaRegionReader.invalidateFileCache(backingFile);
                 }
+                return;
+            }
 
-                activeEndSlab = cursorSlab;
-                lastSyncedFooterOffset = -1;
-                writeFooterCanary();
-                if (channel != null && channel.isOpen()) {
-                    int newLen = activeByteLength();
-                    writeChannelRange(0L, buffer, 0, newLen);
-                    channel.truncate(newLen);
+            // In-memory-only archive compaction (no disk backingFile)
+            compactionEpoch++;
+            try {
+                this.readAheadRef = null;
+                this.directReadAheadRef = null;
+                this.cachedParsedDict = null;
+                dirty = true;
+                Arrays.fill(graceSlabStarts, 0);
+                Arrays.fill(graceSlabCounts, 0);
+                Arrays.fill(graceRetireEpochs, 0L);
+                graceCursor = 0;
+                deferredRetireSlabs.clear();
+                freeByStart.clear();
+                freeBySize.clear();
+                freeSlabPoolInitialized = true;
+                Arrays.fill(prevChunkPointers, 0L);
+
+                int newLen = (newEndSlab << LcaRegionReader.SLAB_SHIFT) + LcaRegionReader.FOOTER_SIZE;
+                ensureBufferCapacity(newLen + 4096);
+                for (int s = 0; s < dictCount; s++) {
+                    DictSegmentMeta seg = dictSegments.get(s);
+                    seg.byteOffset = newDictOffsets[s];
+                    seg.linkTrailer = newDictTrailers[s];
+                    seg.stagedScratch = stagedDicts[s];
+                    seg.channelDirty = false;
+                    System.arraycopy(stagedDicts[s], 0, buffer, newDictOffsets[s], stagedDicts[s].length);
                 }
+                this.dictModifiedSinceSync = false;
+                System.arraycopy(packedChunkPool, 0, buffer, chunkStartByteOff, packedChunkPool.length);
+                VarHandle.releaseFence();
+                for (int i = 0; i < 1024; i++) {
+                    buffer[secDedTableOffset + i] = newSecDed[i];
+                    LcaRegionReader.setVolatileLongBE(
+                            buffer, LcaRegionReader.POINTER_DIRECTORY_OFFSET + (i << 3), newPtrs[i]);
+                }
+                activeEndSlab = newEndSlab;
+                lastSyncedFooterOffset = -1;
             } finally {
                 VarHandle.releaseFence();
                 compactionEpoch++;
@@ -4661,7 +4512,6 @@ public final class LcaRegionWriter {
             int propTupleBookmark = idToPropTuple.size();
             int stateBookmark = idToBlockState.size();
             int biomeBookmark = idToBiome.size();
-            int patternBookmark = syncedPatternBytes;
             int segBookmark = dictSegments.size();
             dirty = true;
             byte[] payload;
@@ -4669,7 +4519,7 @@ public final class LcaRegionWriter {
                 payload = encodeChunkPayload(rx, rz, chunkRoot);
             } catch (RuntimeException | Error | IOException e) {
                 rollbackDictionaryToBookmark(
-                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, patternBookmark, segBookmark);
+                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, segBookmark);
                 this.dirty = prevDirty;
                 if (e instanceof UncheckedIOException uio) {
                     throw uio.getCause() != null ? uio.getCause() : new IOException(uio);
@@ -4687,7 +4537,7 @@ public final class LcaRegionWriter {
             try {
                 writeSlabBytes(targetSlab, payload);
                 writeFooterCanary();
-                long ptr = packChunkPointer64(targetSlab, writeModeBLcd2, payload.length, 1);
+                long ptr = packChunkPointer64(targetSlab, payload.length, 1);
                 buffer[secDedTableOffset + chunkIdx] = (byte) LcaSectionCodec.computeHammingSecDed8(ptr);
                 LcaRegionReader.setVolatileLongBE(buffer, ptrByteOffset, ptr);
                 persistPointerAndSecDed(chunkIdx);
@@ -4696,7 +4546,7 @@ public final class LcaRegionWriter {
                 LcaRegionReader.setVolatileLongBE(buffer, ptrByteOffset, oldPtr);
                 rollbackAllocatedSlabs(targetSlab, slabsNeeded, prevActiveEndSlab, prevLastSyncedFooter, false);
                 rollbackDictionaryToBookmark(
-                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, patternBookmark, segBookmark);
+                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, segBookmark);
                 this.dirty = prevDirty;
                 if (e instanceof UncheckedIOException uio) {
                     throw uio.getCause() != null ? uio.getCause() : new IOException(uio);
@@ -4753,7 +4603,6 @@ public final class LcaRegionWriter {
             int propTupleBookmark = idToPropTuple.size();
             int stateBookmark = idToBlockState.size();
             int biomeBookmark = idToBiome.size();
-            int patternBookmark = syncedPatternBytes;
             int segBookmark = dictSegments.size();
             byte[] payload;
             try {
@@ -4761,7 +4610,7 @@ public final class LcaRegionWriter {
                 return commitPreEncodedChunkCoW(rx, rz, payload);
             } catch (RuntimeException | Error | IOException e) {
                 rollbackDictionaryToBookmark(
-                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, patternBookmark, segBookmark);
+                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, segBookmark);
                 if (e instanceof UncheckedIOException uio) {
                     throw uio.getCause() != null ? uio.getCause() : new IOException(uio);
                 }
@@ -4795,7 +4644,6 @@ public final class LcaRegionWriter {
             int propTupleBookmark = idToPropTuple.size();
             int stateBookmark = idToBlockState.size();
             int biomeBookmark = idToBiome.size();
-            int patternBookmark = syncedPatternBytes;
             int segBookmark = dictSegments.size();
             try {
                 byte[] payload = encodeFreshChunkPayloadDirect(
@@ -4819,7 +4667,7 @@ public final class LcaRegionWriter {
                 return commitPreEncodedChunkCoW(rx, rz, payload);
             } catch (RuntimeException | Error | IOException e) {
                 rollbackDictionaryToBookmark(
-                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, patternBookmark, segBookmark);
+                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, segBookmark);
                 if (e instanceof UncheckedIOException uio) {
                     throw uio.getCause() != null ? uio.getCause() : new IOException(uio);
                 }
@@ -5027,13 +4875,8 @@ public final class LcaRegionWriter {
 
             if (bufferedWritesEnabled && headerOnlyChannelMode && channel != null && channel.isOpen()) {
                 byte[] ownedPayload = (payloadLen == payload.length) ? payload : Arrays.copyOf(payload, payloadLen);
-                int headerLen = 24 + (sectionCount << 1);
-                int headerWords = (headerLen + 7) >>> 3;
-                boolean payloadModeB = writeModeBLcd2
-                        || LcaRegionReader.probeLooksLikeModeB(ownedPayload, headerLen, headerWords, payloadLen);
                 if (pendingPayloads == null) {
                     pendingPayloads = new byte[1024][];
-                    pendingPayloadModeB = new boolean[1024];
                 }
                 if (pendingGatherChunks != null && pendingGatherChunks[chunkIdx] != null) {
                     PendingGatherChunk oldGather = pendingGatherChunks[chunkIdx];
@@ -5048,7 +4891,6 @@ public final class LcaRegionWriter {
                     pendingWriteCount++;
                 }
                 pendingPayloads[chunkIdx] = ownedPayload;
-                pendingPayloadModeB[chunkIdx] = payloadModeB;
                 pendingWriteBytes += payloadLen;
                 if (pendingWriteCount >= writeBackMaxChunks || pendingWriteBytes >= writeBackMaxBytes) {
                     flushPendingWrites();
@@ -5099,11 +4941,7 @@ public final class LcaRegionWriter {
 
                 VarHandle.releaseFence();
                 int nextGen = (oldGen + 1) & 0xFF;
-                int headerLen = 24 + (sectionCount << 1);
-                int headerWords = (headerLen + 7) >>> 3;
-                boolean payloadModeB = writeModeBLcd2
-                        || LcaRegionReader.probeLooksLikeModeB(payload, headerLen, headerWords, payloadLen);
-                long newPtr = packChunkPointer64(newSlabStart, payloadModeB, payloadLen, nextGen);
+                long newPtr = packChunkPointer64(newSlabStart, payloadLen, nextGen);
                 buffer[secDedTableOffset + chunkIdx] = (byte) LcaSectionCodec.computeHammingSecDed8(newPtr);
                 LcaRegionReader.setVolatileLongBE(buffer, ptrByteOffset, newPtr);
                 persistPointerAndSecDed(chunkIdx);
@@ -5131,14 +4969,14 @@ public final class LcaRegionWriter {
         }
 
         /**
-         * Zero-re-encode Unified LCA Mode A direct save path. Streams pre-encoded
-         * {@link LcaModeABlockSection} payloads, GPU/in-memory {@code BLOCK_MODE_FLAT_BITPACK}
+         * Zero-re-encode unified `.lca` direct save path. Streams pre-encoded
+         * {@link LcaBlockSection} payloads, GPU/in-memory {@code BLOCK_MODE_FLAT_BITPACK}
          * ({@code mode 10}) bytes, and hot {@code SimpleBitStorage} sections directly into
          * {@link LcaSectionCodec.ScratchArena#chunkFrameStaging} in one pass with zero
          * {@code ByteArrayOutputStream}, zero per-section {@code byte[]}, and zero CPU
          * Hilbert/Roaring/Gray-code re-encoding ({@code anvil-api-ADR-003}, {@code REQ-RTP-S-004}).
          */
-        public synchronized int saveFreshChunkDirectModeA(
+        public synchronized int saveFreshChunkDirect(
                 int rx,
                 int rz,
                 int dataVersion,
@@ -5146,7 +4984,7 @@ public final class LcaRegionWriter {
                 long inhabitedTime,
                 String statusName,
                 String[][] sectionBlockPalettes,
-                LcaModeABlockSection[] sectionPreEncodedModeA,
+                LcaBlockSection[] sectionPreEncoded,
                 byte[][] sectionPreEncodedFlatBytes,
                 int[] sectionPreEncodedFlatBits,
                 long[][] sectionBlockData,
@@ -5156,15 +4994,15 @@ public final class LcaRegionWriter {
                 byte[][] sectionBlockLight,
                 byte[] residualMetadataTailBytes
         ) throws IOException {
-            return saveFreshChunkDirectModeA(
+            return saveFreshChunkDirect(
                     rx, rz, dataVersion, lastUpdate, inhabitedTime, statusName,
-                    sectionBlockPalettes, sectionPreEncodedModeA, sectionPreEncodedFlatBytes,
+                    sectionBlockPalettes, sectionPreEncoded, sectionPreEncodedFlatBytes,
                     sectionPreEncodedFlatBits, null, null, null,
                     sectionBlockData, sectionBiomePalettes, sectionBiomeData,
                     sectionSkyLight, sectionBlockLight, residualMetadataTailBytes);
         }
 
-        public synchronized int saveFreshChunkDirectModeA(
+        public synchronized int saveFreshChunkDirect(
                 int rx,
                 int rz,
                 int dataVersion,
@@ -5172,7 +5010,7 @@ public final class LcaRegionWriter {
                 long inhabitedTime,
                 String statusName,
                 String[][] sectionBlockPalettes,
-                LcaModeABlockSection[] sectionPreEncodedModeA,
+                LcaBlockSection[] sectionPreEncoded,
                 byte[][] sectionPreEncodedFlatBytes,
                 int[] sectionPreEncodedFlatBits,
                 int[][] sectionPreResolvedDictIds,
@@ -5189,7 +5027,6 @@ public final class LcaRegionWriter {
             int propTupleBookmark = idToPropTuple.size();
             int stateBookmark = idToBlockState.size();
             int biomeBookmark = idToBiome.size();
-            int patternBookmark = syncedPatternBytes;
             int segBookmark = dictSegments.size();
             try {
                 int chunkDataVersion = dataVersion > 0 ? dataVersion : defaultDataVersion;
@@ -5233,7 +5070,7 @@ public final class LcaRegionWriter {
                 int[] sectionRawTemplateIdx = biomeAcc.sectionRawTemplateIdx;
 
                 int nonEmptySections = 0;
-                int extraModeAPayloadBytes = 0;
+                int extraPayloadBytes = 0;
                 for (int i = 0; i < sectionCount; i++) {
                     String[] bp = (sectionBlockPalettes != null && i < sectionBlockPalettes.length) ? sectionBlockPalettes[i] : null;
                     int[] preIds = (canUsePreResolvedIds && i < sectionPreResolvedDictIds.length)
@@ -5308,8 +5145,8 @@ public final class LcaRegionWriter {
                         }
                     }
                     sectionBlockDictIds[i] = blockIds;
-                    if (sectionPreEncodedModeA != null && i < sectionPreEncodedModeA.length && sectionPreEncodedModeA[i] != null) {
-                        extraModeAPayloadBytes += sectionPreEncodedModeA[i].payloadByteLength();
+                    if (sectionPreEncoded != null && i < sectionPreEncoded.length && sectionPreEncoded[i] != null) {
+                        extraPayloadBytes += sectionPreEncoded[i].payloadByteLength();
                     }
 
                     String[] biomeNames = (sectionBiomePalettes != null && i < sectionBiomePalettes.length) ? sectionBiomePalettes[i] : null;
@@ -5341,7 +5178,7 @@ public final class LcaRegionWriter {
                         + slabLocalPaletteBytes.length
                         + (nonEmptySections * 9216)
                         + inlineBiomeExtraBytes
-                        + extraModeAPayloadBytes
+                        + extraPayloadBytes
                         + residualBytes.length
                         + 512;
                 byte[] frameBuf = arena.ensureChunkFrameCap(worstCaseCap);
@@ -5364,8 +5201,8 @@ public final class LcaRegionWriter {
                         frameBuf[bodyPos++] = 0;
                     }
                     int startRel = bodyPos - headerLen;
-                    LcaModeABlockSection preModeA = (sectionPreEncodedModeA != null && i < sectionPreEncodedModeA.length)
-                            ? sectionPreEncodedModeA[i] : null;
+                    LcaBlockSection preEncodedSec = (sectionPreEncoded != null && i < sectionPreEncoded.length)
+                            ? sectionPreEncoded[i] : null;
                     byte[] preFlatBytes = (sectionPreEncodedFlatBytes != null && i < sectionPreEncodedFlatBytes.length)
                             ? sectionPreEncodedFlatBytes[i] : null;
                     int preFlatBits = (sectionPreEncodedFlatBits != null && i < sectionPreEncodedFlatBits.length)
@@ -5383,9 +5220,9 @@ public final class LcaRegionWriter {
                             ? oldToSortedTemplate[sectionRawTemplateIdx[i]]
                             : -1;
 
-                    int res = LcaSectionCodec.encodeSectionModeAPassthroughToBuf(
+                    int res = LcaSectionCodec.encodeSectionPassthroughToBuf(
                             blockIds,
-                            preModeA,
+                            preEncodedSec,
                             preFlatBytes,
                             preFlatBits,
                             hasPreOctree,
@@ -5451,15 +5288,10 @@ public final class LcaRegionWriter {
 
                 cachedHeightmapRef[chunkIdx] = null;
                 cachedResidualBytes[chunkIdx] = null;
-                if (writeModeBLcd2) {
-                    byte[] modeBPayload = encodeModeBWithAtomicDict(
-                            Arrays.copyOf(frameBuf, bodyPos), headerLen, Math.max(1, lcd2Level));
-                    return commitPreEncodedChunkCoWSlice(rx, rz, modeBPayload, modeBPayload.length);
-                }
                 return commitPreEncodedChunkCoWSlice(rx, rz, frameBuf, bodyPos);
             } catch (RuntimeException | Error | IOException e) {
                 rollbackDictionaryToBookmark(
-                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, patternBookmark, segBookmark);
+                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, segBookmark);
                 if (e instanceof UncheckedIOException uio) {
                     throw uio.getCause() != null ? uio.getCause() : new IOException(uio);
                 }
@@ -5468,10 +5300,10 @@ public final class LcaRegionWriter {
         }
 
         /**
-         * Zero-copy off-heap Mode A fresh chunk save path (`anvil-api-ADR-007`, `REQ-RTP-S-002`,
+         * Zero-copy off-heap `.lca` fresh chunk save path (`anvil-api-ADR-007`, `REQ-RTP-S-002`,
          * `REQ-RTP-S-004`, `REQ-RTP-S-005`).
          *
-         * <p>Clean off-heap sections supplied via {@code sectionOffHeapModeA} are never copied into
+         * <p>Clean off-heap sections supplied via {@code sectionOffHeap} are never copied into
          * heap {@code byte[]} arrays; their direct {@link ByteBuffer} payload slices are interleaved
          * with compact ICD v3 framing headers in {@link LcaSectionCodec.GatherFrameBuilder} and
          * flushed via ordered vectored {@code FileChannel.write(ByteBuffer[])}. Prioritized
@@ -5479,7 +5311,7 @@ public final class LcaRegionWriter {
          * or biomes dynamically append to {@code dictSegments}. {@code onFlushComplete} is invoked
          * exactly once on flush, overwrite, close, synchronous commit, or error.</p>
          */
-        public synchronized int saveFreshChunkDirectOffHeapModeA(
+        public synchronized int saveFreshChunkDirectOffHeap(
                 int rx,
                 int rz,
                 int dataVersion,
@@ -5487,8 +5319,8 @@ public final class LcaRegionWriter {
                 long inhabitedTime,
                 String statusName,
                 String[][] sectionBlockPalettes,
-                LcaModeABlockSection.DirectModeASectionRef[] sectionOffHeapModeA,
-                LcaModeABlockSection[] sectionPreEncodedModeA,
+                LcaBlockSection.DirectSectionRef[] sectionOffHeap,
+                LcaBlockSection[] sectionPreEncoded,
                 byte[][] sectionPreEncodedFlatBytes,
                 int[] sectionPreEncodedFlatBits,
                 int[][] sectionPreResolvedDictIds,
@@ -5508,7 +5340,6 @@ public final class LcaRegionWriter {
             int propTupleBookmark = idToPropTuple.size();
             int stateBookmark = idToBlockState.size();
             int biomeBookmark = idToBiome.size();
-            int patternBookmark = syncedPatternBytes;
             int segBookmark = dictSegments.size();
             try {
                 int chunkDataVersion = dataVersion > 0 ? dataVersion : defaultDataVersion;
@@ -5569,7 +5400,7 @@ public final class LcaRegionWriter {
                 int[] sectionRawTemplateIdx = biomeAcc.sectionRawTemplateIdx;
 
                 int nonEmptySections = 0;
-                int extraModeAPayloadBytes = 0;
+                int extraPayloadBytes = 0;
                 for (int i = 0; i < sectionCount; i++) {
                     String[] bp = (sectionBlockPalettes != null && i < sectionBlockPalettes.length) ? sectionBlockPalettes[i] : null;
                     int[] preIds = (canUsePreResolvedBlocks && i < sectionPreResolvedDictIds.length)
@@ -5651,8 +5482,8 @@ public final class LcaRegionWriter {
                         }
                     }
                     sectionBlockDictIds[i] = blockIds;
-                    if (sectionPreEncodedModeA != null && i < sectionPreEncodedModeA.length && sectionPreEncodedModeA[i] != null) {
-                        extraModeAPayloadBytes += sectionPreEncodedModeA[i].payloadByteLength();
+                    if (sectionPreEncoded != null && i < sectionPreEncoded.length && sectionPreEncoded[i] != null) {
+                        extraPayloadBytes += sectionPreEncoded[i].payloadByteLength();
                     }
 
                     String[] biomeNames = (sectionBiomePalettes != null && i < sectionBiomePalettes.length)
@@ -5761,7 +5592,7 @@ public final class LcaRegionWriter {
                         + slabLocalPaletteBytes.length
                         + (nonEmptySections * 4608)
                         + inlineBiomeExtraBytes
-                        + extraModeAPayloadBytes
+                        + extraPayloadBytes
                         + residualBytes.length
                         + 512;
                 byte[] scratchFrame = arena.ensureChunkFrameCap(worstCaseFramingCap);
@@ -5785,11 +5616,11 @@ public final class LcaRegionWriter {
                         builder.appendZeroPad(pad4, arena);
                     }
                     int startRel = builder.totalByteLen() - headerLen;
-                    LcaModeABlockSection.DirectModeASectionRef offHeapRef =
-                            (sectionOffHeapModeA != null && i < sectionOffHeapModeA.length)
-                                    ? sectionOffHeapModeA[i] : null;
-                    LcaModeABlockSection preModeA = (sectionPreEncodedModeA != null && i < sectionPreEncodedModeA.length)
-                            ? sectionPreEncodedModeA[i] : null;
+                    LcaBlockSection.DirectSectionRef offHeapRef =
+                            (sectionOffHeap != null && i < sectionOffHeap.length)
+                                    ? sectionOffHeap[i] : null;
+                    LcaBlockSection preEncodedSec = (sectionPreEncoded != null && i < sectionPreEncoded.length)
+                            ? sectionPreEncoded[i] : null;
                     byte[] preFlatBytes = (sectionPreEncodedFlatBytes != null && i < sectionPreEncodedFlatBytes.length)
                             ? sectionPreEncodedFlatBytes[i] : null;
                     int preFlatBits = (sectionPreEncodedFlatBits != null && i < sectionPreEncodedFlatBits.length)
@@ -5807,10 +5638,10 @@ public final class LcaRegionWriter {
                             ? oldToSortedTemplate[sectionRawTemplateIdx[i]]
                             : -1;
 
-                    int res = LcaSectionCodec.encodeSectionModeAGather(
+                    int res = LcaSectionCodec.encodeSectionGather(
                             blockIds,
                             offHeapRef,
-                            preModeA,
+                            preEncodedSec,
                             preFlatBytes,
                             preFlatBits,
                             hasPreOctree,
@@ -5876,11 +5707,6 @@ public final class LcaRegionWriter {
                 cachedHeightmapRef[chunkIdx] = null;
                 cachedResidualBytes[chunkIdx] = null;
                 int totalLen = builder.totalByteLen();
-                if (writeModeBLcd2) {
-                    byte[] contiguous = builder.toContiguousBytes();
-                    byte[] modeBPayload = encodeModeBWithAtomicDict(contiguous, headerLen, Math.max(1, lcd2Level));
-                    return commitPreEncodedChunkCoWSlice(rx, rz, modeBPayload, modeBPayload.length);
-                }
                 if (!builder.hasExternalBuffers()) {
                     return commitPreEncodedChunkCoWSlice(rx, rz, builder.framingBuf(), builder.framingPos());
                 }
@@ -5915,7 +5741,7 @@ public final class LcaRegionWriter {
                 return commitPreEncodedChunkCoWSlice(rx, rz, contiguous, contiguous.length);
             } catch (RuntimeException | Error | IOException e) {
                 rollbackDictionaryToBookmark(
-                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, patternBookmark, segBookmark);
+                        baseBlockBookmark, propTupleBookmark, stateBookmark, biomeBookmark, segBookmark);
                 if (e instanceof UncheckedIOException uio) {
                     throw uio.getCause() != null ? uio.getCause() : new IOException(uio);
                 }
@@ -5993,8 +5819,7 @@ public final class LcaRegionWriter {
             int totalSectionPayloadBytes = 0;
             boolean allowV3Eikonal = this.formatVersion >= LcaRegionReader.LCA_FORMAT_VERSION_V3
                     && this.storageKind != 3
-                    && (this.writeModeBLcd2 || (LcaV3Codec.currentFeatureMask() & LcaV3Codec.FEATURE_EIKONAL_MODE_A) != 0);
-            int[] modeBLitLen = writeModeBLcd2 ? atomicDictLitLen() : null;
+                    && (LcaV3Codec.currentFeatureMask() & LcaV3Codec.FEATURE_EIKONAL_LIGHT) != 0;
             byte[] cachedLightV1 = null;
             int cachedLightV1Len = 0;
 
@@ -6049,7 +5874,7 @@ public final class LcaRegionWriter {
                 LcaSectionCodec.EncodedSection enc = LcaSectionCodec.encodeSection(
                         blockDictIds, blockData, biomeDictIds, biomeData,
                         skyLight, blkLight, chunkDefaultBiomeDictId, secTmplIdx,
-                        this.formatVersion, secLightV1, modeBLitLen, this.directFlatBitPack);
+                        this.formatVersion, secLightV1, this.directFlatBitPack);
                 encodedSections[i] = enc;
                 if (enc.inlineEntry16 == 0 && enc.frameBytes.length > 0) {
                     totalSectionPayloadBytes += enc.frameBytes.length;
@@ -6057,17 +5882,11 @@ public final class LcaRegionWriter {
             }
 
             byte[] residualBytes = residualMetadataTailBytes != null ? residualMetadataTailBytes : new byte[0];
-            int headerLen = 24 + (sectionCount << 1);
-            byte[] chunkFrame = assembleChunkFrame(
+            return assembleChunkFrame(
                     rx, rz, sectionCount, chunkDataVersion, lastUpdate, inhabitedTime, statusOrdinal,
                     chunkDefaultBiomeDictId, useSlabLocalPalette, factoredV3,
                     localStateList, localStateGlobalIds, localBiomeList, localBiomeGlobalIds,
                     sortedBiomeTemplates, encodedSections, totalSectionPayloadBytes, residualBytes);
-
-            if (writeModeBLcd2) {
-                return encodeModeBWithAtomicDict(chunkFrame, headerLen, Math.max(1, lcd2Level));
-            }
-            return chunkFrame;
         }
 
         static byte[] assembleChunkFrame(
@@ -6202,8 +6021,8 @@ public final class LcaRegionWriter {
 
         /**
          * Commits a pre-encoded `.lca` `ChunkFrame` slab payload for `(rx, rz)` using Copy-on-Write
-         * (`CoW`) `256B` sub-slab rotation, patching the self-describing `chunkIdx` header tag (and
-         * `Mode B` word-0 `SEC-DED` syndrome) to match `(rx, rz)`.
+         * (`CoW`) `256B` sub-slab rotation, patching the self-describing `chunkIdx` header tag to
+         * match `(rx, rz)`.
          */
         public synchronized int commitPreEncodedChunkCoW(int rx, int rz, byte[] payload) throws IOException {
             if (payload == null) {
@@ -6218,31 +6037,18 @@ public final class LcaRegionWriter {
             long ptr = LcaRegionReader.getVolatileLongBE(
                     buffer, LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3));
             int slabStart = (int) (ptr >>> 29);
-            int codec1 = (int) ((ptr >>> 28) & 1L);
             int byteLen = (int) ((ptr >>> 8) & 0xFFFFFL);
             if (slabStart <= 0 || byteLen <= 0) {
                 return null;
             }
+            LcaRegionReader.verifyReservedPointerBitZero(ptr, rx, rz);
             int byteOff = slabStart << LcaRegionReader.SLAB_SHIFT;
-            byte[] rawSlab;
             if (headerOnlyChannelMode && channel != null && channel.isOpen()) {
-                rawSlab = new byte[byteLen];
+                byte[] rawSlab = new byte[byteLen];
                 readChannelRangeStatic(channel, byteOff, rawSlab, 0, byteLen, backingFile);
-            } else {
-                rawSlab = Arrays.copyOfRange(buffer, byteOff, byteOff + byteLen);
-            }
-            if (codec1 == 0) {
                 return rawSlab;
             }
-            int headerLen = 24 + (sectionCount << 1);
-            int headerWords = (headerLen + 7) >>> 3;
-            int compOff = headerLen + headerWords;
-            byte[] body = LcaSectionCodec.decodeModeBBody(
-                    rawSlab, compOff, rawSlab.length - compOff, getOrBuildParsedHeaderAndDict());
-            byte[] full = new byte[headerLen + body.length];
-            System.arraycopy(rawSlab, 0, full, 0, headerLen);
-            System.arraycopy(body, 0, full, headerLen, body.length);
-            return full;
+            return Arrays.copyOfRange(buffer, byteOff, byteOff + byteLen);
         }
 
         /**
@@ -6308,11 +6114,7 @@ public final class LcaRegionWriter {
                             baseLocalStateCount, appStates, appGlobalIds, sectionPatches);
             byte[] patchedFrame = LcaSectionCodec.injectChunkPatchTailIntoUncompressedFrame(
                     frame, sectionCount, patchTailBytes);
-
-            byte[] finalPayload = writeModeBLcd2
-                    ? encodeModeBWithAtomicDict(patchedFrame, sectionDirEnd, Math.max(1, lcd2Level))
-                    : patchedFrame;
-            return commitPreEncodedChunkCoW(rx, rz, finalPayload);
+            return commitPreEncodedChunkCoW(rx, rz, patchedFrame);
         }
 
         /**
@@ -6416,18 +6218,17 @@ public final class LcaRegionWriter {
                     && (skyLight != null || blkLight != null))
                     ? LcaV3Codec.buildStatePackedLightV1(patchLightStateList)
                     : null;
-            int[] patchLitLen = writeModeBLcd2 ? atomicDictLitLen() : null;
             LcaSectionCodec.EncodedSection enc = LcaSectionCodec.encodeSection(
                     blockDictIds, blockData, biomeDictIds, biomeData,
                     skyLight, blkLight, defaultBiomeDictId, -1,
-                    this.formatVersion, patchSecLightV1, patchLitLen, this.directFlatBitPack);
+                    this.formatVersion, patchSecLightV1, this.directFlatBitPack);
             // Force a non-uniform SectionFrame body when testing out-of-order section frame placement
             byte[] secFrameBytes = enc.frameBytes;
             if (secFrameBytes == null || secFrameBytes.length == 0) {
                 LcaSectionCodec.EncodedSection forced = LcaSectionCodec.encodeSection(
                         blockDictIds, blockData, biomeDictIds, biomeData,
                         skyLight, blkLight, -2, -1,
-                        this.formatVersion, patchSecLightV1, patchLitLen, this.directFlatBitPack);
+                        this.formatVersion, patchSecLightV1, this.directFlatBitPack);
                 secFrameBytes = forced.frameBytes;
             }
 
@@ -6510,10 +6311,7 @@ public final class LcaRegionWriter {
                 }
             }
 
-            byte[] finalPayload = writeModeBLcd2
-                    ? encodeModeBWithAtomicDict(workingFrame, sectionDirEnd, Math.max(1, lcd2Level))
-                    : workingFrame;
-            return commitPreEncodedChunkCoW(rx, rz, finalPayload);
+            return commitPreEncodedChunkCoW(rx, rz, workingFrame);
         }
 
         private static byte[] encodeVersionedChunkPatchTail(
@@ -6543,14 +6341,6 @@ public final class LcaRegionWriter {
             payload[1] = (byte) ((patchedDvWord >>> 16) & 0xFF);
             payload[2] = (byte) ((patchedDvWord >>> 8) & 0xFF);
             payload[3] = (byte) (patchedDvWord & 0xFF);
-            int headerLen = 24 + (sectionCount << 1);
-            int headerWords = (headerLen + 7) >>> 3;
-            if (writeModeBLcd2 || LcaRegionReader.probeLooksLikeModeB(payload, headerLen, headerWords, payload.length)) {
-                if (payload.length > headerLen && payload.length >= 8) {
-                    long word0 = (long) LcaRegionReader.LONG_BE_VIEW.get(payload, 0);
-                    payload[headerLen] = (byte) LcaSectionCodec.computeHammingSecDed8(word0);
-                }
-            }
         }
 
         private byte[] encodeChunkPayload(int rx, int rz, Map<String, Object> chunkRoot) throws IOException {
@@ -6641,8 +6431,7 @@ public final class LcaRegionWriter {
 
             boolean allowV3Eikonal = this.formatVersion >= LcaRegionReader.LCA_FORMAT_VERSION_V3
                     && this.storageKind != 3
-                    && (this.writeModeBLcd2 || (LcaV3Codec.currentFeatureMask() & LcaV3Codec.FEATURE_EIKONAL_MODE_A) != 0);
-            int[] modeBLitLen = writeModeBLcd2 ? atomicDictLitLen() : null;
+                    && (LcaV3Codec.currentFeatureMask() & LcaV3Codec.FEATURE_EIKONAL_LIGHT) != 0;
             byte[] cachedLightV1 = null;
             int cachedLightV1Len = 0;
 
@@ -6686,7 +6475,7 @@ public final class LcaRegionWriter {
                 LcaSectionCodec.EncodedSection enc = LcaSectionCodec.encodeSection(
                         blockDictIds, blockData, biomeDictIds, biomeData,
                         skyLight, blkLight, chunkDefaultBiomeDictId, secTmplIdx,
-                        this.formatVersion, secLightV1, modeBLitLen, this.directFlatBitPack);
+                        this.formatVersion, secLightV1, this.directFlatBitPack);
                 encodedSections[i] = enc;
                 if (enc.inlineEntry16 == 0 && enc.frameBytes.length > 0) {
                     totalSectionPayloadBytes += enc.frameBytes.length;
@@ -6701,14 +6490,13 @@ public final class LcaRegionWriter {
                     && isEmptyNbtList(chunkRoot.get("block_entities"))
                     && isEmptyNbtList(chunkRoot.get("block_ticks"))
                     && isEmptyNbtList(chunkRoot.get("fluid_ticks"));
-            boolean effectiveModeB = writeModeBLcd2;
             byte[] residualNbtBytes;
             if (canCacheResidual && hmObj != null && hmObj == cachedHeightmapRef[chunkIdx] && cachedResidualBytes[chunkIdx] != null) {
                 residualNbtBytes = cachedResidualBytes[chunkIdx];
             } else {
                 residualNbtBytes = serializeCompactResidualNbt(
                         chunkRoot, lowBoundarySections, highBoundarySections, sectionExtras,
-                        minSectionY, sectionCount, hasVoxelSections, statusOrdinal, !effectiveModeB,
+                        minSectionY, sectionCount, hasVoxelSections, statusOrdinal, true,
                         (regionX << 5) + rx, (regionZ << 5) + rz, this.formatVersion);
                 if (canCacheResidual) {
                     cachedHeightmapRef[chunkIdx] = hmObj;
@@ -6719,17 +6507,11 @@ public final class LcaRegionWriter {
                 }
             }
 
-            int headerLen = 24 + (sectionCount << 1);
-            byte[] chunkFrame = assembleChunkFrame(
+            return assembleChunkFrame(
                     rx, rz, sectionCount, chunkDataVersion, lastUpdate, inhabitedTime, statusOrdinal,
                     chunkDefaultBiomeDictId, useSlabLocalPalette, factoredV3,
                     localStateList, localStateGlobalIds, localBiomeList, localBiomeGlobalIds,
                     sortedBiomeTemplates, encodedSections, totalSectionPayloadBytes, residualNbtBytes);
-
-            if (effectiveModeB) {
-                return encodeModeBWithAtomicDict(chunkFrame, headerLen, Math.max(1, lcd2Level));
-            }
-            return chunkFrame;
         }
 
         private static LinkedHashMap<String, Object> extractNonCanonicalSectionExtras(
@@ -7476,15 +7258,11 @@ public final class LcaRegionWriter {
                 if (pos > activeEnd) {
                     throw new CorruptRegionEntryException("CBIT T5: Factored v3 dict entries exceed usedPayloadBytes");
                 }
-                if (pos < activeEnd) {
-                    segMeta.appendPatternSlice(segBuf, pos, activeEnd - pos);
-                }
                 return;
             }
 
             int segStateCount = LcaSectionCodec.readIntBE(segBuf, segBaseOff);
             int segBiomeCount = LcaSectionCodec.readUint16BE(segBuf, segBaseOff + 4);
-            int usedPayloadBytes = LcaSectionCodec.readUint16BE(segBuf, segBaseOff + 6);
             int pos = segBaseOff + 8;
 
             for (int i = 0; i < segStateCount; i++) {
@@ -7511,11 +7289,6 @@ public final class LcaRegionWriter {
                 segMeta.usedPayloadBytes += rawEntry.length;
                 biomeToId.put(biome, idToBiome.size());
                 idToBiome.add(biome);
-            }
-
-            int activeEnd = segBaseOff + 8 + usedPayloadBytes;
-            if (pos < activeEnd && activeEnd <= segPayloadLimit) {
-                segMeta.appendPatternSlice(segBuf, pos, activeEnd - pos);
             }
         }
 
@@ -7722,101 +7495,12 @@ public final class LcaRegionWriter {
                 throw e;
             }
         }
-        private synchronized void rebuildAtomicDictFromSegments() {
-            int totalPatternBytes = 0;
-            for (int s = 0; s < dictSegments.size(); s++) {
-                totalPatternBytes += dictSegments.get(s).patternLen;
-            }
-            if (totalPatternBytes <= 0) {
-                if (atomicDictState != null) {
-                    atomicDictState.loadFromExistingArena(LcaSectionCodec.EMPTY_BYTES);
-                }
-                syncedPatternBytes = 0;
-                return;
-            }
-            byte[] fullArena = new byte[totalPatternBytes];
-            int pos = 0;
-            for (int s = 0; s < dictSegments.size(); s++) {
-                DictSegmentMeta seg = dictSegments.get(s);
-                if (seg.patternLen > 0) {
-                    System.arraycopy(seg.patternBytes, 0, fullArena, pos, seg.patternLen);
-                    pos += seg.patternLen;
-                }
-            }
-            LcaSectionCodec.AtomicDictState ds = ensureAtomicDictState();
-            ds.loadFromExistingArena(fullArena);
-            syncedPatternBytes = ds.usedBytes;
-        }
-
-        /**
-         * Off-thread atomic dictionary Mode B frame compressor (`REQ-RTP-S-005`, `@scheduler_dispatch`).
-         * Invoked exclusively from asynchronous region I/O worker threads (`RTP-Anvil-IO`, Moonrise I/O
-         * pool, or offline batch converter); never called on the server main thread.
-         */
-        private synchronized byte[] encodeModeBWithAtomicDict(byte[] chunkFrame, int headerLen, int level) {
-            LcaSectionCodec.AtomicDictState ds = ensureAtomicDictState();
-            boolean allowTrain = (level >= 3)
-                    || !ds.huffmanInitialized
-                    || (ds.fastTrainedChunks < LcaSectionCodec.DICT_FAST_TRAIN_MAX_CHUNKS
-                            && ds.usedBytes < LcaSectionCodec.DICT_FAST_TRAIN_CAP_BYTES);
-            if (allowTrain) {
-                DictSegmentMeta tail = dictSegments.get(dictSegments.size() - 1);
-                ds.currentFreeSlackEnd =
-                        syncedPatternBytes + Math.max(0, tail.availableSlackBytes());
-            }
-            byte[] encoded = LcaSectionCodec.encodeModeBChunkFrameWithAtomicDict(
-                    chunkFrame, headerLen, ds, allowTrain, level);
-            if (syncedPatternBytes < ds.usedBytes) {
-                syncAtomicDictToSegments();
-            }
-            return encoded;
-        }
-
-        private synchronized void syncAtomicDictToSegments() {
-            if (atomicDictState == null || syncedPatternBytes >= atomicDictState.usedBytes) {
-                return;
-            }
-            while (syncedPatternBytes < atomicDictState.usedBytes) {
-                DictSegmentMeta tail = dictSegments.get(dictSegments.size() - 1);
-                int avail = tail.availableSlackBytes();
-                if (avail <= 0) {
-                    int rem = atomicDictState.usedBytes - syncedPatternBytes;
-                    int hdrOverhead = isFactoredV3Dict() ? 10 : 8;
-                    int minNeededBytes = (((hdrOverhead + rem + 7) >>> 3) * 9 + 8 + 255) & ~255;
-                    int contBytes = Math.max(512, minNeededBytes);
-                    int contSlabs = contBytes >>> LcaRegionReader.SLAB_SHIFT;
-                    int nextSlabStart = allocateSlabs(contSlabs, false);
-                    if (!headerOnlyChannelMode) {
-                        ensureBufferCapacity((nextSlabStart + contSlabs) << LcaRegionReader.SLAB_SHIFT);
-                    }
-                    DictSegmentMeta nextSeg = new DictSegmentMeta(
-                            nextSlabStart << LcaRegionReader.SLAB_SHIFT,
-                            contSlabs << LcaRegionReader.SLAB_SHIFT,
-                            isFactoredV3Dict());
-                    int relSlabs32 = nextSlabStart - tail.baseSlab();
-                    tail.linkTrailer = ((long) relSlabs32 << 32)
-                            | ((contSlabs & 0xFFFFFFL) << 8)
-                            | 3L;
-                    stageDictSegmentInBuffer(tail);
-                    stageDictSegmentInBuffer(nextSeg);
-                    dictSegments.add(nextSeg);
-                    tail = nextSeg;
-                    avail = tail.availableSlackBytes();
-                }
-                int chunk = Math.min(avail, atomicDictState.usedBytes - syncedPatternBytes);
-                tail.appendPatternSlice(atomicDictState.arena, syncedPatternBytes, chunk);
-                syncedPatternBytes += chunk;
-                stageDictSegmentInBuffer(tail);
-            }
-            cachedParsedDict = null;
-        }
 
         private synchronized void rollbackDictionaryToBookmark(
                 int baseBlockBookmark,
                 int propTupleBookmark,
                 int stateBookmark,
                 int biomeBookmark,
-                int patternBookmark,
                 int segBookmark
         ) {
             boolean modified = false;
@@ -7877,24 +7561,6 @@ public final class LcaRegionWriter {
                         break;
                     }
                 }
-            }
-            int currentUsedBytes = atomicDictState != null ? atomicDictState.usedBytes : 0;
-            if (syncedPatternBytes > patternBookmark || currentUsedBytes > patternBookmark) {
-                int toTrim = syncedPatternBytes - patternBookmark;
-                for (int s = dictSegments.size() - 1; s >= 0 && toTrim > 0; s--) {
-                    DictSegmentMeta seg = dictSegments.get(s);
-                    if (seg.patternLen > 0) {
-                        int cut = Math.min(seg.patternLen, toTrim);
-                        seg.patternLen -= cut;
-                        seg.usedPayloadBytes -= cut;
-                        toTrim -= cut;
-                    }
-                }
-                syncedPatternBytes = patternBookmark;
-                if (atomicDictState != null) {
-                    atomicDictState.rollbackTo(patternBookmark);
-                }
-                modified = true;
             }
             while (dictSegments.size() > segBookmark) {
                 dictSegments.remove(dictSegments.size() - 1);
@@ -7968,9 +7634,6 @@ public final class LcaRegionWriter {
                     System.arraycopy(bEntry, 0, staged, pos, bEntry.length);
                     pos += bEntry.length;
                 }
-            }
-            if (seg.patternLen > 0) {
-                System.arraycopy(seg.patternBytes, 0, staged, pos, seg.patternLen);
             }
             LcaSectionCodec.writeDictSegmentSecDedSyndromes(staged, capBytes, seg.usedPayloadBytes);
             long trailerWithSecDed = seg.linkTrailer | 2L;
@@ -8326,7 +7989,7 @@ public final class LcaRegionWriter {
             bb.putLong(0x00, LcaRegionReader.LCA_SUPERBLOCK_MAGIC);
             bb.putShort(0x08, (short) this.formatVersion);
             buffer[0x0A] = (byte) storageKind;
-            buffer[0x0B] = (byte) (1 | (modeBLcd2 ? 8 : 0) | 16); // HAS_SHARED_DICT | optional DEFAULT_MODE_B_LCD2 | HAS_SECDED_PARITY
+            buffer[0x0B] = (byte) (1 | 16); // HAS_SHARED_DICT | HAS_SECDED_PARITY (bit 3 reserved 0)
             bb.putInt(0x0C, regionX);
             bb.putInt(0x10, regionZ);
             bb.putInt(0x14, minSectionY);
@@ -8366,9 +8029,8 @@ public final class LcaRegionWriter {
         }
     }
 
-    static long packChunkPointer64(long slabOffset35, boolean modeBLcd2, int exactByteLen20, int generation8) {
+    static long packChunkPointer64(long slabOffset35, int exactByteLen20, int generation8) {
         return (slabOffset35 << 29)
-                | ((modeBLcd2 ? 1L : 0L) << 28)
                 | ((exactByteLen20 & 0xFFFFFL) << 8)
                 | (generation8 & 0xFFL);
     }

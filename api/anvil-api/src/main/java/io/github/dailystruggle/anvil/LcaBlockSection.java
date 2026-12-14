@@ -9,11 +9,11 @@ import java.util.Objects;
 import java.util.function.IntConsumer;
 
 /**
- * Immutable direct in-memory view over an unmodified standard LCA Mode A block section payload
+ * Immutable direct in-memory view over an unmodified standard `.lca` block section payload
  * ({@code BLOCK_MODE_DELTA_ROARING}, {@code BLOCK_MODE_DELTA_ROARING_FULL_MASK}, or
  * {@code BLOCK_MODE_FLAT_BITPACK} with {@code secExtFlags == 0}).
  *
- * <p>Provides true Disk = Memory parity with standard LCA Mode A (~451 B/section average) without
+ * <p>Provides true Disk = Memory parity with standard `.lca` (~451 B/section average) without
  * VarInt palette rewriting, without {@code int[4096]} warm-reload unpacking, and without
  * {@code CompactBaseIndex} sidecar allocations:
  * <ul>
@@ -32,7 +32,7 @@ import java.util.function.IntConsumer;
  * @trace REQ-RTP-S-004
  * @trace REQ-RTP-S-005
  */
-public final class LcaModeABlockSection {
+public final class LcaBlockSection {
 
     public static final int SECTION_VOXELS = LcaSectionCodec.SECTION_VOXELS;
 
@@ -53,7 +53,7 @@ public final class LcaModeABlockSection {
     private final byte[] blockPayload;
     private final short[] containerOffsets;
 
-    LcaModeABlockSection(
+    LcaBlockSection(
             int curveId,
             int blockMode,
             int flatBits,
@@ -82,11 +82,11 @@ public final class LcaModeABlockSection {
     }
 
     /**
-     * Parses and validates the unmodified standard Mode A block payload from a section slice,
+     * Parses and validates the unmodified standard `.lca` block payload from a section slice,
      * returning {@code null} for uniform sections, v3 {@code secExtFlags != 0} frames, or
      * truncated/malformed payloads.
      */
-    static LcaModeABlockSection tryExtractFromChunkFrame(
+    static LcaBlockSection tryExtractFromChunkFrame(
             byte[] chunkFrame,
             int start,
             int limit,
@@ -139,11 +139,11 @@ public final class LcaModeABlockSection {
     }
 
     /**
-     * Encodes 4,096 runtime block state IDs into a standard LCA Mode A {@link LcaModeABlockSection}
-     * (identical to standard Mode A disk encoding: Delta-Roaring + optimal curve, with FlatBitPack
+     * Encodes 4,096 runtime block state IDs into a standard `.lca` {@link LcaBlockSection}
+     * (identical to standard `.lca` disk encoding: Delta-Roaring + optimal curve, with FlatBitPack
      * used only when smaller). Returns {@code null} if the section is uniform.
      */
-    public static LcaModeABlockSection encodeFromRuntimeVoxels(int[] voxels4096) {
+    public static LcaBlockSection encodeFromRuntimeVoxels(int[] voxels4096) {
         if (voxels4096 == null || voxels4096.length < SECTION_VOXELS) {
             return null;
         }
@@ -296,13 +296,13 @@ public final class LcaModeABlockSection {
     }
 
     /**
-     * Wraps and validates a pre-encoded standard LCA Mode A Delta-Roaring block payload
+     * Wraps and validates a pre-encoded standard `.lca` Delta-Roaring block payload
      * ({@link LcaSectionCodec#BLOCK_MODE_DELTA_ROARING} or
      * {@link LcaSectionCodec#BLOCK_MODE_DELTA_ROARING_FULL_MASK}), such as one emitted directly by
      * a GPU VRAM packing kernel, with zero CPU re-encoding ({@code anvil-api-ADR-003},
      * {@code goldleaf-ADR-005}). Returns {@code null} if the payload is invalid or truncated.
      */
-    public static LcaModeABlockSection fromPreEncodedDeltaRoaring(
+    public static LcaBlockSection fromPreEncodedDeltaRoaring(
             byte[] buf,
             int offset,
             int length,
@@ -326,7 +326,7 @@ public final class LcaModeABlockSection {
                 buf, offset, offset + length, curveId & 3, blockMode, effectiveMask, paletteRuntimeIds.clone());
     }
 
-    private static LcaModeABlockSection sliceValidatedPayload(
+    private static LcaBlockSection sliceValidatedPayload(
             byte[] buf,
             int payloadStart,
             int limit,
@@ -343,7 +343,7 @@ public final class LcaModeABlockSection {
                 return null;
             }
             byte[] payload = Arrays.copyOfRange(buf, payloadStart, payloadStart + flatByteCount);
-            return new LcaModeABlockSection(curveId, blockMode, flatBits, octreeMask64, paletteRuntimeIds, payload, null);
+            return new LcaBlockSection(curveId, blockMode, flatBits, octreeMask64, paletteRuntimeIds, payload, null);
         }
         if (blockMode != LcaSectionCodec.BLOCK_MODE_DELTA_ROARING
                 && blockMode != LcaSectionCodec.BLOCK_MODE_DELTA_ROARING_FULL_MASK) {
@@ -374,7 +374,7 @@ public final class LcaModeABlockSection {
             return null;
         }
         byte[] payload = Arrays.copyOfRange(buf, payloadStart, pos);
-        return new LcaModeABlockSection(curveId, blockMode, 0, octreeMask64, paletteRuntimeIds, payload, offsets);
+        return new LcaBlockSection(curveId, blockMode, 0, octreeMask64, paletteRuntimeIds, payload, offsets);
     }
 
     public int curveId() {
@@ -418,7 +418,7 @@ public final class LcaModeABlockSection {
     }
 
     /**
-     * Serializes this already-encoded Mode A block section directly into a standalone `.lca`
+     * Serializes this already-encoded `.lca` block section directly into a standalone `.lca`
      * {@code SectionFrame} byte array ({@code skyMode = LIGHT_MODE_ABSENT},
      * {@code blkMode = LIGHT_MODE_ABSENT}) with zero voxel decompression or re-encoding
      * ({@code anvil-api-ADR-003}, {@code goldleaf-ADR-005}).
@@ -644,7 +644,7 @@ public final class LcaModeABlockSection {
 
     /**
      * Queries the palette ordinal at YZX index {@code yzx} ({@code (y << 8) | (z << 4) | x})
-     * directly over the unmodified Mode A payload without unpacking 4,096 voxels.
+     * directly over the unmodified `.lca` payload without unpacking 4,096 voxels.
      */
     public int queryVoxelOrdinal(int yzx) {
         int pos12 = yzx & 0xFFF;
@@ -682,7 +682,7 @@ public final class LcaModeABlockSection {
     }
 
     /**
-     * Computes exact per-palette-ordinal voxel counts directly from Mode A container headers
+     * Computes exact per-palette-ordinal voxel counts directly from `.lca` container headers
      * and word popcounts, without unpacking {@code int[4096]}.
      */
     public void countOrdinals(int[] outCounts) {
@@ -1426,11 +1426,11 @@ public final class LcaModeABlockSection {
     }
 
     /**
-     * Zero-copy off-heap slice descriptor over an uncompressed Mode A block section payload inside
+     * Zero-copy off-heap slice descriptor over an uncompressed `.lca` block section payload inside
      * a direct {@link ByteBuffer} ({@code anvil-api-ADR-007}). Never allocates or copies the
      * section's {@code byte[]} payload.
      */
-    public record OffHeapModeASlice(
+    public record OffHeapSectionSlice(
             int curveId,
             int blockMode,
             int flatBits,
@@ -1442,7 +1442,7 @@ public final class LcaModeABlockSection {
             short[] containerOffsets,
             int[] paletteVoxelCounts
     ) {
-        public OffHeapModeASlice {
+        public OffHeapSectionSlice {
             Objects.requireNonNull(paletteRuntimeIds, "paletteRuntimeIds");
             Objects.requireNonNull(slabBuf, "slabBuf");
             Objects.requireNonNull(paletteVoxelCounts, "paletteVoxelCounts");
@@ -1453,7 +1453,7 @@ public final class LcaModeABlockSection {
             }
             if (payloadOffset < 0 || payloadLength <= 0 || payloadOffset + payloadLength > slabBuf.capacity()) {
                 throw new IllegalArgumentException(
-                        "Invalid OffHeapModeASlice bounds: off=" + payloadOffset
+                        "Invalid OffHeapSectionSlice bounds: off=" + payloadOffset
                                 + " len=" + payloadLength + " cap=" + slabBuf.capacity());
             }
         }
@@ -1463,7 +1463,7 @@ public final class LcaModeABlockSection {
             if (this == o) {
                 return true;
             }
-            if (!(o instanceof OffHeapModeASlice other)) {
+            if (!(o instanceof OffHeapSectionSlice other)) {
                 return false;
             }
             return curveId == other.curveId
@@ -1488,7 +1488,7 @@ public final class LcaModeABlockSection {
 
         @Override
         public String toString() {
-            return "OffHeapModeASlice[curveId=" + curveId
+            return "OffHeapSectionSlice[curveId=" + curveId
                     + ", blockMode=" + blockMode
                     + ", flatBits=" + flatBits
                     + ", octreeMask64=" + octreeMask64
@@ -1502,11 +1502,11 @@ public final class LcaModeABlockSection {
     }
 
     /**
-     * Zero-copy off-heap Mode A block payload reference for ordered vectored gather writes
+     * Zero-copy off-heap `.lca` block payload reference for ordered vectored gather writes
      * ({@code anvil-api-ADR-007}). {@link #slicePayload()} uses absolute {@link ByteBuffer#slice(int, int)}
      * so concurrent readers on the same backing slab never mutate buffer position or limit.
      */
-    public record DirectModeASectionRef(
+    public record DirectSectionRef(
             int curveId,
             int blockMode,
             int flatBits,
@@ -1516,14 +1516,14 @@ public final class LcaModeABlockSection {
             int payloadOffset,
             int payloadLength
     ) {
-        public DirectModeASectionRef {
+        public DirectSectionRef {
             Objects.requireNonNull(payloadBuf, "payloadBuf");
             if (paletteLength < 2 || paletteLength > SECTION_VOXELS) {
                 throw new IllegalArgumentException("Invalid paletteLength: " + paletteLength);
             }
             if (payloadOffset < 0 || payloadLength <= 0 || payloadOffset + payloadLength > payloadBuf.capacity()) {
                 throw new IllegalArgumentException(
-                        "Invalid DirectModeASectionRef bounds: off=" + payloadOffset
+                        "Invalid DirectSectionRef bounds: off=" + payloadOffset
                                 + " len=" + payloadLength + " cap=" + payloadBuf.capacity());
             }
         }
@@ -1534,14 +1534,14 @@ public final class LcaModeABlockSection {
     }
 
     /**
-     * Validates and slices an uncompressed Mode A block section directly from an absolute range in
+     * Validates and slices an uncompressed `.lca` block section directly from an absolute range in
      * a {@link ByteBuffer} with zero {@code byte[]} allocation or copy ({@code anvil-api-ADR-007}).
      * Enforces inline {@code CBIT T5/T6/T6b} verification and computes single-pass
      * {@code paletteVoxelCounts} in L1 cache. Returns {@code null} on uniform sections, unsupported
      * v3 escapes, or corruption (call {@link #sliceOffHeapFromBufferOrThrow} to propagate
      * {@link CorruptRegionEntryException} directly).
      */
-    public static OffHeapModeASlice trySliceOffHeapFromBuffer(
+    public static OffHeapSectionSlice trySliceOffHeapFromBuffer(
             ByteBuffer chunkFrame,
             int start,
             int limit,
@@ -1555,7 +1555,7 @@ public final class LcaModeABlockSection {
     }
 
     /**
-     * Validates and slices an uncompressed Mode A block section directly from an absolute range in
+     * Validates and slices an uncompressed `.lca` block section directly from an absolute range in
      * a {@link ByteBuffer} with zero heap staging copy ({@code anvil-api-ADR-007}). Enforces inline
      * {@code CBIT T5} (VarInt/bounds), {@code CBIT T6} (run/bitmap cursor bounds), and
      * {@code CBIT T6b} ({@code octreeOccupancyMask64} syndrome verification) while accumulating
@@ -1563,7 +1563,7 @@ public final class LcaModeABlockSection {
      *
      * @throws CorruptRegionEntryException on any {@code CBIT T5/T6/T6b/T7} corruption
      */
-    public static OffHeapModeASlice sliceOffHeapFromBufferOrThrow(
+    public static OffHeapSectionSlice sliceOffHeapFromBufferOrThrow(
             ByteBuffer chunkFrame,
             int start,
             int limit,
@@ -1571,7 +1571,7 @@ public final class LcaModeABlockSection {
     ) throws CorruptRegionEntryException {
         if (chunkFrame == null || palMap == null || start < 0 || limit <= start + 2 || limit > chunkFrame.capacity()) {
             throw new CorruptRegionEntryException(
-                    "CBIT T5: Invalid off-heap Mode A slice bounds (" + start + ".." + limit + ")");
+                    "CBIT T5: Invalid off-heap `.lca` slice bounds (" + start + ".." + limit + ")");
         }
         int pos = start;
         int sectionHeader = chunkFrame.get(pos++) & 0xFF;
@@ -1593,7 +1593,7 @@ public final class LcaModeABlockSection {
         int paletteLen = readVarIntBuffer(chunkFrame, pos, limit);
         pos += LcaSectionCodec.varIntLen(paletteLen);
         if (paletteLen == 0) {
-            // v3 secExtFlags escape (e.g. SEC_EXT_GRAY_BITPLANES) is not a plain Mode A slice.
+            // v3 secExtFlags escape (e.g. SEC_EXT_GRAY_BITPLANES) is not a plain `.lca` slice.
             return null;
         }
         if (paletteLen < 2 || paletteLen > SECTION_VOXELS) {
@@ -1618,10 +1618,10 @@ public final class LcaModeABlockSection {
 
     /**
      * Single-pass inline L1-cache-resident validator and voxel-counter over an already-parsed
-     * section's off-heap Mode A block payload. Enforces {@code CBIT T5/T6/T6b/T7} and writes the
+     * section's off-heap `.lca` block payload. Enforces {@code CBIT T5/T6/T6b/T7} and writes the
      * exact post-payload byte offset into {@code endPosOut[0]} when provided.
      */
-    static OffHeapModeASlice validateAndSlicePayloadFromBuffer(
+    static OffHeapSectionSlice validateAndSlicePayloadFromBuffer(
             ByteBuffer chunkFrame,
             int payloadStart,
             int limit,
@@ -1650,13 +1650,13 @@ public final class LcaModeABlockSection {
             if (endPosOut != null) {
                 endPosOut[0] = payloadStart + flatByteCount;
             }
-            return new OffHeapModeASlice(
+            return new OffHeapSectionSlice(
                     curveId, blockMode, flatBits, octreeMask64, mappedIds,
                     chunkFrame, payloadStart, flatByteCount, null, counts);
         }
         if (blockMode != LcaSectionCodec.BLOCK_MODE_DELTA_ROARING
                 && blockMode != LcaSectionCodec.BLOCK_MODE_DELTA_ROARING_FULL_MASK) {
-            throw new CorruptRegionEntryException("CBIT: Unsupported Mode A blockEncodingMode " + blockMode);
+            throw new CorruptRegionEntryException("CBIT: Unsupported blockEncodingMode " + blockMode);
         }
 
         int[] chunkBase = null;
@@ -1740,7 +1740,7 @@ public final class LcaModeABlockSection {
         if (endPosOut != null) {
             endPosOut[0] = pos;
         }
-        return new OffHeapModeASlice(
+        return new OffHeapSectionSlice(
                 curveId, blockMode, 0, octreeMask64, mappedIds,
                 chunkFrame, payloadStart, payloadLen, offsets, counts);
     }
@@ -1890,10 +1890,10 @@ public final class LcaModeABlockSection {
             }
             shift += 7;
             if (shift > 28) {
-                throw new CorruptRegionEntryException("CBIT T5: VarInt overflow in off-heap Mode A slice");
+                throw new CorruptRegionEntryException("CBIT T5: VarInt overflow in off-heap `.lca` slice");
             }
         }
-        throw new CorruptRegionEntryException("CBIT T5: Truncated VarInt in off-heap Mode A slice");
+        throw new CorruptRegionEntryException("CBIT T5: Truncated VarInt in off-heap `.lca` slice");
     }
 
     /** L1-resident octant LUTs (`2.5 KiB` total) for O(octants) inline CBIT T6b verification across all 4 curves. */

@@ -183,44 +183,42 @@ class AnvilFixtureParityTest {
                     AnvilPrefilter.probeSyncDetailed(mcaWorld, "", cx, 0, Set.of()).verdict());
         }
 
-        for (boolean modeB : new boolean[] {false, true}) {
-            byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, modeB);
-            assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaSectionCodec.readUint16BE(lcaBytes, 0x08));
-            Path lcaWorld = Files.createDirectories(tempDir.resolve("lca_26_4_" + (modeB ? "modeB" : "modeA")));
-            Path lcaFile = Files.write(Files.createDirectories(lcaWorld.resolve("region")).resolve("r.0.0.lca"), lcaBytes);
-            assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaRegionWriter.peekFormatVersion(lcaFile));
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
+        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaSectionCodec.readUint16BE(lcaBytes, 0x08));
+        Path lcaWorld = Files.createDirectories(tempDir.resolve("lca_26_4"));
+        Path lcaFile = Files.write(Files.createDirectories(lcaWorld.resolve("region")).resolve("r.0.0.lca"), lcaBytes);
+        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaRegionWriter.peekFormatVersion(lcaFile));
 
-            for (int cz : new int[] {0, 1}) {
-                AnvilReader.ChunkEntry fullMap = LcaRegionReader.INSTANCE.readChunk(lcaBytes, 0, cz);
-                assertNotNull(fullMap);
-                assertEquals("minecraft:full", fullMap.root.get("status"));
-                assertNull(fullMap.root.get("Status"), "lowercase status must not synthesize uppercase Status");
-                LinkedHashMap<String, Object> fullDirect =
-                        Nbt.readRootCompound(LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, cz));
-                assertEquals("minecraft:full", fullDirect.get("status"));
-                assertNull(fullDirect.get("Status"));
-                assertNotNull(LcaRegionReader.readColumnProbe(lcaBytes, 0, cz, -64, 319));
-                assertNotNull(LcaRegionReader.readChunkView(lcaBytes, 0, cz));
-                assertNotEquals(Verdict.UNKNOWN,
-                        AnvilPrefilter.probeSyncDetailed(lcaWorld, "", 0, cz, Set.of()).verdict());
-            }
+        for (int cz : new int[] {0, 1}) {
+            AnvilReader.ChunkEntry fullMap = LcaRegionReader.INSTANCE.readChunk(lcaBytes, 0, cz);
+            assertNotNull(fullMap);
+            assertEquals("minecraft:full", fullMap.root.get("status"));
+            assertNull(fullMap.root.get("Status"), "lowercase status must not synthesize uppercase Status");
+            LinkedHashMap<String, Object> fullDirect =
+                    Nbt.readRootCompound(LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, cz));
+            assertEquals("minecraft:full", fullDirect.get("status"));
+            assertNull(fullDirect.get("Status"));
+            assertNotNull(LcaRegionReader.readColumnProbe(lcaBytes, 0, cz, -64, 319));
+            assertNotNull(LcaRegionReader.readChunkView(lcaBytes, 0, cz));
+            assertNotEquals(Verdict.UNKNOWN,
+                    AnvilPrefilter.probeSyncDetailed(lcaWorld, "", 0, cz, Set.of()).verdict());
+        }
 
-            for (int i = 0; i < protoXs.length; i++) {
-                int cx = protoXs[i];
-                AnvilReader.ChunkEntry protoMap = LcaRegionReader.INSTANCE.readChunk(lcaBytes, cx, 0);
-                assertNotNull(protoMap);
-                assertEquals(protoStatuses[i], protoMap.root.get("status"));
-                assertNull(protoMap.root.get("Status"));
-                LinkedHashMap<String, Object> protoDirect =
-                        Nbt.readRootCompound(LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, cx, 0));
-                assertEquals(protoStatuses[i], protoDirect.get("status"));
-                assertNull(protoDirect.get("Status"));
-                assertNull(LcaRegionReader.readColumnProbe(lcaBytes, cx, 0, -64, 319));
-                assertNull(LcaRegionReader.readTerrainProbe(lcaBytes, lcaBytes.length, cx, 0, -64, 319));
-                assertNull(LcaRegionReader.readChunkView(lcaBytes, cx, 0));
-                assertEquals(Verdict.UNKNOWN,
-                        AnvilPrefilter.probeSyncDetailed(lcaWorld, "", cx, 0, Set.of()).verdict());
-            }
+        for (int i = 0; i < protoXs.length; i++) {
+            int cx = protoXs[i];
+            AnvilReader.ChunkEntry protoMap = LcaRegionReader.INSTANCE.readChunk(lcaBytes, cx, 0);
+            assertNotNull(protoMap);
+            assertEquals(protoStatuses[i], protoMap.root.get("status"));
+            assertNull(protoMap.root.get("Status"));
+            LinkedHashMap<String, Object> protoDirect =
+                    Nbt.readRootCompound(LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, cx, 0));
+            assertEquals(protoStatuses[i], protoDirect.get("status"));
+            assertNull(protoDirect.get("Status"));
+            assertNull(LcaRegionReader.readColumnProbe(lcaBytes, cx, 0, -64, 319));
+            assertNull(LcaRegionReader.readTerrainProbe(lcaBytes, lcaBytes.length, cx, 0, -64, 319));
+            assertNull(LcaRegionReader.readChunkView(lcaBytes, cx, 0));
+            assertEquals(Verdict.UNKNOWN,
+                    AnvilPrefilter.probeSyncDetailed(lcaWorld, "", cx, 0, Set.of()).verdict());
         }
     }
 
@@ -292,35 +290,33 @@ class AnvilFixtureParityTest {
         assertEquals("minecraft:terrain", LcaRegionReader.decodeStatusOrdinal(12));
         assertEquals(0xFD, LcaRegionReader.encodeStatusOrdinal("minecraft:future_stage"));
 
-        for (boolean modeB : new boolean[] {false, true}) {
-            byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, modeB);
-            Path worldDir = Files.createDirectories(tempDir.resolve("lca_world_" + (modeB ? "modeB" : "modeA")));
-            Path regionDir = Files.createDirectories(worldDir.resolve("region"));
-            Files.write(regionDir.resolve("r.0.0.lca"), lcaBytes);
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
+        Path worldDir = Files.createDirectories(tempDir.resolve("lca_world"));
+        Path regionDir = Files.createDirectories(worldDir.resolve("region"));
+        Files.write(regionDir.resolve("r.0.0.lca"), lcaBytes);
 
-            AnvilReader.ChunkEntry fullMap = LcaRegionReader.INSTANCE.readChunk(lcaBytes, 0, 0);
-            assertNotNull(fullMap);
-            assertEquals("minecraft:full", fullMap.root.get("Status"));
-            assertEquals("minecraft:full", Nbt.readRootCompound(LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, 0)).get("Status"));
-            assertNotNull(LcaRegionReader.readColumnProbe(lcaBytes, 0, 0, -64, 319));
-            assertNotNull(LcaRegionReader.readChunkView(lcaBytes, 0, 0));
-            assertNotEquals(Verdict.UNKNOWN, AnvilPrefilter.probeSyncDetailed(worldDir, "", 0, 0, Set.of()).verdict());
+        AnvilReader.ChunkEntry fullMap = LcaRegionReader.INSTANCE.readChunk(lcaBytes, 0, 0);
+        assertNotNull(fullMap);
+        assertEquals("minecraft:full", fullMap.root.get("Status"));
+        assertEquals("minecraft:full", Nbt.readRootCompound(LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, 0)).get("Status"));
+        assertNotNull(LcaRegionReader.readColumnProbe(lcaBytes, 0, 0, -64, 319));
+        assertNotNull(LcaRegionReader.readChunkView(lcaBytes, 0, 0));
+        assertNotEquals(Verdict.UNKNOWN, AnvilPrefilter.probeSyncDetailed(worldDir, "", 0, 0, Set.of()).verdict());
 
-            for (int cx : new int[] {2, 4}) {
-                String expectedStatus = (cx == 2) ? "minecraft:terrain" : "minecraft:structure_starts";
-                AnvilReader.ChunkEntry protoMap = LcaRegionReader.INSTANCE.readChunk(lcaBytes, cx, 0);
-                assertNotNull(protoMap);
-                assertEquals(expectedStatus, protoMap.root.get("Status"));
-                LinkedHashMap<String, Object> protoDirect =
-                        Nbt.readRootCompound(LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, cx, 0));
-                assertEquals(expectedStatus, protoDirect.get("Status"));
-                assertTrue(AnvilReader.isIncompleteChunk(protoMap.root));
-                assertTrue(AnvilReader.isIncompleteChunk(protoDirect));
-                assertNull(LcaRegionReader.readColumnProbe(lcaBytes, cx, 0, -64, 319));
-                assertNull(LcaRegionReader.readTerrainProbe(lcaBytes, lcaBytes.length, cx, 0, -64, 319));
-                assertNull(LcaRegionReader.readChunkView(lcaBytes, cx, 0));
-                assertEquals(Verdict.UNKNOWN, AnvilPrefilter.probeSyncDetailed(worldDir, "", cx, 0, Set.of()).verdict());
-            }
+        for (int cx : new int[] {2, 4}) {
+            String expectedStatus = (cx == 2) ? "minecraft:terrain" : "minecraft:structure_starts";
+            AnvilReader.ChunkEntry protoMap = LcaRegionReader.INSTANCE.readChunk(lcaBytes, cx, 0);
+            assertNotNull(protoMap);
+            assertEquals(expectedStatus, protoMap.root.get("Status"));
+            LinkedHashMap<String, Object> protoDirect =
+                    Nbt.readRootCompound(LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, cx, 0));
+            assertEquals(expectedStatus, protoDirect.get("Status"));
+            assertTrue(AnvilReader.isIncompleteChunk(protoMap.root));
+            assertTrue(AnvilReader.isIncompleteChunk(protoDirect));
+            assertNull(LcaRegionReader.readColumnProbe(lcaBytes, cx, 0, -64, 319));
+            assertNull(LcaRegionReader.readTerrainProbe(lcaBytes, lcaBytes.length, cx, 0, -64, 319));
+            assertNull(LcaRegionReader.readChunkView(lcaBytes, cx, 0));
+            assertEquals(Verdict.UNKNOWN, AnvilPrefilter.probeSyncDetailed(worldDir, "", cx, 0, Set.of()).verdict());
         }
 
         // Verify 0xFD custom/future Status round-trip across LcaLiveArchive (including shared Heightmaps promotion) and LcaStreamingNbtEncoder
@@ -331,7 +327,7 @@ class AnvilFixtureParityTest {
         customProto.put("zPos", 0);
         customProto.put("Status", "modded:custom_proto_stage");
 
-        LcaRegionWriter.LcaLiveArchive live = LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 5023, false);
+        LcaRegionWriter.LcaLiveArchive live = LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 5023);
         live.saveChunkInitial(3, 0, customProto);
         byte[] customBytes = live.toByteArray();
         assertEquals("modded:custom_proto_stage", LcaRegionReader.INSTANCE.readChunk(customBytes, 3, 0).root.get("Status"));
@@ -352,7 +348,7 @@ class AnvilFixtureParityTest {
 
         Path streamDir = Files.createDirectories(tempDir.resolve("streaming_world"));
         try (LcaRegionFileStorage.LcaWorldStorageSession ws =
-                new LcaRegionFileStorage.LcaWorldStorageSession(streamDir, -4, 24, 5023, 0, true)) {
+                new LcaRegionFileStorage.LcaWorldStorageSession(streamDir, -4, 24, 5023, true)) {
             byte[] terrainRawNbt = Nbt.writeNamedRoot("", terrainSrc.root);
             ws.voxelStorage().writeChunkNbtBytes(2, 0, terrainRawNbt);
             assertEquals("minecraft:terrain",

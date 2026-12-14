@@ -510,7 +510,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
             long lcaCurrT0 = System.nanoTime();
             long lcaCurrWrites;
             try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.createEmptyLiveArchive(
-                    lcaCurrentFile, 0, 0, -4, 24, 3953, true)) {
+                    lcaCurrentFile, 0, 0, -4, 24, 3953)) {
                 for (ChunkSample c : allChunks) {
                     archive.saveChunkNbtBytes(c.rx, c.rz, c.rawNbt);
                 }
@@ -527,7 +527,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
             long lcaBufT0 = System.nanoTime();
             long lcaBufWrites;
             try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.createEmptyLiveArchive(
-                    lcaBufferedFile, 0, 0, -4, 24, 3953, true)) {
+                    lcaBufferedFile, 0, 0, -4, 24, 3953)) {
                 archive.configureBufferedWriteBack(true, 1024, 16 * 1024 * 1024);
                 for (ChunkSample c : allChunks) {
                     archive.saveChunkNbtBytes(c.rx, c.rz, c.rawNbt);
@@ -545,7 +545,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
             List<ChunkSample> churnHot = allChunks.subList(0, churnUnique);
             long unbufChurnT0 = System.nanoTime();
             long unbufChurnWrites;
-            try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.openLiveArchive(lcaCurrentFile, 1)) {
+            try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.openLiveArchive(lcaCurrentFile)) {
                 long before = archive.diskChannelWriteCount();
                 for (int round = 0; round < 4; round++) {
                     for (ChunkSample c : churnHot) {
@@ -560,7 +560,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
             long bufChurnT0 = System.nanoTime();
             long bufChurnWrites;
             long bufCoalesced;
-            try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.openLiveArchive(lcaBufferedFile, 1)) {
+            try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.openLiveArchive(lcaBufferedFile)) {
                 archive.configureBufferedWriteBack(true, 256, 4 * 1024 * 1024);
                 long before = archive.diskChannelWriteCount();
                 for (int round = 0; round < 4; round++) {
@@ -588,7 +588,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
             // Unbuffered .lca positional read (headerOnlyChannelMode=true, read-ahead disabled)
             LcaRegionReader.invalidateFileCache(lcaCurrentFile);
             long lcaPosT0 = System.nanoTime();
-            try (LcaRegionWriter.LcaLiveArchive live = LcaRegionWriter.openLiveArchive(lcaCurrentFile, 1)) {
+            try (LcaRegionWriter.LcaLiveArchive live = LcaRegionWriter.openLiveArchive(lcaCurrentFile)) {
                 for (ChunkSample c : coldReadSubset) {
                     byte[] nbt = live.readChunkNbtBytes(c.rx, c.rz);
                     assertNotNull(nbt);
@@ -600,7 +600,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
             LcaRegionReader.invalidateFileCache(lcaBufferedFile);
             long lcaSeqT0 = System.nanoTime();
             long readAheadPromotions;
-            try (LcaRegionWriter.LcaLiveArchive live = LcaRegionWriter.openLiveArchive(lcaBufferedFile, 1)) {
+            try (LcaRegionWriter.LcaLiveArchive live = LcaRegionWriter.openLiveArchive(lcaBufferedFile)) {
                 live.configureSequentialReadAhead(true, 4, 16 * 1024 * 1024);
                 for (ChunkSample c : coldReadSubset) {
                     byte[] nbt = live.readChunkNbtBytes(c.rx, c.rz);
@@ -814,7 +814,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
         // PART A: Byte-level on-disk proof of Fresh-Slab CoW + Pointer Move
         // =========================================================================
         try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.createEmptyLiveArchive(
-                cowLcaFile, 0, 0, -4, 24, 3953, true)) {
+                cowLcaFile, 0, 0, -4, 24, 3953)) {
             archive.configureBufferedWriteBack(true, 1024, 16 * 1024 * 1024);
             for (ChunkSample c : allChunks) {
                 archive.saveChunkNbtBytes(c.rx, c.rz, c.rawNbt);
@@ -846,7 +846,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
         // Overwrite those 8 chunks 4 times (32 saves) in buffered mode, then flush once
         long flushWrites;
         long coalesced;
-        try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.openLiveArchive(cowLcaFile, 1)) {
+        try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.openLiveArchive(cowLcaFile)) {
             archive.configureBufferedWriteBack(true, 64, 512 * 1024);
             long beforeWrites = archive.diskChannelWriteCount();
             for (int round = 0; round < 4; round++) {
@@ -919,7 +919,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
 
         s0 = ProcIoSnapshot.read();
         try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.createEmptyLiveArchive(
-                lcaUnbufFile, 0, 0, -4, 24, 3953, true)) {
+                lcaUnbufFile, 0, 0, -4, 24, 3953)) {
             for (ChunkSample c : allChunks) {
                 a.saveChunkNbtBytes(c.rx, c.rz, c.rawNbt);
             }
@@ -932,7 +932,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
 
         s0 = ProcIoSnapshot.read();
         try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.createEmptyLiveArchive(
-                lcaBufFile, 0, 0, -4, 24, 3953, true)) {
+                lcaBufFile, 0, 0, -4, 24, 3953)) {
             a.configureBufferedWriteBack(true, 64, 512 * 1024);
             for (ChunkSample c : allChunks) {
                 a.saveChunkNbtBytes(c.rx, c.rz, c.rawNbt);
@@ -958,7 +958,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
         ProcIoSnapshot sparseBLinear = ProcIoSnapshot.read().deltaFrom(s0);
 
         s0 = ProcIoSnapshot.read();
-        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaUnbufFile, 1)) {
+        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaUnbufFile)) {
             for (ChunkSample c : sparse8) {
                 a.saveChunkNbtBytes(c.rx, c.rz, c.rawNbt);
             }
@@ -970,7 +970,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
         ProcIoSnapshot sparseLcaUnbuf = ProcIoSnapshot.read().deltaFrom(s0);
 
         s0 = ProcIoSnapshot.read();
-        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaBufFile, 1)) {
+        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaBufFile)) {
             a.configureBufferedWriteBack(true, 64, 512 * 1024);
             for (ChunkSample c : sparse8) {
                 a.saveChunkNbtBytes(c.rx, c.rz, c.rawNbt);
@@ -994,7 +994,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
         ProcIoSnapshot churn32BLinear = ProcIoSnapshot.read().deltaFrom(s0);
 
         s0 = ProcIoSnapshot.read();
-        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaUnbufFile, 1)) {
+        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaUnbufFile)) {
             for (int round = 0; round < 4; round++) {
                 for (ChunkSample c : churn32) {
                     a.saveChunkNbtBytes(c.rx, c.rz, c.rawNbt);
@@ -1009,7 +1009,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
 
         s0 = ProcIoSnapshot.read();
         long churn32Coalesced;
-        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaBufFile, 1)) {
+        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaBufFile)) {
             a.configureBufferedWriteBack(true, 64, 512 * 1024);
             for (int round = 0; round < 4; round++) {
                 for (ChunkSample c : churn32) {
@@ -1032,7 +1032,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
         ProcIoSnapshot churn64Mca = ProcIoSnapshot.read().deltaFrom(s0);
 
         s0 = ProcIoSnapshot.read();
-        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaUnbufFile, 1)) {
+        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaUnbufFile)) {
             for (int round = 0; round < 4; round++) {
                 for (ChunkSample c : churn64) {
                     a.saveChunkNbtBytes(c.rx, c.rz, c.rawNbt);
@@ -1046,7 +1046,7 @@ class HddBufferedLinearVsMcaBenchmarkTest {
         ProcIoSnapshot churn64LcaUnbuf = ProcIoSnapshot.read().deltaFrom(s0);
 
         s0 = ProcIoSnapshot.read();
-        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaBufFile, 1)) {
+        try (LcaRegionWriter.LcaLiveArchive a = LcaRegionWriter.openLiveArchive(lcaBufFile)) {
             a.configureBufferedWriteBack(true, 64, 512 * 1024);
             for (int round = 0; round < 4; round++) {
                 for (ChunkSample c : churn64) {

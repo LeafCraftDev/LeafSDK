@@ -28,7 +28,7 @@ class LcaNativeCodecSpiTest {
         long[] storageRaw = buildSampleSimpleBitStorage(4, palette.length);
 
         LcaNativeCodecSpi.setTestOverride(null);
-        byte[] baseline = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, 4, storageRaw);
+        byte[] baseline = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, 4, storageRaw);
         assertNotNull(baseline);
 
         AtomicInteger encodeCalls = new AtomicInteger();
@@ -56,12 +56,12 @@ class LcaNativeCodecSpiTest {
             }
         });
 
-        byte[] encoded = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, 4, storageRaw);
+        byte[] encoded = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, 4, storageRaw);
         assertEquals(1, encodeCalls.get());
         assertArrayEquals(baseline, encoded);
 
         int[] palMap = {0, 1, 2, 3, 4};
-        LcaModeABlockSection section = LcaModeABlockSection.tryExtractFromChunkFrame(
+        LcaBlockSection section = LcaBlockSection.tryExtractFromChunkFrame(
                 encoded, 0, encoded.length, palMap);
         assertNotNull(section);
 
@@ -99,7 +99,7 @@ class LcaNativeCodecSpiTest {
             }
         });
 
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, 4, storageRaw));
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, 4, storageRaw));
     }
 
     @Test
@@ -107,10 +107,10 @@ class LcaNativeCodecSpiTest {
         int[] palette = {0, 1, 2, 3};
         long[] storageRaw = buildSampleSimpleBitStorage(4, palette.length);
 
-        byte[] baseline = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, 4, storageRaw);
+        byte[] baseline = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, 4, storageRaw);
         assertNotNull(baseline);
         int[] palMap = {0, 1, 2, 3};
-        LcaModeABlockSection section = LcaModeABlockSection.tryExtractFromChunkFrame(
+        LcaBlockSection section = LcaBlockSection.tryExtractFromChunkFrame(
                 baseline, 0, baseline.length, palMap);
         assertNotNull(section);
 
@@ -154,7 +154,7 @@ class LcaNativeCodecSpiTest {
         for (int i = 0; i < 40; i++) {
             sparse[1024 + i * 7] = 50;
         }
-        LcaModeABlockSection section = LcaModeABlockSection.encodeFromRuntimeVoxels(sparse);
+        LcaBlockSection section = LcaBlockSection.encodeFromRuntimeVoxels(sparse);
         assertNotNull(section);
 
         LcaNativeCodecSpi.setTestOverride(null);

@@ -91,83 +91,80 @@ class LcaRegionCodecTest {
         assertEquals(LcaRegionReader.INSTANCE, RegionFormatRegistry.getReader(".lca"));
     }
 
-    @ParameterizedTest(name = "real fixture {0} (DataVersion={1}) Mode A & Mode B 100% voxel/biome/probe parity")
+    @ParameterizedTest(name = "real fixture {0} (DataVersion={1}) 100% voxel/biome/probe parity")
     @MethodSource("realFixtures")
-    @DisplayName("REQ-RTP-S-005: Real .mca fixtures transcoded to .lca Mode A & Mode B match AnvilReader across all voxels")
+    @DisplayName("REQ-RTP-S-005: Real .mca fixtures transcoded to .lca match AnvilReader across all voxels")
     void realMcaTranscodeFullParity(String dirName, int expectedDv) throws IOException {
         byte[] mcaBytes = loadFixture("/anvil/real/" + dirName + "/r.0.0.mca");
-        for (boolean modeB : new boolean[] {false, true}) {
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
+        assertTrue(LcaRegionReader.INSTANCE.isChunkGenerated(lcaBytes, 0, 0));
+        assertFalse(LcaRegionReader.INSTANCE.isChunkGenerated(lcaBytes, 1, 0));
+        assertFalse(LcaRegionReader.INSTANCE.isChunkGenerated(lcaBytes, 31, 31));
+        assertNull(LcaRegionReader.INSTANCE.readChunk(lcaBytes, 1, 0));
+        assertEquals(1, LcaRegionReader.readGenerationToken(lcaBytes, 0, 0));
+        assertEquals(-1, LcaRegionReader.readGenerationToken(lcaBytes, 1, 0));
 
-            byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, modeB);
-            assertTrue(LcaRegionReader.INSTANCE.isChunkGenerated(lcaBytes, 0, 0));
-            assertFalse(LcaRegionReader.INSTANCE.isChunkGenerated(lcaBytes, 1, 0));
-            assertFalse(LcaRegionReader.INSTANCE.isChunkGenerated(lcaBytes, 31, 31));
-            assertNull(LcaRegionReader.INSTANCE.readChunk(lcaBytes, 1, 0));
-            assertEquals(1, LcaRegionReader.readGenerationToken(lcaBytes, 0, 0));
-            assertEquals(-1, LcaRegionReader.readGenerationToken(lcaBytes, 1, 0));
+        AnvilReader.ChunkEntry mcaEntry = AnvilReader.readChunkEntry(mcaBytes, 0, 0);
+        AnvilReader.ChunkEntry lcaEntry = LcaRegionReader.INSTANCE.readChunk(lcaBytes, 0, 0);
+        assertNotNull(mcaEntry);
+        assertNotNull(lcaEntry);
 
-            AnvilReader.ChunkEntry mcaEntry = AnvilReader.readChunkEntry(mcaBytes, 0, 0);
-            AnvilReader.ChunkEntry lcaEntry = LcaRegionReader.INSTANCE.readChunk(lcaBytes, 0, 0);
-            assertNotNull(mcaEntry);
-            assertNotNull(lcaEntry);
+        assertEquals(expectedDv, AnvilReader.getDataVersion(lcaEntry.root));
+        assertEquals(AnvilReader.getDataVersion(mcaEntry.root), AnvilReader.getDataVersion(lcaEntry.root));
+        assertEquals(mcaEntry.root.get("xPos"), lcaEntry.root.get("xPos"));
+        assertEquals(mcaEntry.root.get("zPos"), lcaEntry.root.get("zPos"));
 
-            assertEquals(expectedDv, AnvilReader.getDataVersion(lcaEntry.root));
-            assertEquals(AnvilReader.getDataVersion(mcaEntry.root), AnvilReader.getDataVersion(lcaEntry.root));
-            assertEquals(mcaEntry.root.get("xPos"), lcaEntry.root.get("xPos"));
-            assertEquals(mcaEntry.root.get("zPos"), lcaEntry.root.get("zPos"));
+        Nbt.NbtList mcaSections = AnvilReader.getSections(mcaEntry.root);
+        Nbt.NbtList lcaSections = AnvilReader.getSections(lcaEntry.root);
+        assertEquals(mcaSections.items.size(), lcaSections.items.size(), "NBT sections list count parity");
 
-            Nbt.NbtList mcaSections = AnvilReader.getSections(mcaEntry.root);
-            Nbt.NbtList lcaSections = AnvilReader.getSections(lcaEntry.root);
-            assertEquals(mcaSections.items.size(), lcaSections.items.size(), "NBT sections list count parity");
+        // Compare both NBT-derived AnvilChunkView and direct zero-NBT LcaRegionReader.readChunkView
+        AnvilChunkView mcaView = AnvilReader.toView(mcaEntry.root);
+        AnvilChunkView lcaNbtView = AnvilReader.toView(lcaEntry.root);
+        AnvilChunkView lcaDirectView = LcaRegionReader.readChunkView(lcaBytes, 0, 0);
 
-            // Compare both NBT-derived AnvilChunkView and direct zero-NBT LcaRegionReader.readChunkView
-            AnvilChunkView mcaView = AnvilReader.toView(mcaEntry.root);
-            AnvilChunkView lcaNbtView = AnvilReader.toView(lcaEntry.root);
-            AnvilChunkView lcaDirectView = LcaRegionReader.readChunkView(lcaBytes, 0, 0);
+        assertNotNull(lcaDirectView);
+        assertEquals(mcaView.minHeight(), lcaNbtView.minHeight());
+        assertEquals(mcaView.minHeight(), lcaDirectView.minHeight());
+        assertEquals(mcaView.sections().size(), lcaNbtView.sections().size());
+        assertEquals(mcaView.sections().size(), lcaDirectView.sections().size());
+        assertEquals(mcaView.getBiomesPresent(), lcaNbtView.getBiomesPresent());
+        assertEquals(mcaView.getBiomesPresent(), lcaDirectView.getBiomesPresent());
 
-            assertNotNull(lcaDirectView);
-            assertEquals(mcaView.minHeight(), lcaNbtView.minHeight());
-            assertEquals(mcaView.minHeight(), lcaDirectView.minHeight());
-            assertEquals(mcaView.sections().size(), lcaNbtView.sections().size());
-            assertEquals(mcaView.sections().size(), lcaDirectView.sections().size());
-            assertEquals(mcaView.getBiomesPresent(), lcaNbtView.getBiomesPresent());
-            assertEquals(mcaView.getBiomesPresent(), lcaDirectView.getBiomesPresent());
-
-            // Verify every single (x, y, z) voxel across all sections + single-section partial reader
-            for (PaletteSection mcaSec : mcaView.sections()) {
-                int sy = mcaSec.sectionY();
-                PaletteSection partialSec = LcaRegionReader.readSection(lcaBytes, lcaBytes.length, 0, 0, sy);
-                assertNotNull(partialSec, "Partial section read must not be null for sy=" + sy);
-                for (int ly = 0; ly < 16; ly++) {
-                    int worldY = (sy << 4) + ly;
-                    for (int lz = 0; lz < 16; lz++) {
-                        for (int lx = 0; lx < 16; lx++) {
-                            String expectedBlock = mcaSec.blockIdAt(lx, ly, lz);
-                            assertEquals(expectedBlock, partialSec.blockIdAt(lx, ly, lz),
-                                    "Partial section mismatch at (" + lx + "," + worldY + "," + lz + ")");
-                            assertEquals(expectedBlock, lcaDirectView.blockIdAt(lx, worldY, lz),
-                                    "Direct ChunkView mismatch at (" + lx + "," + worldY + "," + lz + ")");
-                            assertEquals(expectedBlock, lcaNbtView.blockIdAt(lx, worldY, lz),
-                                    "NBT ChunkView mismatch at (" + lx + "," + worldY + "," + lz + ")");
-                        }
+        // Verify every single (x, y, z) voxel across all sections + single-section partial reader
+        for (PaletteSection mcaSec : mcaView.sections()) {
+            int sy = mcaSec.sectionY();
+            PaletteSection partialSec = LcaRegionReader.readSection(lcaBytes, lcaBytes.length, 0, 0, sy);
+            assertNotNull(partialSec, "Partial section read must not be null for sy=" + sy);
+            for (int ly = 0; ly < 16; ly++) {
+                int worldY = (sy << 4) + ly;
+                for (int lz = 0; lz < 16; lz++) {
+                    for (int lx = 0; lx < 16; lx++) {
+                        String expectedBlock = mcaSec.blockIdAt(lx, ly, lz);
+                        assertEquals(expectedBlock, partialSec.blockIdAt(lx, ly, lz),
+                                "Partial section mismatch at (" + lx + "," + worldY + "," + lz + ")");
+                        assertEquals(expectedBlock, lcaDirectView.blockIdAt(lx, worldY, lz),
+                                "Direct ChunkView mismatch at (" + lx + "," + worldY + "," + lz + ")");
+                        assertEquals(expectedBlock, lcaNbtView.blockIdAt(lx, worldY, lz),
+                                "NBT ChunkView mismatch at (" + lx + "," + worldY + "," + lz + ")");
                     }
                 }
             }
+        }
 
-            // Verify ColumnProbe and TerrainProbe parity
-            ColumnProbe mcaProbe = AnvilReader.readColumnProbe(mcaBytes, 0, 0, -64, 319);
-            ColumnProbe lcaProbe = LcaRegionReader.readColumnProbe(lcaBytes, 0, 0, -64, 319);
-            ColumnProbe lcaTerrain = LcaRegionReader.readTerrainProbe(lcaBytes, lcaBytes.length, 0, 0, 20, 120);
-            assertNotNull(mcaProbe);
-            assertNotNull(lcaProbe);
-            assertNotNull(lcaTerrain);
-            assertEquals(mcaProbe.heightmapTopY(), lcaProbe.heightmapTopY());
-            for (int y = -64; y <= 319; y++) {
-                assertEquals(mcaProbe.blockAt(y), lcaProbe.blockAt(y), "ColumnProbe blockAt mismatch at y=" + y);
-                assertEquals(mcaProbe.biomeAt(y), lcaProbe.biomeAt(y), "ColumnProbe biomeAt mismatch at y=" + y);
-                if (y >= 20 && y <= 120) {
-                    assertEquals(mcaProbe.blockAt(y), lcaTerrain.blockAt(y), "TerrainProbe blockAt mismatch at y=" + y);
-                }
+        // Verify ColumnProbe and TerrainProbe parity
+        ColumnProbe mcaProbe = AnvilReader.readColumnProbe(mcaBytes, 0, 0, -64, 319);
+        ColumnProbe lcaProbe = LcaRegionReader.readColumnProbe(lcaBytes, 0, 0, -64, 319);
+        ColumnProbe lcaTerrain = LcaRegionReader.readTerrainProbe(lcaBytes, lcaBytes.length, 0, 0, 20, 120);
+        assertNotNull(mcaProbe);
+        assertNotNull(lcaProbe);
+        assertNotNull(lcaTerrain);
+        assertEquals(mcaProbe.heightmapTopY(), lcaProbe.heightmapTopY());
+        for (int y = -64; y <= 319; y++) {
+            assertEquals(mcaProbe.blockAt(y), lcaProbe.blockAt(y), "ColumnProbe blockAt mismatch at y=" + y);
+            assertEquals(mcaProbe.biomeAt(y), lcaProbe.biomeAt(y), "ColumnProbe biomeAt mismatch at y=" + y);
+            if (y >= 20 && y <= 120) {
+                assertEquals(mcaProbe.blockAt(y), lcaTerrain.blockAt(y), "TerrainProbe blockAt mismatch at y=" + y);
             }
         }
     }
@@ -176,7 +173,7 @@ class LcaRegionCodecTest {
     @DisplayName("anvil-api-ADR-003 Section 3.1: Dynamically shape-able chained dictionary links overflow segments via nextSegmentLinkTrailer")
     void dynamicallyChainedDictionaryOverflowAndReopen() throws IOException {
         LcaRegionWriter.LcaLiveArchive archive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 256);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 256);
 
         List<String> customStates = new ArrayList<>();
         for (int i = 0; i < 45; i++) {
@@ -230,7 +227,7 @@ class LcaRegionCodecTest {
     @DisplayName("anvil-api-ADR-003 Section 4.1: Inline uniform section skyLight2 4-state contract & globalDictId >= 8192 overflow fallback")
     void inlineUniformSkyLightStatesAndDictId8192OverflowFallback() throws IOException {
         LcaRegionWriter.LcaLiveArchive archive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 4096);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 4096);
 
         // Register 8,200 unique block states to cross the 13-bit (8192) inline uniform threshold
         String highDictBlock = "minecraft:high_dict_block_8195";
@@ -299,7 +296,7 @@ class LcaRegionCodecTest {
     @DisplayName("REQ-RTP-S-004: CBIT tripwires T1..T7 reject corrupted .lca headers, pointers, and section payloads")
     void cbitTripwiresRejectCorruptInputs() throws IOException {
         byte[] mcaBytes = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
-        byte[] validLca = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, false);
+        byte[] validLca = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
         LcaRegionReader reader = LcaRegionReader.INSTANCE;
         assertEquals(0x0003, LcaRegionReader.LCA_FORMAT_VERSION);
         assertEquals(0x0003, LcaSectionCodec.readUint16BE(validLca, 0x08));
@@ -334,7 +331,7 @@ class LcaRegionCodecTest {
 
         // T3: Out-of-bounds chunk slab pointer
         byte[] badPtr = Arrays.copyOf(validLca, validLca.length);
-        long hugePtr = LcaRegionWriter.packChunkPointer64(999_999L, false, 1024, 1);
+        long hugePtr = LcaRegionWriter.packChunkPointer64(999_999L, 1024, 1);
         ByteBuffer.wrap(badPtr).putLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET, hugePtr);
         assertThrows(CorruptRegionEntryException.class, () -> reader.readChunk(badPtr, 0, 0));
         assertFalse(reader.isChunkGenerated(badPtr, 0, 0));
@@ -359,7 +356,7 @@ class LcaRegionCodecTest {
         assertNotNull(origin);
 
         LcaRegionWriter.LcaLiveArchive archive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 4096);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 4096);
         LinkedHashMap<String, Object> c00 = new LinkedHashMap<>(origin.root);
         c00.put("xPos", 0);
         c00.put("zPos", 0);
@@ -464,10 +461,10 @@ class LcaRegionCodecTest {
     }
 
     @Test
-    @DisplayName("anvil-api-ADR-003 Sections 4-5: FlatBitPack ceiling, TAG_BITMAP, TAG_DELTA_ARRAY escape, light modes, curves, Mode B readSection, and slab coalescing")
+    @DisplayName("anvil-api-ADR-003 Sections 4-5: FlatBitPack ceiling, TAG_BITMAP, TAG_DELTA_ARRAY escape, light modes, curves, readSection, and slab coalescing")
     void exhaustiveBranchAndContainerModeCoverage() throws IOException {
         LcaRegionWriter.LcaLiveArchive archive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 4096);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 4096);
 
         // 1. Section Y=-4: High-entropy 2-state checkerboard (> 256 runs -> TAG_BITMAP + FlatBitPack ceiling!)
         LinkedHashMap<String, Object> secChecker = new LinkedHashMap<>();
@@ -658,22 +655,22 @@ class LcaRegionCodecTest {
         assertEquals("minecraft:emerald_ore", view.blockIdAt(0, -48, 0));
         assertEquals("custommod:kelp_column", view.blockIdAt(2, -32 + 7, 2));
 
-        // Also test Mode B readSection for both uniform and non-uniform sections + incomplete proto-chunk probe
+        // Also test readSection for both uniform and non-uniform sections + incomplete proto-chunk probe
         {
-            LcaRegionWriter.LcaLiveArchive modeB =
-                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, true, 1024);
+            LcaRegionWriter.LcaLiveArchive protoArchive =
+                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 1024);
             LinkedHashMap<String, Object> protoRoot = new LinkedHashMap<>(root);
             protoRoot.put("Status", "minecraft:noise");
-            modeB.saveChunkInitial(1, 1, root);
-            modeB.saveChunkInitial(2, 2, protoRoot);
-            byte[] modeBBytes = modeB.toByteArray();
+            protoArchive.saveChunkInitial(1, 1, root);
+            protoArchive.saveChunkInitial(2, 2, protoRoot);
+            byte[] protoBytes = protoArchive.toByteArray();
 
-            PaletteSection secModeB = LcaRegionReader.readSection(modeBBytes, modeBBytes.length, 1, 1, -4);
-            assertNotNull(secModeB);
-            assertNull(LcaRegionReader.readSection(modeBBytes, modeBBytes.length, 1, 1, 10));
-            assertNull(LcaRegionReader.readSection(modeBBytes, modeBBytes.length, 1, 1, 99));
-            assertNull(LcaRegionReader.readColumnProbe(modeBBytes, 2, 2, -64, 319));
-            assertNull(LcaRegionReader.readTerrainProbe(modeBBytes, modeBBytes.length, 2, 2, -64, 319));
+            PaletteSection secRead = LcaRegionReader.readSection(protoBytes, protoBytes.length, 1, 1, -4);
+            assertNotNull(secRead);
+            assertNull(LcaRegionReader.readSection(protoBytes, protoBytes.length, 1, 1, 10));
+            assertNull(LcaRegionReader.readSection(protoBytes, protoBytes.length, 1, 1, 99));
+            assertNull(LcaRegionReader.readColumnProbe(protoBytes, 2, 2, -64, 319));
+            assertNull(LcaRegionReader.readTerrainProbe(protoBytes, protoBytes.length, 2, 2, -64, 319));
         }
 
         // Verify coordinate and window argument guards
@@ -702,7 +699,7 @@ class LcaRegionCodecTest {
         assertNotNull(origin);
 
         LcaRegionWriter.LcaLiveArchive archive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 4096);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 4096);
         for (int i = 0; i < 64; i++) {
             int rx = i & 7;
             int rz = (i >>> 3) & 7;
@@ -871,29 +868,23 @@ class LcaRegionCodecTest {
             throws Exception {
         byte[] benchMca = buildMcaFromRoots(coords, chunkRoots);
         byte[] benchLinear = buildLinearFromRoots(coords, chunkRoots);
-        LcaRegionWriter.LcaLiveArchive lcaModeAArchive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, AnvilReader.getDataVersion(chunkRoots.get(0)), false);
-        LcaRegionWriter.LcaLiveArchive lcaModeBArchive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, AnvilReader.getDataVersion(chunkRoots.get(0)), true);
+        LcaRegionWriter.LcaLiveArchive lcaArchive =
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, AnvilReader.getDataVersion(chunkRoots.get(0)));
         for (int i = 0; i < coords.size(); i++) {
             int[] c = coords.get(i);
-            lcaModeAArchive.saveChunkInitial(c[0], c[1], chunkRoots.get(i));
-            lcaModeBArchive.saveChunkInitial(c[0], c[1], chunkRoots.get(i));
+            lcaArchive.saveChunkInitial(c[0], c[1], chunkRoots.get(i));
         }
-        byte[] benchLcaA = lcaModeAArchive.toByteArray();
-        byte[] benchLcaB = lcaModeBArchive.toByteArray();
+        byte[] benchLca = lcaArchive.toByteArray();
 
         for (int i = 0; i < Math.min(8, coords.size()); i++) {
             int rx = coords.get(i)[0];
             int rz = coords.get(i)[1];
             AnvilChunkView vMca = AnvilReader.readChunkView(benchMca, rx, rz);
             AnvilChunkView vLin = AnvilReader.toView(LinearRegionReader.INSTANCE.readChunk(benchLinear, rx, rz).root);
-            AnvilChunkView vLcaA = LcaRegionReader.readChunkView(benchLcaA, rx, rz);
-            AnvilChunkView vLcaB = LcaRegionReader.readChunkView(benchLcaB, rx, rz);
+            AnvilChunkView vLca = LcaRegionReader.readChunkView(benchLca, rx, rz);
             for (int y = -64; y < 200; y += 16) {
                 assertEquals(vMca.blockIdAt(8, y, 8), vLin.blockIdAt(8, y, 8));
-                assertEquals(vMca.blockIdAt(8, y, 8), vLcaA.blockIdAt(8, y, 8));
-                assertEquals(vMca.blockIdAt(8, y, 8), vLcaB.blockIdAt(8, y, 8));
+                assertEquals(vMca.blockIdAt(8, y, 8), vLca.blockIdAt(8, y, 8));
             }
         }
 
@@ -904,12 +895,11 @@ class LcaRegionCodecTest {
             int[] c = coords.get(idx);
             sink += AnvilReader.readChunkView(benchMca, c[0], c[1]).sections().size();
             sink += AnvilReader.toView(LinearRegionReader.INSTANCE.readChunk(benchLinear, c[0], c[1]).root).sections().size();
-            sink += LcaRegionReader.readChunkView(benchLcaA, c[0], c[1]).sections().size();
-            sink += LcaRegionReader.readChunkView(benchLcaB, c[0], c[1]).sections().size();
-            sink += LcaRegionReader.readColumnProbe(benchLcaA, c[0], c[1], 48, 112).sections().size();
-            sink += LcaRegionReader.readSection(benchLcaA, benchLcaA.length, c[0], c[1], -4).palette().size();
-            sink += LcaRegionReader.readSection(benchLcaA, benchLcaA.length, c[0], c[1], 4).palette().size();
-            sink += lcaModeAArchive.saveChunkCoW(c[0], c[1], chunkRoots.get(idx));
+            sink += LcaRegionReader.readChunkView(benchLca, c[0], c[1]).sections().size();
+            sink += LcaRegionReader.readColumnProbe(benchLca, c[0], c[1], 48, 112).sections().size();
+            sink += LcaRegionReader.readSection(benchLca, benchLca.length, c[0], c[1], -4).palette().size();
+            sink += LcaRegionReader.readSection(benchLca, benchLca.length, c[0], c[1], 4).palette().size();
+            sink += lcaArchive.saveChunkCoW(c[0], c[1], chunkRoots.get(idx));
             if ((i & 7) == 0) {
                 byte[] warmNbt = Nbt.writeNamedRoot("", chunkRoots.get(idx));
                 ByteArrayOutputStream warmComp = new ByteArrayOutputStream(4096);
@@ -972,25 +962,12 @@ class LcaRegionCodecTest {
             for (int i = 0; i < batchRandomIters; i++) {
                 int[] c = coords.get(randomOrder[base + i]);
                 LcaRegionReader.INSTANCE.invalidateFastDictCache();
-                sink += LcaRegionReader.readChunkView(benchLcaA, c[0], c[1]).sections().size();
+                sink += LcaRegionReader.readChunkView(benchLca, c[0], c[1]).sections().size();
             }
             batchNs[b] = benchClockNs() - start;
         }
         Arrays.sort(batchNs);
-        double lcaModeAColdRandomUs = (batchNs[batches / 2] / 1000.0) / batchRandomIters;
-
-        for (int b = 0; b < batches; b++) {
-            long start = benchClockNs();
-            int base = b * batchRandomIters;
-            for (int i = 0; i < batchRandomIters; i++) {
-                int[] c = coords.get(randomOrder[base + i]);
-                LcaRegionReader.INSTANCE.invalidateFastDictCache();
-                sink += LcaRegionReader.readChunkView(benchLcaB, c[0], c[1]).sections().size();
-            }
-            batchNs[b] = benchClockNs() - start;
-        }
-        Arrays.sort(batchNs);
-        double lcaModeBColdRandomUs = (batchNs[batches / 2] / 1000.0) / batchRandomIters;
+        double lcaColdRandomUs = (batchNs[batches / 2] / 1000.0) / batchRandomIters;
 
         for (int b = 0; b < batches; b++) {
             long start = benchClockNs();
@@ -1009,24 +986,12 @@ class LcaRegionCodecTest {
             int base = b * batchRandomIters;
             for (int i = 0; i < batchRandomIters; i++) {
                 int[] c = coords.get(randomOrder[base + i]);
-                sink += LcaRegionReader.readChunkView(benchLcaA, c[0], c[1]).sections().size();
+                sink += LcaRegionReader.readChunkView(benchLca, c[0], c[1]).sections().size();
             }
             batchNs[b] = benchClockNs() - start;
         }
         Arrays.sort(batchNs);
-        double lcaModeAFullReadUs = (batchNs[batches / 2] / 1000.0) / batchRandomIters;
-
-        for (int b = 0; b < batches; b++) {
-            long start = benchClockNs();
-            int base = b * batchRandomIters;
-            for (int i = 0; i < batchRandomIters; i++) {
-                int[] c = coords.get(randomOrder[base + i]);
-                sink += LcaRegionReader.readChunkView(benchLcaB, c[0], c[1]).sections().size();
-            }
-            batchNs[b] = benchClockNs() - start;
-        }
-        Arrays.sort(batchNs);
-        double lcaModeBFullReadUs = (batchNs[batches / 2] / 1000.0) / batchRandomIters;
+        double lcaFullReadUs = (batchNs[batches / 2] / 1000.0) / batchRandomIters;
 
         // =========================================================================
         // 2. SEQUENTIAL WHOLE-REGION SWEEP BENCHMARK (Reading ALL N Chunks 0..N-1)
@@ -1035,7 +1000,7 @@ class LcaRegionCodecTest {
         System.gc();
         int seqSweepsPerBatch = 4;
         long[] sweepBatchNs = new long[batches];
-        long[] sweepLcaAColdBatchNs = new long[batches];
+        long[] sweepLcaColdBatchNs = new long[batches];
 
         // 2a. Cold Whole-Region Sequential Sweep -> AnvilChunkView (all 64 chunks)
         for (int b = 0; b < batches; b++) {
@@ -1058,10 +1023,10 @@ class LcaRegionCodecTest {
                 LcaRegionReader.INSTANCE.invalidateFastDictCache();
                 for (int i = 0; i < numChunks; i++) {
                     int[] c = coords.get(i);
-                    sink += LcaRegionReader.readChunkView(benchLcaA, c[0], c[1]).sections().size();
+                    sink += LcaRegionReader.readChunkView(benchLca, c[0], c[1]).sections().size();
                 }
             }
-            sweepLcaAColdBatchNs[b] = benchClockNs() - startLca;
+            sweepLcaColdBatchNs[b] = benchClockNs() - startLca;
 
             long startLin = benchClockNs();
             for (int s = 0; s < seqSweepsPerBatch; s++) {
@@ -1074,11 +1039,11 @@ class LcaRegionCodecTest {
             sweepBatchNs[b] = benchClockNs() - startLin;
         }
         Arrays.sort(sweepBatchNs);
-        Arrays.sort(sweepLcaAColdBatchNs);
+        Arrays.sort(sweepLcaColdBatchNs);
         double seqLinearColdRegionMs = (sweepBatchNs[batches / 2] / 1_000_000.0) / seqSweepsPerBatch;
         double seqLinearColdPerChunkUs = (seqLinearColdRegionMs * 1000.0) / numChunks;
-        double seqLcaAColdRegionMs = (sweepLcaAColdBatchNs[batches / 2] / 1_000_000.0) / seqSweepsPerBatch;
-        double seqLcaAColdPerChunkUs = (seqLcaAColdRegionMs * 1000.0) / numChunks;
+        double seqLcaColdRegionMs = (sweepLcaColdBatchNs[batches / 2] / 1_000_000.0) / seqSweepsPerBatch;
+        double seqLcaColdPerChunkUs = (seqLcaColdRegionMs * 1000.0) / numChunks;
 
         for (int b = 0; b < batches; b++) {
             long start = benchClockNs();
@@ -1099,29 +1064,14 @@ class LcaRegionCodecTest {
             for (int s = 0; s < seqSweepsPerBatch; s++) {
                 for (int i = 0; i < numChunks; i++) {
                     int[] c = coords.get(i);
-                    sink += LcaRegionReader.readChunkView(benchLcaA, c[0], c[1]).sections().size();
+                    sink += LcaRegionReader.readChunkView(benchLca, c[0], c[1]).sections().size();
                 }
             }
             sweepBatchNs[b] = benchClockNs() - start;
         }
         Arrays.sort(sweepBatchNs);
-        double seqLcaAWarmRegionMs = (sweepBatchNs[batches / 2] / 1_000_000.0) / seqSweepsPerBatch;
-        double seqLcaAWarmPerChunkUs = (seqLcaAWarmRegionMs * 1000.0) / numChunks;
-
-        for (int b = 0; b < batches; b++) {
-            long start = benchClockNs();
-            for (int s = 0; s < seqSweepsPerBatch; s++) {
-                LcaRegionReader.INSTANCE.invalidateFastDictCache();
-                for (int i = 0; i < numChunks; i++) {
-                    int[] c = coords.get(i);
-                    sink += LcaRegionReader.readChunkView(benchLcaB, c[0], c[1]).sections().size();
-                }
-            }
-            sweepBatchNs[b] = benchClockNs() - start;
-        }
-        Arrays.sort(sweepBatchNs);
-        double seqLcaBColdRegionMs = (sweepBatchNs[batches / 2] / 1_000_000.0) / seqSweepsPerBatch;
-        double seqLcaBColdPerChunkUs = (seqLcaBColdRegionMs * 1000.0) / numChunks;
+        double seqLcaWarmRegionMs = (sweepBatchNs[batches / 2] / 1_000_000.0) / seqSweepsPerBatch;
+        double seqLcaWarmPerChunkUs = (seqLcaWarmRegionMs * 1000.0) / numChunks;
 
         // 2b. Cold Whole-Region Sequential Terrain Probe Sweep (Y=[48..112], all 64 chunks)
         for (int b = 0; b < batches; b++) {
@@ -1157,13 +1107,13 @@ class LcaRegionCodecTest {
                 LcaRegionReader.INSTANCE.invalidateFastDictCache();
                 for (int i = 0; i < numChunks; i++) {
                     int[] c = coords.get(i);
-                    sink += LcaRegionReader.readTerrainProbe(benchLcaA, benchLcaA.length, c[0], c[1], 48, 112).sections().size();
+                    sink += LcaRegionReader.readTerrainProbe(benchLca, benchLca.length, c[0], c[1], 48, 112).sections().size();
                 }
             }
             sweepBatchNs[b] = benchClockNs() - start;
         }
         Arrays.sort(sweepBatchNs);
-        double seqProbeLcaARegionMs = (sweepBatchNs[batches / 2] / 1_000_000.0) / seqSweepsPerBatch;
+        double seqProbeLcaRegionMs = (sweepBatchNs[batches / 2] / 1_000_000.0) / seqSweepsPerBatch;
 
         // =========================================================================
         // 3. RTP Terrain Window Probe ([48..112]) & Single-Section Partial Read
@@ -1185,7 +1135,7 @@ class LcaRegionCodecTest {
             int base = b * batchRandomIters;
             for (int i = 0; i < batchRandomIters; i++) {
                 int[] c = coords.get(randomOrder[base + i]);
-                sink += LcaRegionReader.readTerrainProbe(benchLcaA, benchLcaA.length, c[0], c[1], 48, 112).sections().size();
+                sink += LcaRegionReader.readTerrainProbe(benchLca, benchLca.length, c[0], c[1], 48, 112).sections().size();
             }
             batchNs[b] = benchClockNs() - start;
         }
@@ -1195,7 +1145,7 @@ class LcaRegionCodecTest {
         long tLcaSecNonUniform = benchClockNs();
         for (int i = 0; i < measureIters; i++) {
             int[] c = coords.get(randomOrder[i]);
-            PaletteSection s = LcaRegionReader.readSection(benchLcaA, benchLcaA.length, c[0], c[1], 4);
+            PaletteSection s = LcaRegionReader.readSection(benchLca, benchLca.length, c[0], c[1], 4);
             if (s != null) sink += s.palette().size();
         }
         double lcaSingleSecNonUniformUs = (benchClockNs() - tLcaSecNonUniform) / 1000.0 / measureIters;
@@ -1203,7 +1153,7 @@ class LcaRegionCodecTest {
         long tLcaSecUniform = benchClockNs();
         for (int i = 0; i < measureIters * 4; i++) {
             int[] c = coords.get(i % coords.size());
-            PaletteSection s = LcaRegionReader.readSection(benchLcaA, benchLcaA.length, c[0], c[1], 18);
+            PaletteSection s = LcaRegionReader.readSection(benchLca, benchLca.length, c[0], c[1], 18);
             if (s != null) sink += s.palette().size();
         }
         double lcaSingleSecUniformUs = (benchClockNs() - tLcaSecUniform) / 1000.0 / (measureIters * 4);
@@ -1233,7 +1183,7 @@ class LcaRegionCodecTest {
             for (int i = 0; i < savePerBatch; i++) {
                 int idx = (b * savePerBatch + i) % coords.size();
                 int[] c = coords.get(idx);
-                sink += lcaModeAArchive.saveChunkCoW(c[0], c[1], chunkRoots.get(idx));
+                sink += lcaArchive.saveChunkCoW(c[0], c[1], chunkRoots.get(idx));
             }
             lcaSaveBatchNs[b] = benchClockNs() - startLca;
         }
@@ -1249,70 +1199,58 @@ class LcaRegionCodecTest {
                         + "1. Region Storage Size (%d chunks):%n"
                         + "   - Vanilla .mca (4 KiB Zlib sectors) : %,10d B (100.0%%)%n"
                         + "   - .linear (whole-region Zstd-1)     : %,10d B (%5.1f%% of .mca)%n"
-                        + "   - .lca Mode A (Pure 0-LZ)           : %,10d B (%5.1f%% of .mca)%n"
-                        + "   - .lca Mode B (+ LCD2)              : %,10d B (%5.1f%% of .mca)%n"
+                        + "   - .lca (Pure 0-LZ)                  : %,10d B (%5.1f%% of .mca)%n"
                         + "2. RANDOM 1-Chunk Read Latency (Store -> Runtime AnvilChunkView):%n"
                         + "   - Cold Random (.linear Zstd region) : %8.2f us%n"
                         + "   - Cold/Warm Random (.mca Zlib)      : %8.2f us%n"
-                        + "   - Cold Random (.lca Mode A 0-LZ)    : %8.2f us (%.2fx < .mca, %.1fx < cold .linear)%n"
-                        + "   - Cold Random (.lca Mode B LCD2)    : %8.2f us (%.2fx < .mca, %.1fx < cold .linear)%n"
+                        + "   - Cold Random (.lca 0-LZ)           : %8.2f us (%.2fx < .mca, %.1fx < cold .linear)%n"
                         + "   - Warm Random (.linear cached NBT)  : %8.2f us%n"
-                        + "   - Warm Random (.lca Mode A 0-LZ)    : %8.2f us (%.2fx < warm .linear, %.2fx < .mca)%n"
-                        + "   - Warm Random (.lca Mode B LCD2)    : %8.2f us (%.2fx < warm .linear, %.2fx < .mca)%n"
+                        + "   - Warm Random (.lca 0-LZ)           : %8.2f us (%.2fx < warm .linear, %.2fx < .mca)%n"
                         + "3. SEQUENTIAL WHOLE-REGION SWEEP (All %d Chunks -> Runtime AnvilChunkView):%n"
                         + "   - Cold Whole Region (.mca Zlib)     : %8.2f ms total (%7.2f us/chunk)%n"
                         + "   - Cold Whole Region (.linear Zstd)  : %8.2f ms total (%7.2f us/chunk) [%.2fx < .mca]%n"
                         + "   - Warm Whole Region (.linear cached): %8.2f ms total (%7.2f us/chunk)%n"
-                        + "   - Cold Whole Region (.lca Mode A)   : %8.2f ms total (%7.2f us/chunk) [%.2fx < cold .linear, %.2fx < .mca]%n"
-                        + "   - Warm Whole Region (.lca Mode A)   : %8.2f ms total (%7.2f us/chunk) [%.2fx < warm .linear, %.2fx < .mca]%n"
-                        + "   - Cold Whole Region (.lca Mode B)   : %8.2f ms total (%7.2f us/chunk) [%.2fx < cold .linear, %.2fx < .mca]%n"
+                        + "   - Cold Whole Region (.lca)          : %8.2f ms total (%7.2f us/chunk) [%.2fx < cold .linear, %.2fx < .mca]%n"
+                        + "   - Warm Whole Region (.lca)          : %8.2f ms total (%7.2f us/chunk) [%.2fx < warm .linear, %.2fx < .mca]%n"
                         + "4. SEQUENTIAL WHOLE-REGION TERRAIN PROBE SWEEP (All %d Chunks, Y=[48..112]):%n"
                         + "   - Cold Region Terrain Sweep (.mca)  : %8.2f ms total (%7.2f us/chunk)%n"
                         + "   - Cold Region Terrain Sweep (.linear):%8.2f ms total (%7.2f us/chunk)%n"
-                        + "   - Cold Region Terrain Sweep (.lca A): %8.2f ms total (%7.2f us/chunk) [%.2fx < .linear, %.2fx < .mca]%n"
+                        + "   - Cold Region Terrain Sweep (.lca)  : %8.2f ms total (%7.2f us/chunk) [%.2fx < .linear, %.2fx < .mca]%n"
                         + "5. Sub-Chunk Random Probes & Incremental Dirty Chunk Save:%n"
                         + "   - RTP Terrain Window Probe (.mca)   : %8.2f us%n"
-                        + "   - RTP Terrain Window Probe (.lca A) : %8.2f us (%.2fx faster than .mca)%n"
+                        + "   - RTP Terrain Window Probe (.lca)   : %8.2f us (%.2fx faster than .mca)%n"
                         + "   - 1-Section Partial Read (.lca H_3) : %8.2f us (%.2fx faster than .mca)%n"
                         + "   - 1-Section Inline Uniform (.lca)   : %8.2f us (%.1fx faster than .mca)%n"
                         + "   - Dirty Save .mca (NBT + Zlib)      : %8.2f us%n"
-                        + "   - Dirty Save .lca Mode A (CoW 256B) : %8.2f us (%.2fx faster than .mca)%n"
+                        + "   - Dirty Save .lca (CoW 256B)        : %8.2f us (%.2fx faster than .mca)%n"
                         + "====================================================================================%n",
                 datasetLabel, coords.size(), sink, coords.size(),
                 benchMca.length,
                 benchLinear.length, 100.0 * benchLinear.length / benchMca.length,
-                benchLcaA.length, 100.0 * benchLcaA.length / benchMca.length,
-                benchLcaB.length, 100.0 * benchLcaB.length / benchMca.length,
+                benchLca.length, 100.0 * benchLca.length / benchMca.length,
                 linearColdReadUs,
                 mcaFullReadUs,
-                lcaModeAColdRandomUs, mcaFullReadUs / Math.max(0.01, lcaModeAColdRandomUs),
-                linearColdReadUs / Math.max(0.01, lcaModeAColdRandomUs),
-                lcaModeBColdRandomUs, mcaFullReadUs / Math.max(0.01, lcaModeBColdRandomUs),
-                linearColdReadUs / Math.max(0.01, lcaModeBColdRandomUs),
+                lcaColdRandomUs, mcaFullReadUs / Math.max(0.01, lcaColdRandomUs),
+                linearColdReadUs / Math.max(0.01, lcaColdRandomUs),
                 linearWarmReadUs,
-                lcaModeAFullReadUs, linearWarmReadUs / Math.max(0.01, lcaModeAFullReadUs),
-                mcaFullReadUs / Math.max(0.01, lcaModeAFullReadUs),
-                lcaModeBFullReadUs, linearWarmReadUs / Math.max(0.01, lcaModeBFullReadUs),
-                mcaFullReadUs / Math.max(0.01, lcaModeBFullReadUs),
+                lcaFullReadUs, linearWarmReadUs / Math.max(0.01, lcaFullReadUs),
+                mcaFullReadUs / Math.max(0.01, lcaFullReadUs),
                 numChunks,
                 seqMcaRegionMs, seqMcaPerChunkUs,
                 seqLinearColdRegionMs, seqLinearColdPerChunkUs, seqMcaRegionMs / Math.max(0.001, seqLinearColdRegionMs),
                 seqLinearWarmRegionMs, seqLinearWarmPerChunkUs,
-                seqLcaAColdRegionMs, seqLcaAColdPerChunkUs,
-                seqLinearColdRegionMs / Math.max(0.001, seqLcaAColdRegionMs),
-                seqMcaRegionMs / Math.max(0.001, seqLcaAColdRegionMs),
-                seqLcaAWarmRegionMs, seqLcaAWarmPerChunkUs,
-                seqLinearWarmRegionMs / Math.max(0.001, seqLcaAWarmRegionMs),
-                seqMcaRegionMs / Math.max(0.001, seqLcaAWarmRegionMs),
-                seqLcaBColdRegionMs, seqLcaBColdPerChunkUs,
-                seqLinearColdRegionMs / Math.max(0.001, seqLcaBColdRegionMs),
-                seqMcaRegionMs / Math.max(0.001, seqLcaBColdRegionMs),
+                seqLcaColdRegionMs, seqLcaColdPerChunkUs,
+                seqLinearColdRegionMs / Math.max(0.001, seqLcaColdRegionMs),
+                seqMcaRegionMs / Math.max(0.001, seqLcaColdRegionMs),
+                seqLcaWarmRegionMs, seqLcaWarmPerChunkUs,
+                seqLinearWarmRegionMs / Math.max(0.001, seqLcaWarmRegionMs),
+                seqMcaRegionMs / Math.max(0.001, seqLcaWarmRegionMs),
                 numChunks,
                 seqProbeMcaRegionMs, (seqProbeMcaRegionMs * 1000.0) / numChunks,
                 seqProbeLinearRegionMs, (seqProbeLinearRegionMs * 1000.0) / numChunks,
-                seqProbeLcaARegionMs, (seqProbeLcaARegionMs * 1000.0) / numChunks,
-                seqProbeLinearRegionMs / Math.max(0.001, seqProbeLcaARegionMs),
-                seqProbeMcaRegionMs / Math.max(0.001, seqProbeLcaARegionMs),
+                seqProbeLcaRegionMs, (seqProbeLcaRegionMs * 1000.0) / numChunks,
+                seqProbeLinearRegionMs / Math.max(0.001, seqProbeLcaRegionMs),
+                seqProbeMcaRegionMs / Math.max(0.001, seqProbeLcaRegionMs),
                 mcaTerrainProbeUs,
                 lcaTerrainProbeUs, mcaTerrainProbeUs / Math.max(0.01, lcaTerrainProbeUs),
                 lcaSingleSecNonUniformUs, mcaTerrainProbeUs / Math.max(0.01, lcaSingleSecNonUniformUs),
@@ -1320,18 +1258,16 @@ class LcaRegionCodecTest {
                 mcaSingleSaveUs,
                 lcaSingleSaveUs, mcaSingleSaveUs / Math.max(0.01, lcaSingleSaveUs));
 
-        assertTrue(lcaModeAFullReadUs < mcaFullReadUs,
-                ".lca Mode A full chunk read (" + lcaModeAFullReadUs + " us) must be faster than .mca (" + mcaFullReadUs + " us)");
-        assertTrue(seqLcaAColdRegionMs < seqLinearColdRegionMs,
-                ".lca Mode A cold whole-region sweep (" + seqLcaAColdRegionMs + " ms) must beat cold .linear (" + seqLinearColdRegionMs + " ms)");
+        assertTrue(lcaFullReadUs < mcaFullReadUs,
+                ".lca full chunk read (" + lcaFullReadUs + " us) must be faster than .mca (" + mcaFullReadUs + " us)");
+        assertTrue(seqLcaColdRegionMs < seqLinearColdRegionMs,
+                ".lca cold whole-region sweep (" + seqLcaColdRegionMs + " ms) must beat cold .linear (" + seqLinearColdRegionMs + " ms)");
         assertTrue(lcaTerrainProbeUs < mcaTerrainProbeUs,
                 ".lca terrain probe (" + lcaTerrainProbeUs + " us) must be faster than .mca (" + mcaTerrainProbeUs + " us)");
         assertTrue(lcaSingleSaveUs < mcaSingleSaveUs,
-                ".lca Mode A save (" + lcaSingleSaveUs + " us) must be faster than .mca Zlib save (" + mcaSingleSaveUs + " us)");
-        assertTrue(benchLcaA.length < benchLinear.length,
-                ".lca Mode A (0-LZ) size (" + benchLcaA.length + ") must be smaller than .linear Zstd-1 (" + benchLinear.length + ")");
-        assertTrue(benchLcaB.length < benchMca.length,
-                ".lca Mode B size (" + benchLcaB.length + ") must be smaller than .mca (" + benchMca.length + ")");
+                ".lca save (" + lcaSingleSaveUs + " us) must be faster than .mca Zlib save (" + mcaSingleSaveUs + " us)");
+        assertTrue(benchLca.length < benchLinear.length,
+                ".lca (0-LZ) size (" + benchLca.length + ") must be smaller than .linear Zstd-1 (" + benchLinear.length + ")");
     }
 
     private static final String[] FALLBACK_TERRAIN_STATES = {
@@ -1610,7 +1546,7 @@ class LcaRegionCodecTest {
 
         Path lcaFile = tempDir.resolve("r.0.0.lca");
         try (LcaRegionWriter.LcaLiveArchive archive =
-                     LcaRegionWriter.createEmptyLiveArchive(lcaFile, 0, 0, -4, 24, 4671, false)) {
+                     LcaRegionWriter.createEmptyLiveArchive(lcaFile, 0, 0, -4, 24, 4671)) {
             assertTrue(archive.isChannelOpen());
             assertEquals(lcaFile, archive.backingFile());
             assertEquals(LcaRegionReader.STORAGE_KIND_REGION_VOXEL, archive.storageKind());
@@ -1679,7 +1615,7 @@ class LcaRegionCodecTest {
     @DisplayName("REQ-RTP-S-004: Non-voxel entities/ (storageKind=1) and poi/ (storageKind=2) round-trip and .lca -> .mca reverse transcoder")
     void entitiesAndPoiNonVoxelStorageAndReverseMcaTranscoder(@TempDir Path tempDir) throws IOException {
         try (LcaRegionFileStorage.LcaWorldStorageSession session =
-                     new LcaRegionFileStorage.LcaWorldStorageSession(tempDir, -4, 24, 4671, false, true)) {
+                     new LcaRegionFileStorage.LcaWorldStorageSession(tempDir, -4, 24, 4671, true)) {
             assertEquals(LcaRegionReader.STORAGE_KIND_REGION_VOXEL, session.voxelStorage().storageKind());
             assertEquals(LcaRegionReader.STORAGE_KIND_ENTITIES, session.entityStorage().storageKind());
             assertEquals(LcaRegionReader.STORAGE_KIND_POI, session.poiStorage().storageKind());
@@ -1736,7 +1672,7 @@ class LcaRegionCodecTest {
 
         // 3. Verify .mca -> .lca -> .mca reverse transcoder full voxel & biome parity
         byte[] origMca = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
-        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(origMca, 0, 0, false);
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(origMca, 0, 0);
         byte[] roundTripMca = LcaRegionWriter.transcodeToMca(lcaBytes);
         assertTrue(AnvilReader.INSTANCE.isChunkGenerated(roundTripMca, 0, 0));
         AnvilChunkView viewOrig = AnvilReader.readChunkView(origMca, 0, 0);
@@ -1768,7 +1704,6 @@ class LcaRegionCodecTest {
                 -4,
                 24,
                 4671,
-                false,
                 true,
                 true,
                 2,
@@ -1809,7 +1744,7 @@ class LcaRegionCodecTest {
         assertNotNull(baseEntry);
 
         try (LcaRegionFileStorage.LcaWorldStorageSession session =
-                new LcaRegionFileStorage.LcaWorldStorageSession(tempDir, -4, 24, 4671, false, true)) {
+                new LcaRegionFileStorage.LcaWorldStorageSession(tempDir, -4, 24, 4671, true)) {
             LinkedHashMap<String, Object> chunk = new LinkedHashMap<>(baseEntry.root);
             chunk.put("xPos", 0);
             chunk.put("zPos", 0);
@@ -1950,7 +1885,7 @@ class LcaRegionCodecTest {
 
         // Reopen session cold from disk and verify all block Properties, container Items, and mob Entities
         try (LcaRegionFileStorage.LcaWorldStorageSession reopened =
-                new LcaRegionFileStorage.LcaWorldStorageSession(tempDir, -4, 24, 4671, false, true)) {
+                new LcaRegionFileStorage.LcaWorldStorageSession(tempDir, -4, 24, 4671, true)) {
             LinkedHashMap<String, Object> readChunk = reopened.voxelStorage().readChunkCompound(0, 0);
             assertNotNull(readChunk);
 
@@ -2039,60 +1974,29 @@ class LcaRegionCodecTest {
     }
 
     @Test
-    @DisplayName("REQ-RTP-S-004 / REQ-RTP-S-005: Mode B uncompressed ChunkFrame header SEC-DED bit-rot healing and header-only LcaLiveArchive")
-    void modeBUncompressedHeaderSecDedHealingAndHeaderOnlyLiveArchive(@TempDir Path tempDir) throws IOException {
+    @DisplayName("REQ-RTP-S-004 / REQ-RTP-S-005: Header-only LcaLiveArchive updates FILE_HEADER_CACHE in-place")
+    void headerOnlyLiveArchiveUpdatesFileHeaderCacheInPlace(@TempDir Path tempDir) throws IOException {
         byte[] mcaBytes = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
         AnvilReader.ChunkEntry orig00 = AnvilReader.readChunkEntry(mcaBytes, 0, 0);
         assertNotNull(orig00);
+        AnvilChunkView expectedView = AnvilReader.readChunkView(mcaBytes, 0, 0);
+        assertNotNull(expectedView);
 
-        // 1. Encode chunk (0, 0) in Mode B (LCD2 with uncompressed 72B ChunkFrame header + 9B SEC-DED parity)
-        LcaRegionWriter.LcaLiveArchive modeBArchive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, true);
-        modeBArchive.saveChunkCoW(0, 0, orig00.root);
-        byte[] modeBBytes = modeBArchive.toByteArray();
+        LcaRegionWriter.LcaLiveArchive archive =
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671);
+        archive.saveChunkCoW(0, 0, orig00.root);
+        byte[] lcaBytes = archive.toByteArray();
 
-        long ptr = LcaRegionReader.getVolatileLongBE(modeBBytes, LcaRegionReader.POINTER_DIRECTORY_OFFSET);
+        long ptr = LcaRegionReader.getVolatileLongBE(lcaBytes, LcaRegionReader.POINTER_DIRECTORY_OFFSET);
         int slabStart = (int) (ptr >>> 29);
-        int codec1 = (int) ((ptr >>> 28) & 1L);
-        assertEquals(1, codec1);
+        assertEquals(0, (int) ((ptr >>> 28) & 1L), "Reserved chunk pointer bit 28 must be 0");
         int slabByteOff = slabStart << LcaRegionReader.SLAB_SHIFT;
-
-        // Verify the first 4 bytes of the Mode B slab are the uncompressed self-describing ChunkFrame header
-        int dvWord = LcaSectionCodec.readIntBE(modeBBytes, slabByteOff);
+        int dvWord = LcaSectionCodec.readIntBE(lcaBytes, slabByteOff);
         assertEquals(LcaRegionReader.CHUNK_FRAME_SELF_TAG_MAGIC, dvWord & LcaRegionReader.CHUNK_FRAME_SELF_TAG_MASK);
 
-        // Inject 1-bit flips into multiple 64-bit words of the uncompressed 72B ChunkFrame header:
-        // - Word 0 (selfTagAndDataVersion + lastUpdate high 32 bits)
-        // - Word 2 (statusOrdinal + chunkFlags + residualNbtRelOffset + sectionOffsets[0..1])
-        // - Word 5 (sectionOffsets[8..11])
-        byte[] corruptedModeB = Arrays.copyOf(modeBBytes, modeBBytes.length);
-        corruptedModeB[slabByteOff + 1] ^= 0x04;  // Flip a bit in chunkIdx inside word 0
-        corruptedModeB[slabByteOff + 21] ^= 0x02; // Flip hasSlabLocalPalette bit in chunkFlags inside word 2
-        corruptedModeB[slabByteOff + 42] ^= 0x10; // Flip a bit in sectionOffsets[] inside word 5
-
-        LcaRegionReader.RecoveryReport report = new LcaRegionReader.RecoveryReport();
-        AnvilChunkView healedView = LcaRegionReader.readChunkViewWithRecovery(corruptedModeB, 0, 0, report);
-        AnvilChunkView expectedView = AnvilReader.readChunkView(mcaBytes, 0, 0);
-        assertNotNull(healedView);
-        assertNotNull(expectedView);
-        assertEquals(3, report.chunkHeaderSecDedHealedWords(), "All 3 corrupted 64-bit header words must be healed by SEC-DED");
-        assertEquals(expectedView.blockIdAt(8, 64, 8), healedView.blockIdAt(8, 64, 8));
-
-        // Verify healRegionBitRot also repairs Mode B ChunkFrame header bit flips in-place
-        byte[] corruptedForRegionHeal = Arrays.copyOf(modeBBytes, modeBBytes.length);
-        corruptedForRegionHeal[slabByteOff + 2] ^= 0x08;
-        LcaRegionReader.RecoveryReport regionReport = LcaRegionReader.healRegionBitRot(corruptedForRegionHeal);
-        assertEquals(1, regionReport.chunkHeaderSecDedHealedWords());
-        assertEquals(dvWord, LcaSectionCodec.readIntBE(corruptedForRegionHeal, slabByteOff));
-
-        // Verify a 2-bit flip inside a single 64-bit header word is caught as unrecoverable CBIT T3c DED
-        byte[] doubleBitCorrupt = Arrays.copyOf(modeBBytes, modeBBytes.length);
-        doubleBitCorrupt[slabByteOff + 20] ^= 0x03; // 2-bit flip in word 2
-        assertThrows(CorruptRegionEntryException.class, () -> LcaRegionReader.readChunkView(doubleBitCorrupt, 0, 0));
-
-        // 2. Verify disk-backed LcaLiveArchive stays header-only (~25.6 KB) and updates FILE_HEADER_CACHE in-place
+        // Verify disk-backed LcaLiveArchive stays header-only (~25.6 KB) and updates FILE_HEADER_CACHE in-place
         Path lcaFile = tempDir.resolve("r.0.0.lca");
-        Files.write(lcaFile, modeBBytes);
+        Files.write(lcaFile, lcaBytes);
         assertTrue(LcaRegionReader.isChunkGeneratedInFile(lcaFile, 0, 0));
         assertFalse(LcaRegionReader.isChunkGeneratedInFile(lcaFile, 1, 0));
 
@@ -2114,7 +2018,7 @@ class LcaRegionCodecTest {
     @DisplayName("REQ-RTP-S-005 / anvil-api-ADR-003: Direct ChunkFrame->binary NBT streaming & lock-free multi-threaded FileChannel reads")
     void directChunkNbtStreamingAndLockFreeConcurrentReads(@TempDir Path tempDir) throws Exception {
         byte[] mcaBytes = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
-        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, false);
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
 
         // 1. Verify direct binary NBT streaming produces 100% identical decoded NBT compound to readChunk()
         byte[] directNbt = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, 0);
@@ -2202,8 +2106,7 @@ class LcaRegionCodecTest {
         }
 
         // 4. Verify multi-segment chained dictionary (>60 custom block states with non-static property suffixes)
-        //    through both directChunkNbtStreaming and LcaRegionWriter.convertModeAToModeB (Mode A -> Mode B)
-        LcaRegionWriter.LcaLiveArchive multiSegArchive = LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 3953, false);
+        LcaRegionWriter.LcaLiveArchive multiSegArchive = LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 3953);
         LinkedHashMap<String, Object> multiStateRoot = Nbt.readRootCompound(Nbt.writeNamedRoot("", fromMapDecode));
         Nbt.NbtList sectionsList = (Nbt.NbtList) multiStateRoot.get("sections");
         @SuppressWarnings("unchecked")
@@ -2237,39 +2140,25 @@ class LcaRegionCodecTest {
         assertTrue(multiSegArchive.totalDictionaryStates() >= 64,
                 "Expected >= 64 dictionary states to trigger continuation dictionary segment");
 
-        byte[] modeAMultiBytes = multiSegArchive.toByteArray();
-        byte[] modeANbt00 = LcaRegionReader.INSTANCE.readChunkNbtBytes(modeAMultiBytes, 0, 0);
-        assertNotNull(modeANbt00);
-        AnvilChunkView modeAView00 = AnvilReader.toView(Nbt.readRootCompound(modeANbt00));
-        assertEquals("minecraft:custom_block_0", modeAView00.blockIdAt(0, -64, 0));
+        byte[] multiBytes = multiSegArchive.toByteArray();
+        assertEquals(LcaRegionReader.LCA_SUPERBLOCK_MAGIC,
+                (long) LcaRegionReader.LONG_BE_VIEW.get(multiBytes, 0));
+        assertEquals(0x11, multiBytes[0x0B] & 0xFF);
+        assertEquals(LcaRegionReader.LCA_FOOTER_CANARY_MAGIC,
+                (long) LcaRegionReader.LONG_BE_VIEW.get(multiBytes, multiBytes.length - 8));
 
-        {
-            LcaRegionWriter.LcaLiveArchive multiSegModeBArchive =
-                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 3953, true);
-            multiSegModeBArchive.saveChunkCoW(0, 0, multiStateRoot);
-            multiSegModeBArchive.saveChunkCoW(5, 7, fromMapDecode);
-            byte[] modeBMultiBytes = multiSegModeBArchive.toByteArray();
-            // Verify superblock magic, Mode B flag (0x19), and footer canary
-            assertEquals(LcaRegionReader.LCA_SUPERBLOCK_MAGIC,
-                    (long) LcaRegionReader.LONG_BE_VIEW.get(modeBMultiBytes, 0));
-            assertEquals(0x19, modeBMultiBytes[0x0B] & 0xFF);
-            assertEquals(LcaRegionReader.LCA_FOOTER_CANARY_MAGIC,
-                    (long) LcaRegionReader.LONG_BE_VIEW.get(modeBMultiBytes, modeBMultiBytes.length - 8));
+        byte[] nbt00 = LcaRegionReader.INSTANCE.readChunkNbtBytes(multiBytes, 0, 0);
+        assertNotNull(nbt00);
+        AnvilChunkView view00 = AnvilReader.toView(Nbt.readRootCompound(nbt00));
+        assertEquals("minecraft:custom_block_0", view00.blockIdAt(0, -64, 0));
 
-            // Verify direct binary NBT streaming and FileChannel reads on Mode B multi-segment region
-            byte[] modeBNbt00 = LcaRegionReader.INSTANCE.readChunkNbtBytes(modeBMultiBytes, 0, 0);
-            assertNotNull(modeBNbt00);
-            org.junit.jupiter.api.Assertions.assertArrayEquals(modeANbt00, modeBNbt00,
-                    "Mode A and Mode B must emit byte-identical binary NBT for multi-segment dictionary chunk");
-
-            Path modeBFile = tempDir.resolve("r.0.0.modeb.lca");
-            Files.write(modeBFile, modeBMultiBytes);
-            byte[] fromChannel00 = LcaRegionReader.readChunkNbtBytesFromFile(modeBFile, 0, 0);
-            org.junit.jupiter.api.Assertions.assertArrayEquals(modeANbt00, fromChannel00);
-            byte[] modeANbt57 = LcaRegionReader.INSTANCE.readChunkNbtBytes(modeAMultiBytes, 5, 7);
-            byte[] fromChannel57 = LcaRegionReader.readChunkNbtBytesFromFile(modeBFile, 5, 7);
-            org.junit.jupiter.api.Assertions.assertArrayEquals(modeANbt57, fromChannel57);
-        }
+        Path multiFile = tempDir.resolve("r.0.0.multi.lca");
+        Files.write(multiFile, multiBytes);
+        byte[] fromChannel00 = LcaRegionReader.readChunkNbtBytesFromFile(multiFile, 0, 0);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(nbt00, fromChannel00);
+        byte[] nbt57 = LcaRegionReader.INSTANCE.readChunkNbtBytes(multiBytes, 5, 7);
+        byte[] fromChannel57 = LcaRegionReader.readChunkNbtBytesFromFile(multiFile, 5, 7);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(nbt57, fromChannel57);
     }
 
     @Test
@@ -2279,13 +2168,11 @@ class LcaRegionCodecTest {
         AnvilReader.ChunkEntry origEntry = AnvilReader.readChunkEntry(mcaBytes, 0, 0);
         assertNotNull(origEntry);
 
-        for (boolean modeB : new boolean[] {false, true}) {
-
-            // 1. Out-of-order appended SectionFrame tests (both before residualRelStart and after Residual Tail,
-            //    including sectionIdx=0 to exercise min_k(relStart_k) initial micro-palette bounding)
-            for (boolean afterResidual : new boolean[] {false, true}) {
-                for (boolean viaPatchTailOffset : new boolean[] {false, true}) {
-                    byte[] baseLca = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, modeB);
+        // 1. Out-of-order appended SectionFrame tests (both before residualRelStart and after Residual Tail,
+        //    including sectionIdx=0 to exercise min_k(relStart_k) initial micro-palette bounding)
+        for (boolean afterResidual : new boolean[] {false, true}) {
+            for (boolean viaPatchTailOffset : new boolean[] {false, true}) {
+                byte[] baseLca = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
                     LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.openLiveArchive(baseLca);
 
                     // Build a modified section for Y = -64 (secIdx = 0) and Y = 64 (secIdx = 8)
@@ -2346,7 +2233,7 @@ class LcaRegionCodecTest {
                     assertNotNull(view);
                     assertEquals("minecraft:oak_stairs", view.blockIdAt(3, -64 + 2, 5),
                             "Out-of-order section (afterResidual=" + afterResidual
-                                    + ", viaPatchTailOffset=" + viaPatchTailOffset + ", modeB=" + modeB + ") failed in readChunkView");
+                                    + ", viaPatchTailOffset=" + viaPatchTailOffset + ") failed in readChunkView");
 
                     ColumnProbe colProbe = LcaRegionReader.readColumnProbe(splicedLca, 0, 0, -64, 0);
                     assertNotNull(colProbe);
@@ -2373,26 +2260,24 @@ class LcaRegionCodecTest {
                     AnvilChunkView fromNbtBytes = AnvilReader.toView(Nbt.readRootCompound(nbtBytes));
                     assertEquals("minecraft:oak_stairs", fromNbtBytes.blockIdAt(3, -64 + 2, 5));
 
-                    // In Mode A, test Tier-2 healRegionBitRot (estimateSelfDescribingChunkLengthStatic)
-                    if (!modeB) {
-                        byte[] corruptedPtrLca = Arrays.copyOf(splicedLca, splicedLca.length);
-                        // Wipe pointer 0 and its SEC-DED byte to force Tier-2 self-describing slab reverse-scan
-                        LcaRegionReader.setVolatileLongBE(corruptedPtrLca, LcaRegionReader.POINTER_DIRECTORY_OFFSET, 0L);
-                        int secDedOff = (int) ((long) LcaRegionReader.LONG_BE_VIEW.get(corruptedPtrLca, 0x28) & 0xFFFF_FFFFL);
-                        corruptedPtrLca[secDedOff] = (byte) 0xFF;
+                    // Test Tier-2 healRegionBitRot (estimateSelfDescribingChunkLengthStatic)
+                    byte[] corruptedPtrLca = Arrays.copyOf(splicedLca, splicedLca.length);
+                    // Wipe pointer 0 and its SEC-DED byte to force Tier-2 self-describing slab reverse-scan
+                    LcaRegionReader.setVolatileLongBE(corruptedPtrLca, LcaRegionReader.POINTER_DIRECTORY_OFFSET, 0L);
+                    int secDedOff = (int) ((long) LcaRegionReader.LONG_BE_VIEW.get(corruptedPtrLca, 0x28) & 0xFFFF_FFFFL);
+                    corruptedPtrLca[secDedOff] = (byte) 0xFF;
 
-                        LcaRegionReader.RecoveryReport rep = LcaRegionReader.healRegionBitRot(corruptedPtrLca);
-                        assertEquals(1, rep.slabScanReconstructedPointers());
-                        AnvilChunkView healedView = LcaRegionReader.readChunkView(corruptedPtrLca, 0, 0);
-                        assertNotNull(healedView);
-                        assertEquals("minecraft:oak_stairs", healedView.blockIdAt(3, -64 + 2, 5));
-                    }
+                    LcaRegionReader.RecoveryReport rep = LcaRegionReader.healRegionBitRot(corruptedPtrLca);
+                    assertEquals(1, rep.slabScanReconstructedPointers());
+                    AnvilChunkView healedView = LcaRegionReader.readChunkView(corruptedPtrLca, 0, 0);
+                    assertNotNull(healedView);
+                    assertEquals("minecraft:oak_stairs", healedView.blockIdAt(3, -64 + 2, 5));
                 }
             }
 
             // 2. Test HAS_CHUNK_PATCH_TAIL (0x4000) voxel deltas, light patches, and appended micro-palette entries
             //    (including inline-uniform section referencing an appended micro-palette state!)
-            byte[] baseLca = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, modeB);
+            byte[] baseLca = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
             LcaRegionWriter.LcaLiveArchive patchArchive = LcaRegionWriter.openLiveArchive(baseLca);
 
             // Inspect base local palette count so we know the localDictId of our appended states
@@ -2520,54 +2405,49 @@ class LcaRegionCodecTest {
             patchArchive.spliceOutOfOrderSectionCoW(0, 0, 2, decodedSecY2, true, true);
             patchArchive.applyChunkPatchCoW(
                     0, 0, appendedStates, List.of(sec6Patch, sec22UniformVoxelPatch, sec23InlinePatch));
-            if (!modeB) {
-                byte[] postResPatched = patchArchive.toByteArray();
-                long p0 = LcaRegionReader.getVolatileLongBE(postResPatched, LcaRegionReader.POINTER_DIRECTORY_OFFSET);
-                int fs0 = (int) ((p0 >>> 29) << LcaRegionReader.SLAB_SHIFT);
-                int estLen = LcaRegionReader.estimateSelfDescribingChunkLengthStatic(
-                        postResPatched, fs0, 24, false, postResPatched.length - 8);
-                assertTrue(estLen > 72);
-            }
+            byte[] postResPatched = patchArchive.toByteArray();
+            long p0 = LcaRegionReader.getVolatileLongBE(postResPatched, LcaRegionReader.POINTER_DIRECTORY_OFFSET);
+            int fs0 = (int) ((p0 >>> 29) << LcaRegionReader.SLAB_SHIFT);
+            int estLen = LcaRegionReader.estimateSelfDescribingChunkLengthStatic(
+                    postResPatched, fs0, 24, postResPatched.length - 8);
+            assertTrue(estLen > 72);
 
             // 3. CBIT T6b tripwire: corrupting the 1-byte patchParity8 at the end of ChunkPatchTail must fail closed
-            if (!modeB) {
-                byte[] badParityLca = Arrays.copyOf(patchedLca, patchedLca.length);
-                long ptr = LcaRegionReader.getVolatileLongBE(badParityLca, LcaRegionReader.POINTER_DIRECTORY_OFFSET);
-                int fStart = (int) ((ptr >>> 29) << LcaRegionReader.SLAB_SHIFT);
-                int fLen = (int) ((ptr >>> 8) & 0xFFFFFL);
-                // Locate the exact byte offset of patchParity8 inside the Residual Tail (immediately before bit 10 residualNbtSlice)
-                int[] expectedAppGlobalIds = new int[appendedStates.size()];
-                for (int ai = 0; ai < appendedStates.size(); ai++) {
-                    expectedAppGlobalIds[ai] = patchArchive.registerOrGetBlockStateId(appendedStates.get(ai));
-                }
-                byte[] expectedPatchBytes = LcaSectionCodec.encodePureIdChunkPatchTailBytes(
-                        expectedAppGlobalIds, expectedAppGlobalIds.length,
-                        List.of(sec6Patch, sec22UniformVoxelPatch, sec23InlinePatch));
-                int parityByteSubIdx = -1;
-                for (int off = fStart + resRelStart; off <= fStart + fLen - 4; off++) {
-                    if (badParityLca[off] == expectedPatchBytes[0]
-                            && badParityLca[off + 1] == expectedPatchBytes[1]
-                            && badParityLca[off + 2] == expectedPatchBytes[2]) {
-                        parityByteSubIdx = off + expectedPatchBytes.length - 1;
-                        break;
-                    }
-                }
-                assertTrue(parityByteSubIdx > fStart + resRelStart);
-                badParityLca[parityByteSubIdx] ^= 0x01; // Flip 1 bit in patchParity8
-                assertThrows(CorruptRegionEntryException.class,
-                        () -> LcaRegionReader.readChunkView(badParityLca, 0, 0),
-                        "Corrupted patchParity8 must trigger CBIT T6b");
+            byte[] badParityLca = Arrays.copyOf(patchedLca, patchedLca.length);
+            long ptr = LcaRegionReader.getVolatileLongBE(badParityLca, LcaRegionReader.POINTER_DIRECTORY_OFFSET);
+            int fStart = (int) ((ptr >>> 29) << LcaRegionReader.SLAB_SHIFT);
+            int fLen = (int) ((ptr >>> 8) & 0xFFFFFL);
+            // Locate the exact byte offset of patchParity8 inside the Residual Tail (immediately before bit 10 residualNbtSlice)
+            int[] expectedAppGlobalIds = new int[appendedStates.size()];
+            for (int ai = 0; ai < appendedStates.size(); ai++) {
+                expectedAppGlobalIds[ai] = patchArchive.registerOrGetBlockStateId(appendedStates.get(ai));
             }
-        }
+            byte[] expectedPatchBytes = LcaSectionCodec.encodePureIdChunkPatchTailBytes(
+                    expectedAppGlobalIds, expectedAppGlobalIds.length,
+                    List.of(sec6Patch, sec22UniformVoxelPatch, sec23InlinePatch));
+            int parityByteSubIdx = -1;
+            for (int off = fStart + resRelStart; off <= fStart + fLen - 4; off++) {
+                if (badParityLca[off] == expectedPatchBytes[0]
+                        && badParityLca[off + 1] == expectedPatchBytes[1]
+                        && badParityLca[off + 2] == expectedPatchBytes[2]) {
+                    parityByteSubIdx = off + expectedPatchBytes.length - 1;
+                    break;
+                }
+            }
+            assertTrue(parityByteSubIdx > fStart + resRelStart);
+            badParityLca[parityByteSubIdx] ^= 0x01; // Flip 1 bit in patchParity8
+            assertThrows(CorruptRegionEntryException.class,
+                    () -> LcaRegionReader.readChunkView(badParityLca, 0, 0),
+                    "Corrupted patchParity8 must trigger CBIT T6b");
 
         // 4. CBIT T5 tripwire: duplicate non-uniform sectionOffsets[] must fail closed
-        byte[] modeALca = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, false);
-        long ptr = LcaRegionReader.getVolatileLongBE(modeALca, LcaRegionReader.POINTER_DIRECTORY_OFFSET);
-        int fStart = (int) ((ptr >>> 29) << LcaRegionReader.SLAB_SHIFT);
+        byte[] dupSrcLca = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
+        long dupPtr = LcaRegionReader.getVolatileLongBE(dupSrcLca, LcaRegionReader.POINTER_DIRECTORY_OFFSET);
+        int dupFStart = (int) ((dupPtr >>> 29) << LcaRegionReader.SLAB_SHIFT);
         int firstNonUniformIdx = -1;
         int secondNonUniformIdx = -1;
         for (int i = 0; i < 24; i++) {
-            int e16 = LcaSectionCodec.readUint16BE(modeALca, fStart + 24 + (i << 1));
+            int e16 = LcaSectionCodec.readUint16BE(dupSrcLca, dupFStart + 24 + (i << 1));
             if (e16 != 0 && (e16 & 0x8000) == 0) {
                 if (firstNonUniformIdx < 0) firstNonUniformIdx = i;
                 else {
@@ -2577,9 +2457,9 @@ class LcaRegionCodecTest {
             }
         }
         assertTrue(firstNonUniformIdx >= 0 && secondNonUniformIdx >= 0);
-        byte[] dupOffsetLca = Arrays.copyOf(modeALca, modeALca.length);
-        dupOffsetLca[fStart + 24 + (secondNonUniformIdx << 1)] = dupOffsetLca[fStart + 24 + (firstNonUniformIdx << 1)];
-        dupOffsetLca[fStart + 24 + (secondNonUniformIdx << 1) + 1] = dupOffsetLca[fStart + 24 + (firstNonUniformIdx << 1) + 1];
+        byte[] dupOffsetLca = Arrays.copyOf(dupSrcLca, dupSrcLca.length);
+        dupOffsetLca[dupFStart + 24 + (secondNonUniformIdx << 1)] = dupOffsetLca[dupFStart + 24 + (firstNonUniformIdx << 1)];
+        dupOffsetLca[dupFStart + 24 + (secondNonUniformIdx << 1) + 1] = dupOffsetLca[dupFStart + 24 + (firstNonUniformIdx << 1) + 1];
         assertThrows(CorruptRegionEntryException.class,
                 () -> LcaRegionReader.readChunkView(dupOffsetLca, 0, 0),
                 "Duplicate non-uniform sectionOffsets[] must trigger CBIT T5");
@@ -2641,7 +2521,7 @@ class LcaRegionCodecTest {
 
         // Raw light patch channel round-trip inside ChunkPatchTail + injectChunkPatchTail when hasResidualNbt == false
         byte[] mcaBytes = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
-        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, false);
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
         LcaRegionWriter.LcaLiveArchive rawLightArchive = LcaRegionWriter.openLiveArchive(lcaBytes);
         LcaSectionCodec.SectionPatch rawLightPatch = new LcaSectionCodec.SectionPatch(
                 4,
@@ -2712,7 +2592,7 @@ class LcaRegionCodecTest {
         // 3. Exercise LcaRegionFileStorage cold read channels, NBT byte / pre-encoded slab APIs, and LcaWorldStorageSession
         Path storageWorldDir = tempDir.resolve("storage_world");
         try (LcaRegionFileStorage.LcaWorldStorageSession ws =
-                new LcaRegionFileStorage.LcaWorldStorageSession(storageWorldDir, -4, 24, 4671, 0, true)) {
+                new LcaRegionFileStorage.LcaWorldStorageSession(storageWorldDir, -4, 24, 4671, true)) {
             assertEquals(storageWorldDir, ws.dimensionDirectory());
             assertEquals(ws.voxelStorage(), ws.storageForFolder(storageWorldDir.resolve("region")));
             assertEquals(ws.entityStorage(), ws.storageForFolder(storageWorldDir.resolve("entities")));
@@ -2783,7 +2663,7 @@ class LcaRegionCodecTest {
             root.put("sections", new Nbt.NbtList(Nbt.TAG_COMPOUND, new ArrayList<>(List.of(secUniform, secMixed))));
 
             try (LcaRegionWriter.LcaLiveArchive archive =
-                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, dv, false)) {
+                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, dv)) {
                 archive.saveChunkCoW(0, 0, root);
                 byte[] lcaBytes = archive.toByteArray();
 
@@ -2842,15 +2722,14 @@ class LcaRegionCodecTest {
     }
 
     @Test
-    @DisplayName("anvil-api-ADR-003 Section 3.1 & 7.2: Continuous atomic Layer 2 dictionary (LCD2) training and (72, 64) SEC-DED dictionary healing")
-    void continuousAtomicLayer2DictionaryTrainingAndSecDedHealing() throws IOException {
+    @DisplayName("anvil-api-ADR-003 Section 3.1 & 7.2: Layer 2 dictionary (72, 64) SEC-DED healing and DED fail-closed")
+    void layer2DictionarySecDedHealingAndDedFailClosed() throws IOException {
         byte[] mcaBytes = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
         AnvilReader.ChunkEntry orig = AnvilReader.readChunkEntry(mcaBytes, 0, 0);
         assertNotNull(orig);
 
-        // 1. Incrementally write 4 chunks into a Mode B live archive, verifying continuous atomic dictionary growth
         LcaRegionWriter.LcaLiveArchive archive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, true, 1024);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 1024);
         for (int i = 0; i < 4; i++) {
             LinkedHashMap<String, Object> root = new LinkedHashMap<>(orig.root);
             root.put("xPos", i);
@@ -2860,30 +2739,26 @@ class LcaRegionCodecTest {
         }
         byte[] lcaBytes = archive.toByteArray();
 
-        // Verify the root dictionary segment trailer has bit 1 (0x02, DICT_SEG_FLAG_HAS_PATTERN_SECDED) set
+        // Verify the root dictionary segment trailer has bit 1 (0x02, SEC-DED flag) set
         long rootTrailer = LcaRegionReader.getVolatileLongBE(lcaBytes, LcaRegionReader.DICT_ROOT_OFFSET + 1024 - 8);
-        assertEquals(2L, rootTrailer & 2L, "Layer 2 dictionary segment trailer must have SEC-DED + pattern flag (0x02) set");
+        assertEquals(2L, rootTrailer & 2L, "Layer 2 dictionary segment trailer must have SEC-DED flag (0x02) set");
 
-        // Verify transcodeFromMca Mode B produces valid LCD2 frames smaller than Mode A with SEC-DED dictionary parity
-        byte[] modeABytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, false);
-        byte[] convertedModeB = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, true);
-        assertTrue(convertedModeB.length < modeABytes.length,
-                "LCD2 Mode B (" + convertedModeB.length + " B) must be smaller than Mode A (" + modeABytes.length + " B)");
-        AnvilChunkView convView = LcaRegionReader.readChunkView(convertedModeB, 0, 0);
+        byte[] transcodedBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
+        AnvilChunkView convView = LcaRegionReader.readChunkView(transcodedBytes, 0, 0);
         AnvilChunkView baselineView = LcaRegionReader.readChunkView(lcaBytes, 0, 0);
         assertNotNull(convView);
         assertNotNull(baselineView);
         assertEquals(baselineView.blockIdAt(8, 64, 8), convView.blockIdAt(8, 64, 8));
 
-        // 2. Inject 1-bit flips into multiple 64-bit words of the Layer 2 dictionary segment (Word 0 header + Huffman/pattern words)
+        // 2. Inject 1-bit flips into multiple 64-bit words of the Layer 2 dictionary segment
         byte[] corruptedDict = Arrays.copyOf(lcaBytes, lcaBytes.length);
         corruptedDict[LcaRegionReader.DICT_ROOT_OFFSET + 2] ^= 0x01;   // Flip a bit in Word 0 (segStateCount)
-        corruptedDict[LcaRegionReader.DICT_ROOT_OFFSET + 64] ^= 0x20;  // Flip a bit in the Canonical Huffman nibble table
-        corruptedDict[LcaRegionReader.DICT_ROOT_OFFSET + 420] ^= 0x08; // Flip a bit in the cross-chunk pattern arena
+        corruptedDict[LcaRegionReader.DICT_ROOT_OFFSET + 32] ^= 0x20;  // Flip a bit in dictionary payload
+        corruptedDict[LcaRegionReader.DICT_ROOT_OFFSET + 64] ^= 0x08;  // Flip a bit in dictionary payload
 
         LcaRegionReader.RecoveryReport report = LcaRegionReader.healRegionBitRot(corruptedDict);
         assertEquals(3, report.dictSecDedHealedWords(),
-                "Layer 2 dictionary (72, 64) SEC-DED must heal all 3 single-bit flips across header, Huffman tables, and pattern arena");
+                "Layer 2 dictionary (72, 64) SEC-DED must heal all 3 single-bit flips");
         for (int i = 0; i < 4; i++) {
             AnvilReader.ChunkEntry healedEntry = LcaRegionReader.INSTANCE.readChunk(corruptedDict, i, 0);
             assertNotNull(healedEntry);
@@ -2908,7 +2783,7 @@ class LcaRegionCodecTest {
 
         Path lcaFile = tempDir.resolve("r.1.0.live.lca");
         try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.createEmptyLiveArchive(
-                lcaFile, 1, 0, -4, 24, 4671, 1, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 256)) {
+                lcaFile, 1, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 256)) {
             for (int i = 0; i < 6; i++) {
                 LinkedHashMap<String, Object> root =
                         Nbt.readRootCompound(Nbt.writeNamedRoot("", orig.root));
@@ -2951,7 +2826,7 @@ class LcaRegionCodecTest {
     void factoredV3Layer2DictRoundTripSecDedAndCbitT5(@org.junit.jupiter.api.io.TempDir Path tempDir) throws Exception {
         Path lcaFile = tempDir.resolve("r.0.0.factored.lca");
         try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.createEmptyLiveArchive(
-                lcaFile, 0, 0, -4, 24, 4671, 0, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 256)) {
+                lcaFile, 0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 256)) {
             // Register modded blocks sharing BaseBlocks and PropTuples across multiple continuation segments
             String[] bases = {
                 "create:cogwheel", "create:large_cogwheel", "create:shaft", "mekanism:basic_universal_cable",
@@ -3049,7 +2924,7 @@ class LcaRegionCodecTest {
     @DisplayName("anvil-api-ADR-006: Dictionary bookmark rollback restores BaseBlock, PropTuple, BlockState, and Biome across continuation segments on write failure")
     void factoredV3DictionaryBookmarkRollbackOnFailedStreamedWrite() throws Exception {
         LcaRegionWriter.LcaLiveArchive archive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 256);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 256);
         byte[] beforeBytes = archive.toByteArray();
         LcaSectionCodec.ParsedHeaderAndDict beforeParsed =
                 LcaRegionReader.INSTANCE.parseAndValidateSuperblockAndDict(beforeBytes, beforeBytes.length);
@@ -3171,7 +3046,7 @@ class LcaRegionCodecTest {
             chunkRoot.put("sections", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(sec)));
 
             LcaRegionWriter.LcaLiveArchive archive =
-                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, dv, true, 1024);
+                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, dv, 1024);
             archive.saveChunkCoW(0, 0, chunkRoot);
             byte[] rawNbt = Nbt.writeNamedRoot("", chunkRoot);
             archive.saveChunkNbtBytes(1, 0, rawNbt, 0, rawNbt.length);
@@ -3208,7 +3083,7 @@ class LcaRegionCodecTest {
 
         // 2. High-cardinality modded region (> 8,192 states) keeps hasSlabLocalPalette == 1 and supports pure-ID ChunkPatchTail
         LcaRegionWriter.LcaLiveArchive bigArchive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 4096);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 4096);
         for (int i = 0; i < 8300; i++) {
             bigArchive.registerOrGetBlockStateId("megamod:block_" + (i / 10) + "[variant=" + (i % 10) + "]");
         }
@@ -3245,22 +3120,20 @@ class LcaRegionCodecTest {
 
         // 3. Legacy 0x0002 read compatibility (non-mutating via LcaV2LegacyCodec)
         byte[] mcaBytes = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
-        for (boolean modeB : new boolean[] {false, true}) {
-            byte[] v2Bytes = LcaRegionWriter.transcodeFromMcaWithVersion(
-                    mcaBytes, 0, 0, modeB ? 1 : 0, LcaRegionReader.LCA_FORMAT_VERSION_V2);
-            byte[] v2Before = Arrays.copyOf(v2Bytes, v2Bytes.length);
-            assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaSectionCodec.readUint16BE(v2Bytes, 0x08));
+        byte[] v2Bytes = LcaRegionWriter.transcodeFromMcaWithVersion(
+                mcaBytes, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V2);
+        byte[] v2Before = Arrays.copyOf(v2Bytes, v2Bytes.length);
+        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaSectionCodec.readUint16BE(v2Bytes, 0x08));
 
-            AnvilReader.ChunkEntry v2Entry = LcaRegionReader.INSTANCE.readChunk(v2Bytes, 0, 0);
-            assertNotNull(v2Entry);
-            byte[] v2Nbt = LcaRegionReader.INSTANCE.readChunkNbtBytes(v2Bytes, 0, 0);
-            assertNotNull(v2Nbt);
-            AnvilChunkView v2View = LcaRegionReader.readChunkView(v2Bytes, 0, 0);
-            assertNotNull(v2View);
-            AnvilChunkView mcaView = AnvilReader.readChunkView(mcaBytes, 0, 0);
-            assertEquals(mcaView.blockIdAt(8, 64, 8), v2View.blockIdAt(8, 64, 8));
-            org.junit.jupiter.api.Assertions.assertArrayEquals(
-                    v2Before, v2Bytes, "Read-only LcaRegionReader must not mutate 0x0002 bytes");
-        }
+        AnvilReader.ChunkEntry v2Entry = LcaRegionReader.INSTANCE.readChunk(v2Bytes, 0, 0);
+        assertNotNull(v2Entry);
+        byte[] v2Nbt = LcaRegionReader.INSTANCE.readChunkNbtBytes(v2Bytes, 0, 0);
+        assertNotNull(v2Nbt);
+        AnvilChunkView v2View = LcaRegionReader.readChunkView(v2Bytes, 0, 0);
+        assertNotNull(v2View);
+        AnvilChunkView mcaView = AnvilReader.readChunkView(mcaBytes, 0, 0);
+        assertEquals(mcaView.blockIdAt(8, 64, 8), v2View.blockIdAt(8, 64, 8));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(
+                v2Before, v2Bytes, "Read-only LcaRegionReader must not mutate 0x0002 bytes");
     }
 }

@@ -208,10 +208,9 @@ class LcaFaultInjectionAndEdgeCaseTest {
     @DisplayName("Pillar 1 (ENOSPC Rollback): Mid-write disk full during chunk slab & dictionary continuation rolls back cleanly")
     void enospcMidWriteRollsBackCleanlyAndRecoversWhenSpaceFreed(@TempDir Path tempDir) throws IOException {
         Path lcaFile = tempDir.resolve("r.0.0.lca");
-        boolean modeB = true;
 
         try (LcaRegionWriter.LcaLiveArchive init = LcaRegionWriter.createEmptyLiveArchive(
-                lcaFile, 0, 0, -4, 24, 4671, modeB, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 1024)) {
+                lcaFile, 0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 1024)) {
             init.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:stone", 2));
             assertTrue(init.toByteArray().length > 0);
             assertTrue(init.liveBuffer().length > 0);
@@ -276,13 +275,12 @@ class LcaFaultInjectionAndEdgeCaseTest {
     }
 
     @Test
-    @DisplayName("Pillar 2 (Crash Consistency): Unclean shutdown missing LCA1_END footer, torn syndrome byte, and Mode B Slab Reverse-Scan")
+    @DisplayName("Pillar 2 (Crash Consistency): Unclean shutdown missing LCA1_END footer, torn syndrome byte, and Slab Reverse-Scan")
     void uncleanShutdownMissingFooterAndTornSyndromeRecoversOnOpen(@TempDir Path tempDir) throws IOException {
         Path lcaFile = tempDir.resolve("r.0.0.lca");
-        boolean modeB = true;
 
         try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.createEmptyLiveArchive(
-                lcaFile, 0, 0, -4, 24, 4671, modeB, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
+                lcaFile, 0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
             archive.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:stone", 3));
             archive.saveChunkCoW(1, 0, buildTestChunk(1, 0, "minecraft:dirt", 5));
             archive.flush();
@@ -326,10 +324,9 @@ class LcaFaultInjectionAndEdgeCaseTest {
     @DisplayName("Pillar 3 (Hot-Read SEC-DED & Tier-4 CoW Fallback): Live bit-flip self-healing with durable FileChannel write-back")
     void hotReadSecDedSelfHealingAndCoWRollback(@TempDir Path tempDir) throws IOException {
         Path lcaFile = tempDir.resolve("r.0.0.lca");
-        boolean modeB = true;
 
         try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.createEmptyLiveArchive(
-                lcaFile, 0, 0, -4, 24, 4671, modeB, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
+                lcaFile, 0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
             // Save two CoW generations of chunk (0,0) and one of chunk (1,0)
             archive.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:stone", 2));
             archive.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:diamond_block", 3));
@@ -345,29 +342,15 @@ class LcaFaultInjectionAndEdgeCaseTest {
                 // Flip bit 30 (shifts slabOffset35 by +2 slabs, triggering out-of-bounds or wrong slab on hot read)
                 ByteBuffer corruptBb = ByteBuffer.allocate(8).putLong(0, origPtr10 ^ (1L << 30));
                 extCh.write(corruptBb, ptr10Off);
-
-                if (modeB) {
-                    // Also inject a 1-bit flip into chunk (1,0)'s uncompressed Mode B ChunkFrame header on disk
-                    long slabByteOff = (origPtr10 >>> 29) << LcaRegionReader.SLAB_SHIFT;
-                    ByteBuffer hdrByte = ByteBuffer.allocate(1);
-                    extCh.read(hdrByte, slabByteOff + 5);
-                    hdrByte.put(0, (byte) (hdrByte.get(0) ^ 0x04));
-                    hdrByte.flip();
-                    extCh.write(hdrByte, slabByteOff + 5);
-                }
             }
 
-            // Also flip bit 30 in the cached file header / live pointer so hot read exercises inline Tier-1 SEC-DED
+            // Hot read exercises inline Tier-1 SEC-DED
             byte[] nbt10 = archive.readChunkNbtBytes(1, 0);
             assertNotNull(nbt10);
             LinkedHashMap<String, Object> decoded10 = Nbt.readRootCompound(nbt10);
             assertEquals(104L, ((Number) decoded10.get("LastUpdate")).longValue());
-            if (modeB) {
-                assertTrue(archive.liveChunkHeaderHealedWords() >= 1,
-                        "Hot read must heal 1-bit flip in Mode B ChunkFrame header and write back to channel");
-            }
 
-            // 2. Corrupt the latest CoW slab of chunk (0,0) on disk beyond SEC-DED repair (wipe its header + LCD2 body)
+            // 2. Corrupt the latest CoW slab of chunk (0,0) on disk beyond SEC-DED repair (wipe its header + body)
             try (FileChannel extCh = FileChannel.open(lcaFile, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
                 ByteBuffer bb = ByteBuffer.allocate(8);
                 extCh.read(bb, LcaRegionReader.POINTER_DIRECTORY_OFFSET);
@@ -398,7 +381,6 @@ class LcaFaultInjectionAndEdgeCaseTest {
                 4671,
                 false,
                 false,
-                false,
                 1,
                 0.20)) {
             LcaRegionWriter.LcaLiveArchive r00 = storage.getOrOpenRegion(0, 0, true);
@@ -423,7 +405,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
     void inMemoryAndFileSessionHealingAndBiomeRollback(@TempDir Path tempDir) throws IOException {
         // 1. In-memory LcaLiveArchive hot-read pointer SEC-DED healing & healRegionBitRot footer canary repair
         LcaRegionWriter.LcaLiveArchive memArchive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 1024);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 1024);
         memArchive.saveChunkInitial(0, 0, buildTestChunk(0, 0, "minecraft:stone", 2));
         memArchive.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:emerald_block", 3));
         byte[] rawMem = memArchive.liveBuffer();
@@ -500,170 +482,51 @@ class LcaFaultInjectionAndEdgeCaseTest {
     }
 
     @Test
-    @DisplayName("Mode A On-Disk Preservation & LCD2 Level 0..22 Write Preference Separation")
-    void modeAFileOpenPreservesOnDiskSemanticsAndSupportsLcd2LevelVariation(@TempDir Path tempDir) throws IOException {
-        Path modeAFile = tempDir.resolve("r.0.0.lca");
+    @DisplayName("On-Disk Superblock Reserved Bit 3 Preservation & Crash Slab-Scan Recovery")
+    void lcaFileOpenPreservesReservedSuperblockBitAndRecoversCrashOnOpen(@TempDir Path tempDir) throws IOException {
+        Path regionFile = tempDir.resolve("r.0.0.lca");
         try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.createEmptyLiveArchive(
-                modeAFile, 0, 0, -4, 24, 4671, 0, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
+                regionFile, 0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
             archive.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:stone", 8));
             archive.saveChunkCoW(1, 0, buildTestChunk(1, 0, "minecraft:oak_planks", 10));
             archive.flush();
         }
 
-        // 1. Default 1-arg openLiveArchive(Path) on Mode A file inherits Mode A (lcd2Level = 0)
-        try (LcaRegionWriter.LcaLiveArchive reopenedDefault = LcaRegionWriter.openLiveArchive(modeAFile)) {
+        try (LcaRegionWriter.LcaLiveArchive reopenedDefault = LcaRegionWriter.openLiveArchive(regionFile)) {
             reopenedDefault.saveChunkCoW(3, 0, buildTestChunk(3, 0, "minecraft:dirt", 4));
             AnvilReader.ChunkEntry c30 = reopenedDefault.readChunkEntry(3, 0);
             assertNotNull(c30);
-            assertEquals(3, c30.compressionType, "1-arg openLiveArchive on Mode A file must write Mode A chunks");
+            assertEquals(3, c30.compressionType);
             reopenedDefault.removeChunk(3, 0);
             reopenedDefault.flush();
         }
 
-        // 2. Simulate crash on Mode A file and reopen via LcaRegionFileStorage (default lcd2Level = 1)
-        byte[] rawModeA = Files.readAllBytes(modeAFile);
-        assertEquals(0, rawModeA[0x0B] & 8, "Mode A superblock must not have DEFAULT_MODE_B bit set");
-        ByteBuffer.wrap(rawModeA).putLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET + 8, 0xCAFE_BABE_DEAD_BEEFL);
-        byte[] crashedModeA = Arrays.copyOf(rawModeA, rawModeA.length + 256);
-        Arrays.fill(crashedModeA, rawModeA.length - 8, crashedModeA.length, (byte) 0x5A);
-        Files.write(modeAFile, crashedModeA);
+        byte[] raw = Files.readAllBytes(regionFile);
+        assertEquals(0, raw[0x0B] & 8, "Superblock reserved flags bit 3 must remain 0");
+        ByteBuffer.wrap(raw).putLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET + 8, 0xCAFE_BABE_DEAD_BEEFL);
+        byte[] crashed = Arrays.copyOf(raw, raw.length + 256);
+        Arrays.fill(crashed, raw.length - 8, crashed.length, (byte) 0x5A);
+        Files.write(regionFile, crashed);
 
         try (LcaRegionFileStorage defaultStorage = new LcaRegionFileStorage(tempDir)) {
             LcaRegionWriter.LcaLiveArchive reopened = defaultStorage.getOrOpenRegion(0, 0, false);
             assertNotNull(reopened);
-            assertEquals(0, reopened.liveChunkHeaderHealedWords(),
-                    "Mode A slab scan must never run Mode B SEC-DED header healing on Mode A slabs");
             assertEquals(1, reopened.liveSlabScanReconstructions(),
-                    "Mode A chunk (1,0) pointer must be reconstructed via Slab Reverse-Scan");
+                    "Chunk (1,0) pointer must be reconstructed via Slab Reverse-Scan");
 
             AnvilReader.ChunkEntry c00 = reopened.readChunkEntry(0, 0);
             AnvilReader.ChunkEntry c10 = reopened.readChunkEntry(1, 0);
             assertNotNull(c00);
             assertNotNull(c10);
-            assertEquals(3, c00.compressionType, "Existing Mode A chunk (0,0) must remain Mode A (compressionType=3)");
-            assertEquals(3, c10.compressionType, "Reconstructed Mode A chunk (1,0) must have codec1=0 (compressionType=3)");
+            assertEquals(3, c00.compressionType);
+            assertEquals(3, c10.compressionType);
             assertEquals(108L, ((Number) c00.root.get("LastUpdate")).longValue());
             assertEquals(110L, ((Number) c10.root.get("LastUpdate")).longValue());
         }
 
-        byte[] afterRecovery = Files.readAllBytes(modeAFile);
+        byte[] afterRecovery = Files.readAllBytes(regionFile);
         assertEquals(0, afterRecovery[0x0B] & 8,
-                "Superblock DEFAULT_MODE_B flag must remain 0 on Mode A file after recovery and close");
-
-        // 3. Vary lcd2Level across 0..22 (e.g. 6 and 22 on Mode A file, and 0 on Mode B file)
-        if (true) {
-            try (LcaRegionWriter.LcaLiveArchive modeAWithLevel6 = LcaRegionWriter.openLiveArchive(modeAFile, 6)) {
-                modeAWithLevel6.saveChunkCoW(2, 0, buildTestChunk(2, 0, "minecraft:deepslate", 6));
-                modeAWithLevel6.flush();
-
-                AnvilReader.ChunkEntry c00 = modeAWithLevel6.readChunkEntry(0, 0);
-                AnvilReader.ChunkEntry c20 = modeAWithLevel6.readChunkEntry(2, 0);
-                assertNotNull(c00);
-                assertNotNull(c20);
-                assertEquals(3, c00.compressionType, "Existing chunk (0,0) remains Mode A");
-                assertEquals(5, c20.compressionType, "Newly written chunk (2,0) uses Mode B (LCD2-6)");
-            }
-            assertEquals(0, Files.readAllBytes(modeAFile)[0x0B] & 8,
-                    "On-disk superblock flag must remain Mode A even when new chunks are written with lcd2Level=6");
-
-            // 3b. Crash-recover a Mode B chunk (2,0) AND a Mode A chunk (1,0) inside the Mode A file
-            //     (also inject a 1-bit flip into the Mode B chunk's uncompressed header word 0 to verify per-slab SEC-DED healing)
-            byte[] mixedModeABytes = Files.readAllBytes(modeAFile);
-            long ptr20BeforeCrash = ByteBuffer.wrap(mixedModeABytes).getLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET + 16);
-            int slab20ByteOff = (int) ((ptr20BeforeCrash >>> 29) << LcaRegionReader.SLAB_SHIFT);
-            mixedModeABytes[slab20ByteOff] ^= 0x40; // 1-bit flip in Mode B self-tag magic inside Mode A file
-            ByteBuffer.wrap(mixedModeABytes).putLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET + 8, 0xCAFE_BABE_DEAD_BEEFL);
-            ByteBuffer.wrap(mixedModeABytes).putLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET + 16, 0xDEAD_BEEF_CAFE_BABEL);
-
-            // Verify healRegionBitRot reconstructs mixed Mode A (codec1=0) and Mode B (codec1=1) pointers per slab
-            byte[] mixedForBitRotHeal = Arrays.copyOf(mixedModeABytes, mixedModeABytes.length);
-            LcaRegionReader.RecoveryReport mixedReport = LcaRegionReader.healRegionBitRot(mixedForBitRotHeal);
-            assertEquals(2, mixedReport.slabScanReconstructedPointers(),
-                    "healRegionBitRot must reconstruct both Mode A chunk (1,0) and Mode B chunk (2,0)");
-            assertEquals(1, mixedReport.chunkHeaderSecDedHealedWords(),
-                    "healRegionBitRot must heal the 1-bit flip in Mode B chunk (2,0) header inside Mode A file");
-            AnvilReader.ChunkEntry healed10 = LcaRegionReader.INSTANCE.readChunk(mixedForBitRotHeal, 1, 0);
-            AnvilReader.ChunkEntry healed20 = LcaRegionReader.INSTANCE.readChunk(mixedForBitRotHeal, 2, 0);
-            assertNotNull(healed10);
-            assertNotNull(healed20);
-            assertEquals(3, healed10.compressionType, "healRegionBitRot must preserve codec1=0 on Mode A chunk (1,0)");
-            assertEquals(5, healed20.compressionType, "healRegionBitRot must preserve codec1=1 on Mode B chunk (2,0)");
-            assertEquals(106L, ((Number) healed20.root.get("LastUpdate")).longValue());
-
-            // Verify open-time crash recovery reconstructs the Mode B chunk inside the Mode A file
-            byte[] crashedMixedModeA = Arrays.copyOf(mixedModeABytes, mixedModeABytes.length + 256);
-            Arrays.fill(crashedMixedModeA, mixedModeABytes.length - 8, crashedMixedModeA.length, (byte) 0x5A);
-            Files.write(modeAFile, crashedMixedModeA);
-            LcaRegionReader.invalidateFileCache(modeAFile);
-
-            try (LcaRegionFileStorage defaultStorage = new LcaRegionFileStorage(tempDir)) {
-                LcaRegionWriter.LcaLiveArchive recoveredMixed = defaultStorage.getOrOpenRegion(0, 0, false);
-                assertNotNull(recoveredMixed);
-                assertEquals(1, recoveredMixed.liveChunkHeaderHealedWords(),
-                        "Open-time slab scan must heal 1-bit flip on Mode B chunk (2,0) header without touching Mode A slabs");
-                assertEquals(2, recoveredMixed.liveSlabScanReconstructions(),
-                        "Both Mode A chunk (1,0) and Mode B chunk (2,0) pointers must be reconstructed on open");
-
-                AnvilReader.ChunkEntry rec00 = recoveredMixed.readChunkEntry(0, 0);
-                AnvilReader.ChunkEntry rec10 = recoveredMixed.readChunkEntry(1, 0);
-                AnvilReader.ChunkEntry rec20 = recoveredMixed.readChunkEntry(2, 0);
-                assertNotNull(rec00);
-                assertNotNull(rec10);
-                assertNotNull(rec20);
-                assertEquals(3, rec00.compressionType, "Chunk (0,0) remains Mode A");
-                assertEquals(3, rec10.compressionType, "Reconstructed Mode A chunk (1,0) must have codec1=0");
-                assertEquals(5, rec20.compressionType, "Reconstructed Mode B chunk (2,0) in Mode A file must have codec1=1");
-                assertEquals(110L, ((Number) rec10.root.get("LastUpdate")).longValue());
-                assertEquals(106L, ((Number) rec20.root.get("LastUpdate")).longValue());
-            }
-
-            // Now open a Mode B file with preferredLcd2Level = 0 (switch new writes to Mode A 0-LZ) and 22
-            Path modeBFile = tempDir.resolve("r.1.0.lca");
-            try (LcaRegionWriter.LcaLiveArchive modeB22 = LcaRegionWriter.createEmptyLiveArchive(
-                    modeBFile, 1, 0, -4, 24, 4671, 22, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
-                modeB22.saveChunkCoW(0, 0, buildTestChunk(32, 0, "minecraft:stone", 5));
-                modeB22.flush();
-            }
-            assertEquals(8, Files.readAllBytes(modeBFile)[0x0B] & 8,
-                    "Mode B file created with lcd2Level=22 must have DEFAULT_MODE_B set in superblock");
-
-            try (LcaRegionWriter.LcaLiveArchive modeBWithLevel0 = LcaRegionWriter.openLiveArchive(modeBFile, 0)) {
-                modeBWithLevel0.saveChunkCoW(1, 0, buildTestChunk(33, 0, "minecraft:granite", 7));
-                modeBWithLevel0.flush();
-
-                AnvilReader.ChunkEntry c00 = modeBWithLevel0.readChunkEntry(0, 0);
-                AnvilReader.ChunkEntry c10 = modeBWithLevel0.readChunkEntry(1, 0);
-                assertNotNull(c00);
-                assertNotNull(c10);
-                assertEquals(5, c00.compressionType, "Existing chunk (0,0) remains Mode B (LCD2-22)");
-                assertEquals(3, c10.compressionType, "Newly written chunk (1,0) uses Mode A (0-LZ)");
-            }
-            assertEquals(8, Files.readAllBytes(modeBFile)[0x0B] & 8,
-                    "On-disk superblock flag must remain Mode B even when new chunks are written with lcd2Level=0");
-
-            // 3c. Crash-recover a Mode A chunk (1,0) and Mode B chunk (0,0) inside the Mode B file
-            byte[] mixedModeBBytes = Files.readAllBytes(modeBFile);
-            ByteBuffer.wrap(mixedModeBBytes).putLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET, 0xCAFE_BABE_DEAD_BEEFL);
-            ByteBuffer.wrap(mixedModeBBytes).putLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET + 8, 0xDEAD_BEEF_CAFE_BABEL);
-            byte[] crashedMixedModeB = Arrays.copyOf(mixedModeBBytes, mixedModeBBytes.length + 256);
-            Arrays.fill(crashedMixedModeB, mixedModeBBytes.length - 8, crashedMixedModeB.length, (byte) 0x5A);
-            Files.write(modeBFile, crashedMixedModeB);
-            LcaRegionReader.invalidateFileCache(modeBFile);
-
-            try (LcaRegionWriter.LcaLiveArchive recoveredModeB = LcaRegionWriter.openLiveArchive(modeBFile)) {
-                assertEquals(0, recoveredModeB.liveChunkHeaderHealedWords(),
-                        "Mode B file slab scan must not false-heal Mode A interior slabs");
-                assertEquals(2, recoveredModeB.liveSlabScanReconstructions());
-                AnvilReader.ChunkEntry c00 = recoveredModeB.readChunkEntry(0, 0);
-                AnvilReader.ChunkEntry c10 = recoveredModeB.readChunkEntry(1, 0);
-                assertNotNull(c00);
-                assertNotNull(c10);
-                assertEquals(5, c00.compressionType, "Reconstructed Mode B chunk (0,0) in Mode B file must have codec1=1");
-                assertEquals(3, c10.compressionType, "Reconstructed Mode A chunk (1,0) in Mode B file must have codec1=0");
-                assertEquals(105L, ((Number) c00.root.get("LastUpdate")).longValue());
-                assertEquals(107L, ((Number) c10.root.get("LastUpdate")).longValue());
-            }
-        }
+                "Superblock reserved flags bit 3 must remain 0 after recovery and close");
     }
 
     @Test
@@ -672,7 +535,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
         Path fullRegion = tempDir.resolve("r.0.0.lca");
         LinkedHashMap<String, Object> baseChunk = buildTestChunk(0, 0, "minecraft:stone", 3);
         try (LcaRegionWriter.LcaLiveArchive init = LcaRegionWriter.createEmptyLiveArchive(
-                fullRegion, 0, 0, -4, 24, 4671, 0, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
+                fullRegion, 0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
             for (int cz = 0; cz < 32; cz++) {
                 for (int cx = 0; cx < 32; cx++) {
                     baseChunk.put("xPos", cx);
@@ -688,7 +551,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
              QuotaFaultInjectingFileChannel counted = new QuotaFaultInjectingFileChannel(raw, Long.MAX_VALUE)) {
             long t0 = System.nanoTime();
             try (LcaRegionWriter.LcaLiveArchive reopened = new LcaRegionWriter.LcaLiveArchive(
-                    fullRegion, counted, (int) fsize, 0)) {
+                    fullRegion, counted, (int) fsize)) {
                 long openNs = System.nanoTime() - t0;
                 System.out.printf("[BENCH-OPEN] 1024-chunk clean open: %.2f us | pread calls=%d | size calls=%d%n",
                         openNs / 1000.0, counted.positionalReadCalls(), counted.sizeCalls());
@@ -703,7 +566,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
         // Measure 200 sequential re-opens of the 1024-chunk region
         long tLoop0 = System.nanoTime();
         for (int iter = 0; iter < 200; iter++) {
-            try (LcaRegionWriter.LcaLiveArchive reopened = LcaRegionWriter.openLiveArchive(fullRegion, 0)) {
+            try (LcaRegionWriter.LcaLiveArchive reopened = LcaRegionWriter.openLiveArchive(fullRegion)) {
                 assertTrue(reopened.hasChunk(iter & 31, (iter >>> 5) & 31));
             }
         }
@@ -715,7 +578,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
         Path lruDir = tempDir.resolve("lru-test");
         Files.createDirectories(lruDir);
         try (LcaRegionFileStorage lruStorage = new LcaRegionFileStorage(
-                lruDir, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, -4, 24, 4671, 0, false, false, 2, 0.35)) {
+                lruDir, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, -4, 24, 4671, false, false, 2, 0.35)) {
             LcaRegionWriter.LcaLiveArchive r0 = lruStorage.getOrOpenRegion(0, 0, true);
             r0.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:stone", 2));
             LcaRegionWriter.LcaLiveArchive r1 = lruStorage.getOrOpenRegion(1, 0, true);
@@ -739,7 +602,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
     void concurrentChunkyStyleWriteAndReadDoesNotPublishStaleSlabLocalGlobalStateIdDict(@TempDir Path tempDir) throws Exception {
         Path regionFile = tempDir.resolve("r.0.5.lca");
         try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.openOrCreateLiveArchive(
-                regionFile, 0, 5, -4, 24, 5023, 1, LcaRegionReader.STORAGE_KIND_REGION_VOXEL)) {
+                regionFile, 0, 5, -4, 24, 5023, LcaRegionReader.STORAGE_KIND_REGION_VOXEL)) {
             archive.saveChunkCoW(0, 0, buildTestChunk(0, 160, "minecraft:stone", 4));
 
             java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -816,7 +679,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
     void failedDictSegmentFlushKeepsSegmentDirtyForSubsequentFlush(@TempDir Path tempDir) throws Exception {
         Path lcaFile = tempDir.resolve("r.0.0.lca");
         try (LcaRegionWriter.LcaLiveArchive seed = LcaRegionWriter.openOrCreateLiveArchive(
-                lcaFile, 0, 0, -4, 24, 4671, 0, LcaRegionReader.STORAGE_KIND_REGION_VOXEL)) {
+                lcaFile, 0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL)) {
             seed.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:stone", 2));
             seed.flush();
         }
@@ -877,7 +740,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
         // 1. V3 (factored dictionary) ENOSPC rollback
         Path v3File = tempDir.resolve("r.0.0.v3.lca");
         try (LcaRegionWriter.LcaLiveArchive seed = LcaRegionWriter.openOrCreateLiveArchive(
-                v3File, 0, 0, -4, 24, 4671, 0, LcaRegionReader.STORAGE_KIND_REGION_VOXEL)) {
+                v3File, 0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL)) {
             seed.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:stone", 2));
             seed.flush();
         }
@@ -910,7 +773,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
         // 2. V2 (non-factored dictionary) ENOSPC rollback
         Path v2File = tempDir.resolve("r.0.0.v2.lca");
         LcaRegionWriter.LcaLiveArchive v2Seed = LcaRegionWriter.createEmptyLiveArchiveWithVersion(
-                0, 0, -4, 24, 4671, 0, LcaRegionReader.STORAGE_KIND_REGION_VOXEL,
+                0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL,
                 LcaRegionWriter.DEFAULT_ROOT_DICT_CAPACITY_BYTES, LcaRegionReader.LCA_FORMAT_VERSION_V2);
         v2Seed.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:stone", 2));
         byte[] v2Bytes = v2Seed.toByteArray();
@@ -939,6 +802,68 @@ class LcaFaultInjectionAndEdgeCaseTest {
             int id = v2Archive.registerOrGetBlockStateId("minecraft:waxed_copper_bulb");
             assertTrue(id > 0);
             assertEquals(id, v2Archive.registerOrGetBlockStateId("minecraft:waxed_copper_bulb"));
+        }
+    }
+
+    @Test
+    @DisplayName("Reserved superblock bit 3 and chunk pointer bit 28 fail closed across all read paths")
+    void reservedModeBBitsFailClosedAcrossReadPaths(@TempDir Path tempDir) throws IOException {
+        Path baseFile = tempDir.resolve("r.0.0.lca");
+        try (LcaRegionWriter.LcaLiveArchive archive = LcaRegionWriter.createEmptyLiveArchive(
+                baseFile, 0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL, 4096)) {
+            archive.saveChunkCoW(0, 0, buildTestChunk(0, 0, "minecraft:stone", 4));
+            archive.flush();
+        }
+        byte[] validBytes = Files.readAllBytes(baseFile);
+
+        // 1. Reserved superblock flags bit 3 (0x08) with valid CBIT T2 checksum must fail closed.
+        byte[] badSuperblock = Arrays.copyOf(validBytes, validBytes.length);
+        badSuperblock[0x0B] = (byte) ((badSuperblock[0x0B] & 0xFF) | 0x08);
+        long recomputedChecksum = LcaSectionCodec.computeSuperblockChecksum64(badSuperblock, 0);
+        ByteBuffer.wrap(badSuperblock).putLong(0x38, recomputedChecksum);
+        Path badSbFile = tempDir.resolve("r.1.0.lca");
+        Files.write(badSbFile, badSuperblock);
+
+        assertThrows(CorruptRegionEntryException.class,
+                () -> LcaRegionReader.INSTANCE.readChunk(badSuperblock, 0, 0),
+                "byte[] readChunk must fail closed on reserved superblock flag bit 3");
+        assertThrows(CorruptRegionEntryException.class,
+                () -> LcaRegionReader.readChunkFromFile(badSbFile, 0, 0),
+                "FileChannel readChunkFromFile must fail closed on reserved superblock flag bit 3");
+        try (FileChannel ch = FileChannel.open(badSbFile, StandardOpenOption.READ)) {
+            assertThrows(CorruptRegionEntryException.class,
+                    () -> LcaRegionReader.readDirectOffHeapChunkViewFromChannel(badSbFile, ch, 0, 0, null),
+                    "Direct off-heap channel read must fail closed on reserved superblock flag bit 3");
+        }
+        assertThrows(CorruptRegionEntryException.class,
+                () -> LcaRegionWriter.openLiveArchive(badSuperblock),
+                "openLiveArchive(byte[]) must fail closed on reserved superblock flag bit 3");
+
+        // 2. Reserved chunk pointer bit 28 (1L << 28) with matching SEC-DED syndrome must fail closed.
+        byte[] badPtr = Arrays.copyOf(validBytes, validBytes.length);
+        long origPtr = ByteBuffer.wrap(badPtr).getLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET);
+        long reservedBitPtr = origPtr | (1L << 28);
+        ByteBuffer.wrap(badPtr).putLong(LcaRegionReader.POINTER_DIRECTORY_OFFSET, reservedBitPtr);
+        int secDedOff = (int) (ByteBuffer.wrap(badPtr).getLong(0x28) & 0xFFFF_FFFFL);
+        if ((badPtr[0x0B] & 16) != 0 && secDedOff >= LcaRegionReader.DICT_ROOT_OFFSET) {
+            badPtr[secDedOff] = (byte) LcaSectionCodec.computeHammingSecDed8(reservedBitPtr);
+        }
+        Path badPtrFile = tempDir.resolve("r.2.0.lca");
+        Files.write(badPtrFile, badPtr);
+
+        assertThrows(CorruptRegionEntryException.class,
+                () -> LcaRegionReader.INSTANCE.readChunk(badPtr, 0, 0),
+                "byte[] readChunk must fail closed on reserved pointer bit 28");
+        assertThrows(CorruptRegionEntryException.class,
+                () -> LcaRegionReader.readChunkFromFile(badPtrFile, 0, 0),
+                "FileChannel readChunkFromFile must fail closed on reserved pointer bit 28");
+        assertThrows(CorruptRegionEntryException.class,
+                () -> LcaRegionReader.readDeferredChunkSlabFromFile(badPtrFile, 0, 0, null),
+                "readDeferredChunkSlabFromFile must fail closed on reserved pointer bit 28");
+        try (FileChannel ch = FileChannel.open(badPtrFile, StandardOpenOption.READ)) {
+            assertThrows(CorruptRegionEntryException.class,
+                    () -> LcaRegionReader.readDirectOffHeapChunkViewFromChannel(badPtrFile, ch, 0, 0, null),
+                    "Direct off-heap channel read must fail closed on reserved pointer bit 28");
         }
     }
 }

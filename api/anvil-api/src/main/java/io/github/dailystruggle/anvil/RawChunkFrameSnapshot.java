@@ -242,15 +242,15 @@ public record RawChunkFrameSnapshot(
     }
 
     /**
-     * Zero-unpack extractor for unmodified standard LCA Mode A block sections
+     * Zero-unpack extractor for unmodified standard `.lca` block sections
      * ({@code BLOCK_MODE_DELTA_ROARING}, {@code BLOCK_MODE_DELTA_ROARING_FULL_MASK}, and
      * {@code BLOCK_MODE_FLAT_BITPACK} with {@code secExtFlags == 0}).
      */
-    public LcaModeABlockSection tryExtractModeABlockSection(
+    public LcaBlockSection tryExtractBlockSection(
             int sectionIndex,
             java.util.function.Function<String, Integer> fallbackRuntimeLookup
     ) {
-        return tryExtractModeABlockSection(
+        return tryExtractBlockSection(
                 sectionIndex,
                 computeSectionRelStarts(),
                 buildEffectivePaletteToRuntimeIdMap(fallbackRuntimeLookup));
@@ -260,7 +260,7 @@ public record RawChunkFrameSnapshot(
      * Zero-unpack extractor reusing chunk-level precomputed {@code relStarts} and
      * {@code palMap} across all sections of a chunk.
      */
-    public LcaModeABlockSection tryExtractModeABlockSection(
+    public LcaBlockSection tryExtractBlockSection(
             int sectionIndex,
             int[] relStarts,
             int[] palMap
@@ -281,7 +281,7 @@ public record RawChunkFrameSnapshot(
         if (limit <= start + 2) {
             return null;
         }
-        return LcaModeABlockSection.tryExtractFromChunkFrame(chunkFrame, start, limit, palMap);
+        return LcaBlockSection.tryExtractFromChunkFrame(chunkFrame, start, limit, palMap);
     }
 
     /**

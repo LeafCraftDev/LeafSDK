@@ -4,7 +4,6 @@ import io.github.dailystruggle.bit.BitHealth;
 import io.github.dailystruggle.bit.BuiltInTestable;
 import io.github.dailystruggle.bit.PbitResult;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -32,8 +31,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
  * LeafCraft Anvil (`r.X.Z.lca`) region-file reader, sub-chunk section probe,
  * and `BuiltInTestable` verifier (`anvil-api-ADR-003`, `anvil-api-ADR-002`, `ADR-077`).
  *
- * <p>Implements zero-LZ direct section decoding (`Mode A`, `codec1 = 0`) and optional per-chunk
- * pure-Java `LCD2` (`0x4C44` `"LD"` Atomic Dictionary + 12-bit Huffman) wrapper decoding (`Mode B`, `codec1 = 1`),
+ * <p>Implements zero-LZ direct section decoding (`0-LZ`, reserved chunk pointer bit `28 = 0`),
  * $O(1)$ inline uniform-section resolution (`bit 15 == 1` in `uint16 sectionOffsets[i]`), dynamically chained
  * shared dictionary traversal (`nextSegmentLinkTrailer`), and Continuous Built-In Test (`CBIT`) tripwires `T1..T8`.</p>
  *
@@ -175,7 +173,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         final long headerChecksum;
         final long rootHeaderWord;
         final long rootTrailerWord;
-        final boolean patternOnly;
         final LcaSectionCodec.ParsedHeaderAndDict parsed;
 
         FastDictCacheSlot(
@@ -183,14 +180,12 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 long headerChecksum,
                 long rootHeaderWord,
                 long rootTrailerWord,
-                boolean patternOnly,
                 LcaSectionCodec.ParsedHeaderAndDict parsed
         ) {
             this.regionBytesRef = regionBytesRef;
             this.headerChecksum = headerChecksum;
             this.rootHeaderWord = rootHeaderWord;
             this.rootTrailerWord = rootTrailerWord;
-            this.patternOnly = patternOnly;
             this.parsed = parsed;
         }
     }
@@ -273,7 +268,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
 
             byte[] lcaBytes;
             try (LcaRegionWriter.LcaLiveArchive archive =
-                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false)) {
+                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671)) {
                 archive.saveChunkCoW(0, 0, root);
                 lcaBytes = archive.toByteArray();
             }
@@ -399,20 +394,27 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         }
     }
 
+    static void verifyReservedPointerBitZero(long ptr, int rx, int rz) throws CorruptRegionEntryException {
+        if (((ptr >>> 28) & 1L) != 0L) {
+            throw new CorruptRegionEntryException(
+                    "CBIT T3: Unsupported reserved chunk pointer bit 28 set at (" + rx + "," + rz + ")");
+        }
+    }
+
     static AnvilReader.ChunkEntry decodeChunkFromRawSlab(
             LcaSectionCodec.ParsedHeaderAndDict meta,
             int rx,
             int rz,
             int ptrByteOffset,
             long ptrBefore,
-            int codec1,
             int exactByteLen20,
             int generation8,
             byte[] rawSlab
     ) throws IOException {
-        ChunkSlabView snap = buildSlabViewFromCopy(
-                rx, rz, ptrByteOffset, ptrBefore, codec1, exactByteLen20, generation8,
-                rawSlab, meta.sectionCount, null);
+        verifyReservedPointerBitZero(ptrBefore, rx, rz);
+        ChunkSlabView snap = new ChunkSlabView(
+                rx, rz, ptrByteOffset, ptrBefore, exactByteLen20, generation8,
+                rawSlab, 0, rawSlab.length);
         return decodeChunkFromFrame(meta, snap, rx, rz);
     }
 
@@ -422,21 +424,20 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
             int rz,
             int ptrByteOffset,
             long ptrBefore,
-            int codec1,
             int exactByteLen20,
             int generation8,
             byte[] rawSlab
     ) throws IOException {
-        ChunkSlabView snap = buildSlabViewFromCopy(
-                rx, rz, ptrByteOffset, ptrBefore, codec1, exactByteLen20, generation8,
-                rawSlab, meta.sectionCount, null);
+        verifyReservedPointerBitZero(ptrBefore, rx, rz);
+        ChunkSlabView snap = new ChunkSlabView(
+                rx, rz, ptrByteOffset, ptrBefore, exactByteLen20, generation8,
+                rawSlab, 0, rawSlab.length);
         return encodeChunkNbtBytesFromFrame(meta, snap, rx, rz);
     }
 
     private static byte[] encodeChunkNbtBytesFromFrame(
             LcaSectionCodec.ParsedHeaderAndDict meta, ChunkSlabView snap, int rx, int rz
     ) throws IOException {
-        snap.ensureBodyDecompressed(meta.sectionCount, meta);
         byte[] frame = snap.frameBytes;
         int fOff = snap.frameOffset;
         int frameLen = snap.frameLength;
@@ -480,7 +481,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
     private static AnvilReader.ChunkEntry decodeChunkFromFrame(
             LcaSectionCodec.ParsedHeaderAndDict meta, ChunkSlabView snap, int rx, int rz
     ) throws IOException {
-        snap.ensureBodyDecompressed(meta.sectionCount, meta);
         byte[] frame = snap.frameBytes;
         int fOff = snap.frameOffset;
         int frameLen = snap.frameLength;
@@ -568,7 +568,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                     && !root.containsKey("Status")) {
                 root.put("Status", LcaSectionCodec.decodeStatusOrdinal(statusOrdinal));
             }
-            return new AnvilReader.ChunkEntry(snap.codec1 == 0 ? 3 : 5, snap.exactByteLen20, root);
+            return new AnvilReader.ChunkEntry(3, snap.exactByteLen20, root);
         }
 
         root.putIfAbsent("xPos", (meta.regionX << 5) + rx);
@@ -733,7 +733,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         }
 
         root.put("sections", new Nbt.NbtList(Nbt.TAG_COMPOUND, sectionCompounds));
-        return new AnvilReader.ChunkEntry(snap.codec1 == 0 ? 3 : 5, snap.exactByteLen20, root);
+        return new AnvilReader.ChunkEntry(3, snap.exactByteLen20, root);
     }
 
     /**
@@ -886,6 +886,10 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         int formatVersion = LcaSectionCodec.readUint16BE(regionBytes, 0x08);
         if (!isSupportedFormatVersion(formatVersion)) {
             throw new CorruptRegionEntryException("CBIT T1: Unsupported .lca formatVersion");
+        }
+        int flags = regionBytes[0x0B] & 0xFF;
+        if ((flags & 0x08) != 0) {
+            throw new CorruptRegionEntryException("CBIT T1: Unsupported reserved superblock flags bit 3 set");
         }
         int minSectionY = LcaSectionCodec.readIntBE(regionBytes, 0x14);
         int sectionCount = LcaSectionCodec.readUint16BE(regionBytes, 0x18);
@@ -1164,35 +1168,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         int syMin = (minY == Integer.MIN_VALUE) ? Integer.MIN_VALUE : Math.floorDiv(minY, 16);
         int syMax = (maxY == Integer.MAX_VALUE) ? Integer.MAX_VALUE : Math.floorDiv(maxY, 16);
 
-        if (snap.modeBBodyDeferred) {
-            boolean needsBody = hasSlabLocalPalette || (decodeHeightmap && hasResidualNbt);
-            if (!needsBody) {
-                if (frameLen < sectionDirEnd) {
-                    throw new CorruptRegionEntryException("CBIT T5: ChunkFrame header too short (" + frameLen + ")");
-                }
-                for (int i = 0; i < sectionCount; i++) {
-                    int sectionY = sb.minSectionY + i;
-                    if (sectionY < syMin || sectionY > syMax) continue;
-                    int entry16 = LcaSectionCodec.readUint16BE(frame, fOff + 24 + (i << 1));
-                    if (entry16 != 0 && (entry16 & 0x8000) == 0) {
-                        needsBody = true;
-                        break;
-                    }
-                }
-            }
-            if (needsBody) {
-                if (preParsedMeta == null && regionBytes != null) {
-                    preParsedMeta = (sb.formatVersion < LCA_FORMAT_VERSION_V3 && hasSlabLocalPalette && stripProperties)
-                            ? INSTANCE.resolveFastPatternDictOnly(regionBytes, regionLength, sb, recoveryReport)
-                            : INSTANCE.parseAndValidateSuperblockAndDict(regionBytes, regionLength, recoveryReport);
-                }
-                snap.ensureBodyDecompressed(sectionCount, preParsedMeta);
-                frame = snap.frameBytes;
-                fOff = snap.frameOffset;
-                frameLen = snap.frameLength;
-            }
-        }
-
         int residualRelStart = hasResidualNbt
                 ? sectionDirEnd + (residualNbtRelOffset << unitShift)
                 : frameLen;
@@ -1200,15 +1175,8 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         LcaSectionCodec.ScratchArena arena = LcaSectionCodec.scratch();
         int[] entries = arena.sectionEntries.length >= sectionCount ? arena.sectionEntries : new int[sectionCount];
         int[] relStarts = arena.sectionRelStarts.length >= sectionCount ? arena.sectionRelStarts : new int[sectionCount];
-        if (snap.modeBBodyDeferred) {
-            for (int i = 0; i < sectionCount; i++) {
-                entries[i] = LcaSectionCodec.readUint16BE(frame, fOff + 24 + (i << 1));
-                relStarts[i] = -1;
-            }
-        } else {
-            relStarts = computeSectionRelStarts(
-                    frame, fOff, frameLen, sectionCount, sectionDirEnd, residualRelStart, scale4B, entries, relStarts);
-        }
+        relStarts = computeSectionRelStarts(
+                frame, fOff, frameLen, sectionCount, sectionDirEnd, residualRelStart, scale4B, entries, relStarts);
 
         List<String> canonicalStates;
         List<String> baseBlockNames;
@@ -1251,7 +1219,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         List<String> targetStateDict = stripProperties ? baseBlockNames : canonicalStates;
 
         int residualRelEnd = LcaSectionCodec.findResidualRelEnd(relStarts, sectionCount, residualRelStart, frameLen);
-        LcaSectionCodec.ChunkPatchTail patchTail = (!snap.modeBBodyDeferred && hasResidualNbt)
+        LcaSectionCodec.ChunkPatchTail patchTail = hasResidualNbt
                 ? LcaSectionCodec.locateAndDecodeChunkPatchTail(
                         frame, fOff, frameLen, residualRelStart, residualRelEnd,
                         sectionCount, sectionDirEnd, scale4B, hasSlabLocalPalette,
@@ -1386,82 +1354,32 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         final int rz;
         final int ptrByteOffset;
         final long ptrBefore;
-        final int codec1;
         final int exactByteLen20;
         final int generation8;
-        byte[] frameBytes;
-        int frameOffset;
-        int frameLength;
-        boolean modeBBodyDeferred;
+        final byte[] frameBytes;
+        final int frameOffset;
+        final int frameLength;
 
         ChunkSlabView(
                 int rx,
                 int rz,
                 int ptrByteOffset,
                 long ptrBefore,
-                int codec1,
                 int exactByteLen20,
                 int generation8,
                 byte[] frameBytes,
                 int frameOffset,
                 int frameLength
         ) {
-            this(rx, rz, ptrByteOffset, ptrBefore, codec1, exactByteLen20, generation8,
-                    frameBytes, frameOffset, frameLength, false);
-        }
-
-        ChunkSlabView(
-                int rx,
-                int rz,
-                int ptrByteOffset,
-                long ptrBefore,
-                int codec1,
-                int exactByteLen20,
-                int generation8,
-                byte[] frameBytes,
-                int frameOffset,
-                int frameLength,
-                boolean modeBBodyDeferred
-        ) {
             this.rx = rx;
             this.rz = rz;
             this.ptrByteOffset = ptrByteOffset;
             this.ptrBefore = ptrBefore;
-            this.codec1 = codec1;
             this.exactByteLen20 = exactByteLen20;
             this.generation8 = generation8;
             this.frameBytes = frameBytes;
             this.frameOffset = frameOffset;
             this.frameLength = frameLength;
-            this.modeBBodyDeferred = modeBBodyDeferred;
-        }
-
-        void ensureBodyDecompressed(int sectionCount) throws IOException {
-            ensureBodyDecompressed(sectionCount, null);
-        }
-
-        void ensureBodyDecompressed(int sectionCount, LcaSectionCodec.ParsedHeaderAndDict meta) throws IOException {
-            if (!modeBBodyDeferred) {
-                return;
-            }
-            int headerLen = 24 + (sectionCount << 1);
-            int headerWords = (headerLen + 7) >>> 3;
-            int compStart = frameOffset + headerLen + headerWords;
-            int compLen = frameLength - (headerLen + headerWords);
-            if (compLen <= 0) {
-                byte[] headerOnly = Arrays.copyOfRange(frameBytes, frameOffset, frameOffset + headerLen);
-                this.frameBytes = headerOnly;
-                this.frameOffset = 0;
-                this.frameLength = headerOnly.length;
-                this.modeBBodyDeferred = false;
-                return;
-            }
-            byte[] fullFrame = LcaSectionCodec.decodeModeBBodyToFullFrame(
-                    frameBytes, frameOffset, headerLen, compStart, compLen, meta);
-            this.frameBytes = fullFrame;
-            this.frameOffset = 0;
-            this.frameLength = fullFrame.length;
-            this.modeBBodyDeferred = false;
         }
 
         boolean verifyTearFree(byte[] regionBytes) {
@@ -1470,53 +1388,13 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         }
     }
 
-    private static ChunkSlabView buildSlabViewFromCopy(
-            int rx,
-            int rz,
-            int ptrByteOffset,
-            long ptrBefore,
-            int codec1,
-            int exactByteLen20,
-            int generation8,
-            byte[] slabCopy,
-            int sectionCount,
-            RecoveryReport recoveryReport
-    ) throws IOException {
-        if (codec1 == 1) {
-            int headerLen = 24 + (sectionCount << 1);
-            int headerWords = (headerLen + 7) >>> 3;
-            if (slabCopy.length >= headerLen + headerWords) {
-                int healed = LcaSectionCodec.verifyAndHealChunkHeaderSecDed(
-                        slabCopy, 0, headerLen, headerLen);
-                if (healed >= 0
-                        && (LcaSectionCodec.readIntBE(slabCopy, 0) & CHUNK_FRAME_SELF_TAG_MASK)
-                                == CHUNK_FRAME_SELF_TAG_MAGIC) {
-                    if (healed > 0 && recoveryReport != null) {
-                        recoveryReport.chunkHeaderSecDedHealedWords += healed;
-                        recoveryReport.diagnostics.add("ChunkFrame header SEC-DED healed " + healed
-                                + " word(s) in (" + rx + "," + rz + ")");
-                    }
-                    return new ChunkSlabView(
-                            rx, rz, ptrByteOffset, ptrBefore, codec1, exactByteLen20, generation8,
-                            slabCopy, 0, slabCopy.length, true);
-                }
-            }
-            throw new CorruptRegionEntryException(
-                    "CBIT T3c: Unrecoverable double-bit corruption in Mode B ChunkFrame header at ("
-                            + rx + "," + rz + ")");
-        }
-        return new ChunkSlabView(
-                rx, rz, ptrByteOffset, ptrBefore, codec1, exactByteLen20, generation8,
-                slabCopy, 0, slabCopy.length, false);
-    }
-
     private ChunkSlabView resolveChunkSlab(
             byte[] regionBytes,
             int regionLength,
             int sectionCount,
             int rx,
             int rz,
-            boolean forceCopyForModeA,
+            boolean forceCopy,
             RecoveryReport recoveryReport
     ) throws IOException {
         int chunkIdx = (rx & 31) | ((rz & 31) << 5);
@@ -1544,13 +1422,13 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 }
             }
             long slabOffset35 = ptrBefore >>> 29;
-            int codec1 = (int) ((ptrBefore >>> 28) & 1L);
             int exactByteLen20 = (int) ((ptrBefore >>> 8) & 0xFFFFFL);
             int generation8 = (int) (ptrBefore & 0xFFL);
 
             if (slabOffset35 == 0 || exactByteLen20 == 0) {
                 return null;
             }
+            verifyReservedPointerBitZero(ptrBefore, rx, rz);
 
             long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
             long actualPayloadLen = exactByteLen20;
@@ -1563,9 +1441,9 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                         + payloadStartOffset + " len=" + actualPayloadLen + " fileLen=" + regionLength);
             }
 
-            if (codec1 == 0 && !forceCopyForModeA) {
+            if (!forceCopy) {
                 return new ChunkSlabView(
-                        rx, rz, ptrByteOffset, ptrBefore, codec1, (int) actualPayloadLen, generation8,
+                        rx, rz, ptrByteOffset, ptrBefore, (int) actualPayloadLen, generation8,
                         regionBytes, (int) payloadStartOffset, (int) actualPayloadLen);
             }
 
@@ -1585,9 +1463,9 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 continue;
             }
 
-            return buildSlabViewFromCopy(
-                    rx, rz, ptrByteOffset, ptrBefore, codec1, (int) actualPayloadLen, generation8,
-                    slabCopy, sectionCount, recoveryReport);
+            return new ChunkSlabView(
+                    rx, rz, ptrByteOffset, ptrBefore, (int) actualPayloadLen, generation8,
+                    slabCopy, 0, slabCopy.length);
         }
         throw new CorruptRegionEntryException("CBIT T8: Concurrent chunk pointer mutation did not stabilize after retry");
     }
@@ -1614,7 +1492,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
     public static final class RecoveryReport {
         private int secDedHealedPointers;
         private int slabScanReconstructedPointers;
-        private int chunkHeaderSecDedHealedWords;
         private int dictSecDedHealedWords;
         private int quarantinedSections;
         private final List<String> diagnostics = new CopyOnWriteArrayList<>();
@@ -1625,10 +1502,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
 
         public int slabScanReconstructedPointers() {
             return slabScanReconstructedPointers;
-        }
-
-        public int chunkHeaderSecDedHealedWords() {
-            return chunkHeaderSecDedHealedWords;
         }
 
         public int dictSecDedHealedWords() {
@@ -1650,9 +1523,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
      * <ol>
      *   <li><b>Tier 1 (Extended Hamming `(72, 64)` SEC-DED):</b> Repairs any single-bit flip in the
      *       `uint64[1024]` pointer directory (`0x0040..0x203F`) in $O(1)$ using the 1,024-byte
-     *       SEC-DED syndrome table, repairs any 1-bit flip in Layer 2 dictionary segments, and
-     *       repairs any 1-bit flip in uncompressed `Mode B` `ChunkFrame` headers using their inline
-     *       `headerWords` SEC-DED syndromes.</li>
+     *       SEC-DED syndrome table and repairs any 1-bit flip in Layer 2 dictionary segments.</li>
      *   <li><b>Tier 2 (Self-Describing Slab Reverse-Scan):</b> When a pointer suffers multi-bit
      *       corruption (`DED`), zeroing, or offset variation (`CBIT T3b`), scans the `256B` sub-slab
      *       pool for self-describing {@code 0x5800_0000 | (chunkIdx << 16)} headers and reconstructs the
@@ -1680,7 +1551,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         int secDedOff = (int) (lodOffsetAndLen & 0xFFFF_FFFFL);
         boolean hasSecDed = (meta.flags & 16) != 0;
         int headerLen = 24 + (meta.sectionCount << 1);
-        int headerWords = (headerLen + 7) >>> 3;
 
         boolean[] needsSlabScan = new boolean[1024];
         boolean anyNeedsScan = false;
@@ -1713,20 +1583,11 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
             if (ptr != 0L) {
                 long slabOff = (ptr >>> 29) << SLAB_SHIFT;
                 int byteLen = (int) ((ptr >>> 8) & 0xFFFFFL);
-                int codec1 = (int) ((ptr >>> 28) & 1L);
-                if (slabOff < meta.slabPoolBaseOffset || slabOff + byteLen > regionBytes.length - FOOTER_SIZE) {
+                boolean reservedBitSet = ((ptr >>> 28) & 1L) != 0L;
+                if (reservedBitSet || slabOff < meta.slabPoolBaseOffset || slabOff + byteLen > regionBytes.length - FOOTER_SIZE) {
                     needsSlabScan[chunkIdx] = true;
                     anyNeedsScan = true;
                 } else {
-                    if (codec1 == 1 && slabOff + headerLen + headerWords <= regionBytes.length - FOOTER_SIZE) {
-                        int hdrHealed = LcaSectionCodec.verifyAndHealChunkHeaderSecDed(
-                                regionBytes, (int) slabOff, headerLen, (int) slabOff + headerLen);
-                        if (hdrHealed > 0) {
-                            report.chunkHeaderSecDedHealedWords += hdrHealed;
-                            report.diagnostics.add("Tier-1 ChunkFrame header SEC-DED healed " + hdrHealed
-                                    + " word(s) in chunkIdx=" + chunkIdx);
-                        }
-                    }
                     int dvWord = LcaSectionCodec.readIntBE(regionBytes, (int) slabOff);
                     if ((dvWord & CHUNK_FRAME_SELF_TAG_MASK) != CHUNK_FRAME_SELF_TAG_MAGIC
                             || ((dvWord >>> 16) & 0x03FF) != chunkIdx) {
@@ -1747,23 +1608,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 if (bytePos + headerLen > limitBytes) {
                     continue;
                 }
-                int avail = limitBytes - bytePos;
-                boolean slabModeB = probeLooksLikeModeB(regionBytes, bytePos, headerLen, headerWords, avail);
-                int hdrHealed = 0;
-                byte[] healedHeaderScratch = null;
                 int dvWord = LcaSectionCodec.readIntBE(regionBytes, bytePos);
-                if (slabModeB && avail >= headerLen + headerWords) {
-                    healedHeaderScratch = Arrays.copyOfRange(regionBytes, bytePos, bytePos + headerLen + headerWords);
-                    int candHealed = LcaSectionCodec.verifyAndHealChunkHeaderSecDed(
-                            healedHeaderScratch, 0, headerLen, headerLen);
-                    if (candHealed >= 0) {
-                        int candDv = LcaSectionCodec.readIntBE(healedHeaderScratch, 0);
-                        if ((candDv & CHUNK_FRAME_SELF_TAG_MASK) == CHUNK_FRAME_SELF_TAG_MAGIC) {
-                            dvWord = candDv;
-                            hdrHealed = candHealed;
-                        }
-                    }
-                }
                 if ((dvWord & CHUNK_FRAME_SELF_TAG_MASK) != CHUNK_FRAME_SELF_TAG_MAGIC) {
                     continue;
                 }
@@ -1772,16 +1617,12 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 if (!needsSlabScan[slabChunkIdx]) {
                     continue;
                 }
-                if (hdrHealed > 0 && healedHeaderScratch != null) {
-                    System.arraycopy(healedHeaderScratch, 0, regionBytes, bytePos, headerLen + headerWords);
-                    report.chunkHeaderSecDedHealedWords += hdrHealed;
-                }
                 int exactLen = estimateSelfDescribingChunkLengthStatic(
-                        regionBytes, bytePos, meta.sectionCount, slabModeB, limitBytes);
+                        regionBytes, bytePos, meta.sectionCount, limitBytes);
                 if (exactLen < headerLen || bytePos + exactLen > limitBytes) {
                     continue;
                 }
-                long reconstructedPtr = LcaRegionWriter.packChunkPointer64(slab, slabModeB, exactLen, 1);
+                long reconstructedPtr = LcaRegionWriter.packChunkPointer64(slab, exactLen, 1);
                 setVolatileLongBE(regionBytes, ptrPos, reconstructedPtr);
                 if (hasSecDed) {
                     regionBytes[secDedOff + slabChunkIdx] =
@@ -1796,68 +1637,10 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         return report;
     }
 
-    static boolean probeLooksLikeModeB(
-            byte[] probe, int headerLen, int headerWords, int avail
-    ) {
-        return probeLooksLikeModeB(probe, 0, headerLen, headerWords, avail);
-    }
-    static boolean probeLooksLikeModeB(
-            byte[] buf, int offset, int headerLen, int headerWords, int avail
-    ) {
-        if (buf == null || avail < headerLen + headerWords || offset < 0 || offset + headerLen + headerWords > buf.length) {
-            return false;
-        }
-        int compOff = offset + headerLen + headerWords;
-        byte[] scratch = Arrays.copyOfRange(buf, offset, compOff);
-        int healed = LcaSectionCodec.verifyAndHealChunkHeaderSecDed(scratch, 0, headerLen, headerLen);
-        if (healed < 0 || healed > 2) {
-            return false;
-        }
-        int dvWord = LcaSectionCodec.readIntBE(scratch, 0);
-        if ((dvWord & CHUNK_FRAME_SELF_TAG_MASK) != CHUNK_FRAME_SELF_TAG_MAGIC) {
-            return false;
-        }
-        if (avail >= headerLen + headerWords + 2 && compOff + 2 <= buf.length
-                && (buf[compOff] & 0xFF) == 0x4C
-                && (buf[compOff + 1] & 0xFF) == 0x44) {
-            if (avail >= headerLen + headerWords + 6 && compOff + 6 <= buf.length) {
-                int compBodyLen = ((buf[compOff + 3] & 0xFF) << 16)
-                        | ((buf[compOff + 4] & 0xFF) << 8)
-                        | (buf[compOff + 5] & 0xFF);
-                return compBodyLen >= 9;
-            }
-            return true;
-        }
-        int chunkFlags = scratch[21] & 0xFF;
-        int residualRel = LcaSectionCodec.readUint16BE(scratch, 22);
-        return (chunkFlags & 1) == 0 && residualRel == 0;
-    }
-
     static int estimateSelfDescribingChunkLengthStatic(
             byte[] buf, int frameStart, int sectionCount, int limitBytes
     ) {
-        return estimateSelfDescribingChunkLengthStatic(buf, frameStart, sectionCount, false, limitBytes);
-    }
-
-    static int estimateSelfDescribingChunkLengthStatic(
-            byte[] buf, int frameStart, int sectionCount, boolean modeBLcd2, int limitBytes
-    ) {
         int sectionDirEnd = 24 + (sectionCount << 1);
-        if (modeBLcd2) {
-            int headerWords = (sectionDirEnd + 7) >>> 3;
-            int compStart = frameStart + sectionDirEnd + headerWords;
-            if (compStart + 9 <= limitBytes
-                    && (buf[compStart] & 0xFF) == 0x4C
-                    && (buf[compStart + 1] & 0xFF) == 0x44) {
-                int compBodyLen = ((buf[compStart + 3] & 0xFF) << 16)
-                        | ((buf[compStart + 4] & 0xFF) << 8)
-                        | (buf[compStart + 5] & 0xFF);
-                if (compBodyLen >= 9 && compStart + compBodyLen <= limitBytes) {
-                    return sectionDirEnd + headerWords + compBodyLen;
-                }
-            }
-            return Math.min(sectionDirEnd + headerWords, limitBytes - frameStart);
-        }
         int chunkFlags = buf[frameStart + 21] & 0xFF;
         boolean hasResidualNbt = (chunkFlags & 1) != 0;
         boolean scale4B = (chunkFlags & 4) != 0;
@@ -1942,26 +1725,52 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                     pos = secEnd;
                 }
             } else if ((bpFlags & 1024) != 0 && pos < limitBytes) {
+                int slabEnd = limitBytes;
                 for (int s = ((pos - frameStart + 255) >>> SLAB_SHIFT); ; s++) {
                     int candEnd = frameStart + (s << SLAB_SHIFT);
                     if (candEnd >= limitBytes) {
-                        int trimmed = candEnd;
-                        while (trimmed > pos && buf[trimmed - 1] == 0) {
-                            trimmed--;
-                        }
-                        pos = trimmed;
+                        slabEnd = limitBytes;
                         break;
                     }
                     long maybeCanary = (long) LONG_BE_VIEW.get(buf, candEnd);
                     int maybeDv = LcaSectionCodec.readIntBE(buf, candEnd);
                     if (maybeCanary == LCA_FOOTER_CANARY_MAGIC
                             || (maybeDv & CHUNK_FRAME_SELF_TAG_MASK) == CHUNK_FRAME_SELF_TAG_MAGIC) {
-                        int trimmed = candEnd;
-                        while (trimmed > pos && buf[trimmed - 1] == 0) {
-                            trimmed--;
-                        }
-                        pos = trimmed;
+                        slabEnd = candEnd;
                         break;
+                    }
+                }
+                if ((bpFlags & 4096) == 0) {
+                    // Uncompressed binary NBT root compound: skip exact compound to preserve trailing TAG_End (0x00) bytes
+                    java.io.ByteArrayInputStream bais = new java.io.ByteArrayInputStream(buf, pos, slabEnd - pos);
+                    java.io.DataInputStream dis = new java.io.DataInputStream(bais);
+                    byte rootType = dis.readByte();
+                    if (rootType == Nbt.TAG_COMPOUND) {
+                        int nameLen = dis.readUnsignedShort();
+                        if (nameLen > 0) {
+                            dis.skipBytes(nameLen);
+                        }
+                        Nbt.skipPayload(dis, Nbt.TAG_COMPOUND);
+                        pos = slabEnd - bais.available();
+                    } else {
+                        pos = slabEnd;
+                    }
+                } else {
+                    // DEFLATE-compressed residual NBT: advance to exact end of zlib stream (preserves 0x00 checksum bytes)
+                    java.util.zip.Inflater inf = new java.util.zip.Inflater(false);
+                    try {
+                        inf.setInput(buf, pos, slabEnd - pos);
+                        byte[] drain = new byte[512];
+                        while (!inf.finished() && !inf.needsInput()) {
+                            int n = inf.inflate(drain);
+                            if (n == 0 && inf.needsDictionary()) {
+                                break;
+                            }
+                        }
+                        int consumed = inf.getTotalIn();
+                        pos = (consumed > 0 && pos + consumed <= slabEnd) ? (pos + consumed) : slabEnd;
+                    } finally {
+                        inf.end();
                     }
                 }
             }
@@ -2022,195 +1831,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
             // Fall through to safe air fallback
         }
         return "minecraft:air";
-    }
-
-    /**
-     * Fast path for `hasSlabLocalPalette = 1` Mode B window reads: extracts the Layer 2 pattern
-     * arena (with `(72, 64)` SEC-DED verification) without allocating `String` or `List` objects
-     * for unused global `BlockState`/`Biome` entries.
-     */
-    LcaSectionCodec.ParsedHeaderAndDict resolveFastPatternDictOnly(
-            byte[] regionBytes, int regionLength, SuperblockFastMeta sb, RecoveryReport recoveryReport
-    ) throws CorruptRegionEntryException {
-        long actualChecksum = (long) LONG_BE_VIEW.get(regionBytes, 0x38);
-        long dictOffsetAndLen = (long) LONG_BE_VIEW.get(regionBytes, 0x20);
-        int rootDictOffset = (int) (dictOffsetAndLen & 0xFFFF_FFFFL);
-        int rootDictCapacity = (int) (dictOffsetAndLen >>> 32);
-        if (rootDictOffset != DICT_ROOT_OFFSET
-                || rootDictCapacity < 16
-                || (long) rootDictOffset + rootDictCapacity > regionLength - FOOTER_SIZE) {
-            throw new CorruptRegionEntryException("CBIT T5: Invalid root dictionary bounds");
-        }
-        long rootHeaderWord = (long) LONG_BE_VIEW.get(regionBytes, rootDictOffset);
-        long rootTrailerWord = (long) LONG_BE_VIEW.get(regionBytes, rootDictOffset + rootDictCapacity - 8);
-        int ringIdx = (System.identityHashCode(regionBytes) ^ (int) actualChecksum) & FAST_DICT_RING_MASK;
-        if (recoveryReport == null) {
-            FastDictCacheSlot cachedSlot = FAST_DICT_RING[ringIdx];
-            if (cachedSlot != null
-                    && cachedSlot.regionBytesRef == regionBytes
-                    && cachedSlot.headerChecksum == actualChecksum
-                    && cachedSlot.rootHeaderWord == rootHeaderWord
-                    && cachedSlot.rootTrailerWord == rootTrailerWord) {
-                return cachedSlot.parsed;
-            }
-        }
-        int segOffset = rootDictOffset;
-        int segCap = rootDictCapacity;
-        int segmentHops = 0;
-        byte[] singleArena = null;
-        ByteArrayOutputStream multiArena = null;
-
-        while (true) {
-            if (++segmentHops > MAX_DICT_CHAIN_SEGMENTS) {
-                throw new CorruptRegionEntryException("CBIT T5: Dictionary continuation chain exceeded "
-                        + MAX_DICT_CHAIN_SEGMENTS + " segments");
-            }
-            if (segOffset < DICT_ROOT_OFFSET || segCap < 16 || (long) segOffset + segCap > regionLength - FOOTER_SIZE) {
-                throw new CorruptRegionEntryException("CBIT T5: Dictionary segment out of file bounds");
-            }
-            int segPayloadLimit = segOffset + segCap - 8;
-            long trailer = (long) LONG_BE_VIEW.get(regionBytes, segPayloadLimit);
-            if ((trailer & 2L) != 0) {
-                int dictHealed = LcaSectionCodec.verifyAndHealDictSegmentSecDed(
-                        regionBytes, segOffset, segCap);
-                if (dictHealed < 0) {
-                    throw new CorruptRegionEntryException(
-                            "CBIT T5: Unrecoverable double-bit error (DED) in Layer 2 dictionary segment");
-                }
-                if (dictHealed > 0 && recoveryReport != null) {
-                    recoveryReport.dictSecDedHealedWords += dictHealed;
-                }
-            }
-            int usedPayloadBytes = LcaSectionCodec.readUint16BE(regionBytes, segOffset + 6);
-            int activeEnd = segOffset + 8 + usedPayloadBytes;
-            int pos = skipDictSegmentEntriesToPattern(regionBytes, segOffset, segCap, sb.formatVersion);
-            if (pos < activeEnd) {
-                int sliceLen = activeEnd - pos;
-                if (singleArena == null && multiArena == null) {
-                    singleArena = Arrays.copyOfRange(regionBytes, pos, activeEnd);
-                } else {
-                    if (multiArena == null) {
-                        multiArena = new ByteArrayOutputStream(singleArena.length + sliceLen);
-                        multiArena.write(singleArena, 0, singleArena.length);
-                        singleArena = null;
-                    }
-                    multiArena.write(regionBytes, pos, sliceLen);
-                }
-            }
-            int nextRelSlabs32 = (int) (trailer >>> 32);
-            int nextCapSlabs24 = (int) ((trailer >>> 8) & 0xFFFFFFL);
-            if (nextRelSlabs32 == 0) {
-                break;
-            }
-            segOffset = (segOffset & ~0xFF) + (nextRelSlabs32 << SLAB_SHIFT);
-            segCap = nextCapSlabs24 << SLAB_SHIFT;
-        }
-
-        byte[] patternArena;
-        if (multiArena != null) {
-            patternArena = multiArena.toByteArray();
-        } else if (singleArena != null) {
-            patternArena = singleArena;
-        } else {
-            patternArena = LcaSectionCodec.EMPTY_BYTES;
-        }
-        LcaSectionCodec.ParsedHeaderAndDict parsed = new LcaSectionCodec.ParsedHeaderAndDict(
-                sb.formatVersion,
-                regionBytes[0x0A] & 0xFF,
-                0, 0, sb.minSectionY, sb.sectionCount, 0,
-                regionBytes[0x0B] & 0xFF, 0L,
-                Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
-                Collections.emptyList(), Collections.emptyList(),
-                patternArena);
-        if (recoveryReport == null) {
-            FAST_DICT_RING[ringIdx] = new FastDictCacheSlot(
-                    regionBytes, actualChecksum, rootHeaderWord, rootTrailerWord, true, parsed);
-        }
-        return parsed;
-    }
-
-    private static int skipDictSegmentEntriesToPattern(
-            byte[] segBuf, int segOffset, int segCap, int formatVersion
-    ) throws CorruptRegionEntryException {
-        int segPayloadLimit = segOffset + segCap - 8;
-        int usedPayloadBytes = LcaSectionCodec.readUint16BE(segBuf, segOffset + 6);
-        int activeEnd = segOffset + 8 + usedPayloadBytes;
-        if (activeEnd > segPayloadLimit) {
-            throw new CorruptRegionEntryException("CBIT T5: Dictionary segment header corrupt");
-        }
-        if (formatVersion >= LCA_FORMAT_VERSION_V3) {
-            int segStateCount = LcaSectionCodec.readUint16BE(segBuf, segOffset);
-            int segBiomeCount = LcaSectionCodec.readUint16BE(segBuf, segOffset + 2);
-            int segBaseBlockCount = LcaSectionCodec.readUint16BE(segBuf, segOffset + 4);
-            if (segBiomeCount > 16384 || (usedPayloadBytes != 0 && usedPayloadBytes < 2)) {
-                throw new CorruptRegionEntryException("CBIT T5: Factored v3 dictionary segment header corrupt");
-            }
-            if (usedPayloadBytes == 0) {
-                if (segStateCount != 0 || segBiomeCount != 0 || segBaseBlockCount != 0) {
-                    throw new CorruptRegionEntryException("CBIT T5: Non-zero counts in zero-payload v3 dict segment");
-                }
-                return activeEnd;
-            }
-            int segPropTupleCount = LcaSectionCodec.readUint16BE(segBuf, segOffset + 8);
-            int pos = segOffset + 10;
-            for (int i = 0; i < segBaseBlockCount; i++) {
-                int utfLen = LcaSectionCodec.readVarInt(segBuf, pos, activeEnd);
-                pos += LcaSectionCodec.varIntLen(utfLen);
-                if (utfLen < 0 || pos + utfLen > activeEnd) {
-                    throw new CorruptRegionEntryException("CBIT T5: Truncated v3 BaseBlock entry");
-                }
-                pos += utfLen;
-            }
-            for (int i = 0; i < segPropTupleCount; i++) {
-                int utfLen = LcaSectionCodec.readVarInt(segBuf, pos, activeEnd);
-                pos += LcaSectionCodec.varIntLen(utfLen);
-                if (utfLen < 2 || pos + utfLen > activeEnd) {
-                    throw new CorruptRegionEntryException("CBIT T5: Truncated v3 PropTuple entry");
-                }
-                pos += utfLen;
-            }
-            for (int i = 0; i < segStateCount; i++) {
-                int baseId = LcaSectionCodec.readVarInt(segBuf, pos, activeEnd);
-                pos += LcaSectionCodec.varIntLen(baseId);
-                int propPlusOne = LcaSectionCodec.readVarInt(segBuf, pos, activeEnd);
-                pos += LcaSectionCodec.varIntLen(propPlusOne);
-                if (pos + 4 > activeEnd) {
-                    throw new CorruptRegionEntryException("CBIT T5: Truncated v3 BlockState entry");
-                }
-                pos += 4;
-            }
-            for (int i = 0; i < segBiomeCount; i++) {
-                int utfLen = LcaSectionCodec.readVarInt(segBuf, pos, activeEnd);
-                pos += LcaSectionCodec.varIntLen(utfLen);
-                if (utfLen < 0 || pos + utfLen + 4 > activeEnd) {
-                    throw new CorruptRegionEntryException("CBIT T5: Truncated v3 Biome entry");
-                }
-                pos += utfLen + 4;
-            }
-            if (pos > activeEnd) {
-                throw new CorruptRegionEntryException("CBIT T5: Dictionary entries exceed usedPayloadBytes");
-            }
-            return pos;
-        }
-
-        int segStateCount = LcaSectionCodec.readIntBE(segBuf, segOffset);
-        int segBiomeCount = LcaSectionCodec.readUint16BE(segBuf, segOffset + 4);
-        if (segStateCount < 0 || segStateCount > 65536 || segBiomeCount < 0 || segBiomeCount > 16384) {
-            throw new CorruptRegionEntryException("CBIT T5: Dictionary segment header corrupt");
-        }
-        int pos = segOffset + 8;
-        for (int i = 0; i < segStateCount; i++) {
-            int utfLen = LcaSectionCodec.readVarInt(segBuf, pos, segPayloadLimit);
-            pos += LcaSectionCodec.varIntLen(utfLen) + utfLen + 4;
-        }
-        for (int i = 0; i < segBiomeCount; i++) {
-            int utfLen = LcaSectionCodec.readVarInt(segBuf, pos, segPayloadLimit);
-            pos += LcaSectionCodec.varIntLen(utfLen) + utfLen + 4;
-        }
-        if (pos > activeEnd) {
-            throw new CorruptRegionEntryException("CBIT T5: Dictionary entries exceed usedPayloadBytes");
-        }
-        return pos;
     }
 
     private static int parseDictSegmentEntries(
@@ -2389,7 +2009,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         if (recoveryReport == null) {
             FastDictCacheSlot cachedSlot = FAST_DICT_RING[ringIdx];
             if (cachedSlot != null
-                    && !cachedSlot.patternOnly
                     && cachedSlot.regionBytesRef == regionBytes
                     && cachedSlot.headerChecksum == actualChecksum
                     && cachedSlot.rootHeaderWord == rootHeaderWord
@@ -2423,7 +2042,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         DictIntList v3StateBaseIds = factoredV3 ? new DictIntList(initStateCap) : null;
         DictIntList v3StatePropIds = factoredV3 ? new DictIntList(initStateCap) : null;
         DictIntList v3StateMatPacked = factoredV3 ? new DictIntList(initStateCap) : null;
-        ByteArrayOutputStream patternArenaOut = null;
 
         int segOffset = rootDictOffset;
         int segCap = rootDictCapacity;
@@ -2455,20 +2073,12 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 }
             }
 
-            int usedPayloadBytes = LcaSectionCodec.readUint16BE(regionBytes, segOffset + 6);
-            int activeEnd = segOffset + 8 + usedPayloadBytes;
-            int pos = parseDictSegmentEntries(
+            parseDictSegmentEntries(
                     regionBytes, segOffset, segCap, sb.formatVersion,
                     canonicalStates, baseBlockNames, singletonBasePalettes,
                     biomes, singletonBiomePalettes,
                     v3BaseBlockTable, v3BaseBlockSingletons, v3PropTupleTable,
                     v3StateBaseIds, v3StatePropIds, v3StateMatPacked);
-            if (pos < activeEnd) {
-                if (patternArenaOut == null) {
-                    patternArenaOut = new ByteArrayOutputStream(Math.max(512, activeEnd - pos));
-                }
-                patternArenaOut.write(regionBytes, pos, activeEnd - pos);
-            }
 
             int nextRelSlabs32 = (int) (trailer >>> 32);
             int nextCapSlabs24 = (int) ((trailer >>> 8) & 0xFFFFFFL);
@@ -2479,9 +2089,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
             segCap = nextCapSlabs24 << SLAB_SHIFT;
         }
 
-        byte[] patternArenaBytes = patternArenaOut == null
-                ? LcaSectionCodec.EMPTY_BYTES
-                : patternArenaOut.toByteArray();
         LcaSectionCodec.ParsedHeaderAndDict parsed = factoredV3
                 ? new LcaSectionCodec.ParsedHeaderAndDict(
                         sb.formatVersion,
@@ -2492,7 +2099,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                         Collections.unmodifiableList(singletonBasePalettes),
                         Collections.unmodifiableList(biomes),
                         Collections.unmodifiableList(singletonBiomePalettes),
-                        patternArenaBytes,
                         v3BaseBlockTable.toArray(new String[0]),
                         v3PropTupleTable.toArray(new String[0]),
                         v3StateBaseIds.toArray(),
@@ -2506,12 +2112,11 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                         Collections.unmodifiableList(baseBlockNames),
                         Collections.unmodifiableList(singletonBasePalettes),
                         Collections.unmodifiableList(biomes),
-                        Collections.unmodifiableList(singletonBiomePalettes),
-                        patternArenaBytes);
+                        Collections.unmodifiableList(singletonBiomePalettes));
         rootHeaderWord = (long) LONG_BE_VIEW.get(regionBytes, rootDictOffset);
         rootTrailerWord = (long) LONG_BE_VIEW.get(regionBytes, rootDictOffset + rootDictCapacity - 8);
         FAST_DICT_RING[ringIdx] = new FastDictCacheSlot(
-                regionBytes, actualChecksum, rootHeaderWord, rootTrailerWord, false, parsed);
+                regionBytes, actualChecksum, rootHeaderWord, rootTrailerWord, parsed);
         return parsed;
     }
 
@@ -2893,7 +2498,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
             int rz,
             int[] dictIdToRuntimeId
     ) throws IOException {
-        snap.ensureBodyDecompressed(meta.sectionCount, meta);
         byte[] frame = snap.frameBytes;
         int fOff = snap.frameOffset;
         int frameLen = snap.frameLength;
@@ -3136,7 +2740,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         private final int rz;
         private final int ptrByteOffset;
         private final long ptrBefore;
-        private final int codec1;
         private final int generation8;
         private final byte[] rawSlab;
         private final LcaSectionCodec.ParsedHeaderAndDict dict;
@@ -3147,7 +2750,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 int rz,
                 int ptrByteOffset,
                 long ptrBefore,
-                int codec1,
                 int generation8,
                 byte[] rawSlab,
                 LcaSectionCodec.ParsedHeaderAndDict dict,
@@ -3157,7 +2759,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
             this.rz = rz;
             this.ptrByteOffset = ptrByteOffset;
             this.ptrBefore = ptrBefore;
-            this.codec1 = codec1;
             this.generation8 = generation8;
             this.rawSlab = rawSlab;
             this.dict = dict;
@@ -3165,13 +2766,14 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         }
 
         /**
-         * Decompresses (when Mode B {@code codec1 == 1}) and decodes zero-NBT direct chunk metadata
-         * purely in-memory on any worker thread with zero file I/O (`REQ-RTP-S-005`).
+         * Decodes zero-NBT direct chunk metadata purely in-memory on any worker thread with zero
+         * file I/O (`REQ-RTP-S-005`).
          */
         public RawChunkFrameWithDirectMeta decodeToDirectMeta() throws IOException {
-            ChunkSlabView snap = buildSlabViewFromCopy(
-                    rx, rz, ptrByteOffset, ptrBefore, codec1, rawSlab.length, generation8,
-                    rawSlab, dict.sectionCount, null);
+            verifyReservedPointerBitZero(ptrBefore, rx, rz);
+            ChunkSlabView snap = new ChunkSlabView(
+                    rx, rz, ptrByteOffset, ptrBefore, rawSlab.length, generation8,
+                    rawSlab, 0, rawSlab.length);
             RawChunkFrameSnapshot frame = buildRawChunkFrameSnapshot(dict, snap, rx, rz, dictIdToRuntimeId);
             LcaDecodedChunkMeta directMeta = decodeChunkMetadataDirectFromSnapshot(dict, frame, rx, rz);
             return new RawChunkFrameWithDirectMeta(frame, directMeta);
@@ -3213,12 +2815,12 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                     int ptrByteOffset = POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
                     long ptr = header.pointer(rx, rz);
                     long slabOffset35 = ptr >>> 29;
-                    int codec1 = (int) ((ptr >>> 28) & 1L);
                     int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
                     int generation8 = (int) (ptr & 0xFFL);
                     if (slabOffset35 == 0 || exactByteLen20 == 0) {
                         return null;
                     }
+                    verifyReservedPointerBitZero(ptr, rx, rz);
                     long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
                     if (payloadStartOffset < DICT_ROOT_OFFSET
                             || exactByteLen20 > MAX_CHUNK_UNCOMPRESSED_BYTES
@@ -3236,7 +2838,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                     LcaSectionCodec.ParsedHeaderAndDict dict = header.ensureParsedDict(channel);
                     int[] dictIdToRuntimeId = header.resolveDictIdToRuntimeId(dict, runtimeStateLookup);
                     return new DeferredChunkSlab(
-                            rx, rz, ptrByteOffset, ptr, codec1, generation8, rawSlab, dict, dictIdToRuntimeId);
+                            rx, rz, ptrByteOffset, ptr, generation8, rawSlab, dict, dictIdToRuntimeId);
                 });
     }
 
@@ -3257,12 +2859,12 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         int ptrByteOffset = POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
         long ptr = header.pointer(rx, rz);
         long slabOffset35 = ptr >>> 29;
-        int codec1 = (int) ((ptr >>> 28) & 1L);
         int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
         int generation8 = (int) (ptr & 0xFFL);
         if (slabOffset35 == 0 || exactByteLen20 == 0) {
             return null;
         }
+        verifyReservedPointerBitZero(ptr, rx, rz);
         long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
         if (payloadStartOffset < DICT_ROOT_OFFSET
                 || exactByteLen20 > MAX_CHUNK_UNCOMPRESSED_BYTES
@@ -3275,18 +2877,18 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         LcaSectionCodec.ParsedHeaderAndDict dict = header.ensureParsedDict(channel);
         int[] dictIdToRuntimeId = header.resolveDictIdToRuntimeId(dict, runtimeStateLookup);
         return new DeferredChunkSlab(
-                rx, rz, ptrByteOffset, ptr, codec1, generation8, rawSlab, dict, dictIdToRuntimeId);
+                rx, rz, ptrByteOffset, ptr, generation8, rawSlab, dict, dictIdToRuntimeId);
     }
 
     /**
-     * Zero-copy off-heap Mode A chunk view referencing an immutable direct off-heap {@link ByteBuffer}
+     * Zero-copy off-heap `.lca` chunk view referencing an immutable direct off-heap {@link ByteBuffer}
      * (either a read-ahead region slab or a single-chunk direct buffer) (`anvil-api-ADR-007`,
      * `REQ-RTP-S-005`).
      *
      * <p>The I/O thread constructs this view in $O(1)$ without copying the chunk payload or decoding
      * metadata; worker threads call {@link #decode()} once to parse the section directory, effective
      * runtime palette map, and {@link LcaDecodedChunkMeta} using thread-local scratch, then slice
-     * every non-uniform Mode A section directly out of {@code slabBuf} with zero heap {@code byte[]}
+     * every non-uniform `.lca` section directly out of {@code slabBuf} with zero heap {@code byte[]}
      * copies.</p>
      */
     public static final class DirectOffHeapChunkView {
@@ -3311,7 +2913,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         private int[] sectionRelStarts;
         private int[] palMap;
         private LcaDecodedChunkMeta directMeta;
-        private LcaModeABlockSection.OffHeapModeASlice[] preboundSlices;
+        private LcaBlockSection.OffHeapSectionSlice[] preboundSlices;
         private int[] nonInlineUniformRuntimeIds;
 
         DirectOffHeapChunkView(
@@ -3346,7 +2948,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         /**
          * Binds chunk metadata, section directory offsets, inline {@code CBIT T5/T6/T6b}
          * verification, single-pass {@code paletteVoxelCounts}, and zero-copy
-         * {@link LcaModeABlockSection.OffHeapModeASlice} views directly over the off-heap
+         * {@link LcaBlockSection.OffHeapSectionSlice} views directly over the off-heap
          * {@link ByteBuffer} in one L1-cache-resident pass with zero heap chunk staging copy
          * (`anvil-api-ADR-007`).
          */
@@ -3383,8 +2985,8 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                         slabBuf, chunkOffset, chunkLength, sectionCount, sectionDirEnd, resStart, scale4B,
                         entries, new int[sectionCount]);
 
-                LcaModeABlockSection.OffHeapModeASlice[] slices =
-                        new LcaModeABlockSection.OffHeapModeASlice[sectionCount];
+                LcaBlockSection.OffHeapSectionSlice[] slices =
+                        new LcaBlockSection.OffHeapSectionSlice[sectionCount];
                 int[] nonInlineUniforms = new int[sectionCount];
                 java.util.Arrays.fill(nonInlineUniforms, -1);
                 int[][] effectivePalBox = new int[1][];
@@ -3515,7 +3117,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
          * Resolves the runtime block state ID for any uniform section — whether stored inline in
          * the 16-bit section directory or as a non-inline {@code BLOCK_MODE_UNIFORM} section frame
          * (e.g., uniform blocks with non-constant light). Returns {@code -1} for non-uniform
-         * Mode A sections.
+         * `.lca` sections.
          */
         public int resolveUniformRuntimeStateId(int sectionIndex) {
             ensureDecodedUnchecked();
@@ -3530,11 +3132,11 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         }
 
         /**
-         * Slices a non-uniform Mode A block section directly out of the backing direct off-heap
+         * Slices a non-uniform `.lca` block section directly out of the backing direct off-heap
          * {@link ByteBuffer} with zero heap {@code byte[]} copy (`anvil-api-ADR-007`).
          */
         @SuppressWarnings("java:S1168")
-        public LcaModeABlockSection.OffHeapModeASlice trySliceOffHeapModeASection(int sectionIndex) {
+        public LcaBlockSection.OffHeapSectionSlice trySliceOffHeapSection(int sectionIndex) {
             ensureDecodedUnchecked();
             if (sectionIndex < 0 || sectionIndex >= dict.sectionCount) {
                 return null;
@@ -3558,7 +3160,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
             if (relEnd <= relStart || relEnd > chunkLength) {
                 return null;
             }
-            return LcaModeABlockSection.trySliceOffHeapFromBuffer(
+            return LcaBlockSection.trySliceOffHeapFromBuffer(
                     slabBuf, chunkOffset + relStart, chunkOffset + relEnd, palMap);
         }
 
@@ -3598,7 +3200,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
     /**
      * Constructs an $O(1)$ zero-copy {@link DirectOffHeapChunkView} backed by a direct off-heap
      * read-ahead region {@link ByteBuffer} (`anvil-api-ADR-007`, `REQ-RTP-S-005`). Returns
-     * {@code null} when the chunk is absent or stored in Mode B (`codec1 != 0`).
+     * {@code null} when the chunk is absent.
      */
     @SuppressWarnings("java:S1168")
     static DirectOffHeapChunkView readDirectOffHeapChunkViewFromDirectBuffer(
@@ -3615,11 +3217,11 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         }
         long ptr = header.pointer(rx, rz);
         long slabOffset35 = ptr >>> 29;
-        int codec1 = (int) ((ptr >>> 28) & 1L);
         int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
-        if (slabOffset35 == 0 || exactByteLen20 == 0 || codec1 != 0) {
+        if (slabOffset35 == 0 || exactByteLen20 == 0) {
             return null;
         }
+        verifyReservedPointerBitZero(ptr, rx, rz);
         long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
         if (payloadStartOffset < DICT_ROOT_OFFSET
                 || exactByteLen20 > MAX_CHUNK_UNCOMPRESSED_BYTES
@@ -3660,12 +3262,12 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         int ptrByteOffset = POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
         long ptr = header.pointer(rx, rz);
         long slabOffset35 = ptr >>> 29;
-        int codec1 = (int) ((ptr >>> 28) & 1L);
         int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
         int generation8 = (int) (ptr & 0xFFL);
         if (slabOffset35 == 0 || exactByteLen20 == 0) {
             return null;
         }
+        verifyReservedPointerBitZero(ptr, rx, rz);
         long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
         if (payloadStartOffset < DICT_ROOT_OFFSET
                 || exactByteLen20 > MAX_CHUNK_UNCOMPRESSED_BYTES
@@ -3681,17 +3283,9 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 FILE_SCRATCH.set(scratch);
             }
             directRegionBuf.get((int) payloadStartOffset, scratch, 0, exactByteLen20);
-            ChunkSlabView snap;
-            if (codec1 == 1) {
-                byte[] slabCopy = Arrays.copyOf(scratch, exactByteLen20);
-                snap = buildSlabViewFromCopy(
-                        rx, rz, ptrByteOffset, ptr, codec1, exactByteLen20, generation8,
-                        slabCopy, header.sb.sectionCount, null);
-            } else {
-                snap = new ChunkSlabView(
-                        rx, rz, ptrByteOffset, ptr, codec1, exactByteLen20, generation8,
-                        scratch, 0, exactByteLen20);
-            }
+            ChunkSlabView snap = new ChunkSlabView(
+                    rx, rz, ptrByteOffset, ptr, exactByteLen20, generation8,
+                    scratch, 0, exactByteLen20);
             LcaSectionCodec.ParsedHeaderAndDict dict = header.ensureParsedDict(channel);
             return encodeChunkNbtBytesFromFrame(dict, snap, rx, rz);
         } finally {
@@ -3700,9 +3294,9 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
     }
 
     /**
-     * Reads a single Mode A chunk slab directly into an off-heap direct {@link ByteBuffer} from
+     * Reads a single `.lca` chunk slab directly into an off-heap direct {@link ByteBuffer} from
      * a positional {@link FileChannel} without a heap intermediate buffer (`anvil-api-ADR-007`,
-     * `REQ-RTP-S-005`). Returns {@code null} if the chunk is absent or Mode B (`codec1 != 0`).
+     * `REQ-RTP-S-005`). Returns {@code null} if the chunk is absent.
      */
     @SuppressWarnings("java:S1168")
     public static DirectOffHeapChunkView readDirectOffHeapChunkViewFromChannel(
@@ -3731,11 +3325,11 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 header -> {
                     long ptr = header.pointer(rx, rz);
                     long slabOffset35 = ptr >>> 29;
-                    int codec1 = (int) ((ptr >>> 28) & 1L);
                     int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
-                    if (slabOffset35 == 0 || exactByteLen20 == 0 || codec1 != 0) {
+                    if (slabOffset35 == 0 || exactByteLen20 == 0) {
                         return null;
                     }
+                    verifyReservedPointerBitZero(ptr, rx, rz);
                     long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
                     if (payloadStartOffset < DICT_ROOT_OFFSET
                             || exactByteLen20 > MAX_CHUNK_UNCOMPRESSED_BYTES
@@ -3999,9 +3593,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                     }
                     boolean hasSlabLocalPalette = (snap.frameBytes[snap.frameOffset + 21] & 2) != 0;
                     LcaSectionCodec.ParsedHeaderAndDict dict =
-                            (header.sb.formatVersion < LCA_FORMAT_VERSION_V3
-                                    && hasSlabLocalPalette
-                                    && !snap.modeBBodyDeferred)
+                            (header.sb.formatVersion < LCA_FORMAT_VERSION_V3 && hasSlabLocalPalette)
                                     ? null
                                     : header.ensureParsedDict(channel);
                     return decodeWindowToViewOrProbe(
@@ -4193,6 +3785,10 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         if (!isSupportedFormatVersion(formatVersion)) {
             throw new CorruptRegionEntryException("CBIT T1: Unsupported .lca formatVersion in " + normKey);
         }
+        int flags = headerBytes[0x0B] & 0xFF;
+        if ((flags & 0x08) != 0) {
+            throw new CorruptRegionEntryException("CBIT T1: Unsupported reserved superblock flags bit 3 set in " + normKey);
+        }
         int minSectionY = LcaSectionCodec.readIntBE(headerBytes, 0x14);
         int sectionCount = LcaSectionCodec.readUint16BE(headerBytes, 0x18);
         int slabShift = LcaSectionCodec.readUint16BE(headerBytes, 0x1A);
@@ -4206,7 +3802,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         }
 
         byte[] secDedBytes = null;
-        int flags = headerBytes[0x0B] & 0xFF;
         if ((flags & 16) != 0) {
             long lodOffsetAndLen = (long) LONG_BE_VIEW.get(headerBytes, 0x28);
             int secDedOff = (int) (lodOffsetAndLen & 0xFFFF_FFFFL);
@@ -4290,7 +3885,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         DictIntList v3StateBaseIds = factoredV3 ? new DictIntList(256) : null;
         DictIntList v3StatePropIds = factoredV3 ? new DictIntList(256) : null;
         DictIntList v3StateMatPacked = factoredV3 ? new DictIntList(256) : null;
-        ByteArrayOutputStream patternArenaOut = null;
 
         int segOffset = rootDictOffset;
         int segCap = rootDictCapacity;
@@ -4316,20 +3910,12 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                 }
             }
 
-            int usedPayloadBytes = LcaSectionCodec.readUint16BE(segBuf, 6);
-            int activeEnd = 8 + usedPayloadBytes;
-            int pos = parseDictSegmentEntries(
+            parseDictSegmentEntries(
                     segBuf, 0, segCap, sb.formatVersion,
                     canonicalStates, baseBlockNames, singletonBasePalettes,
                     biomes, singletonBiomePalettes,
                     v3BaseBlockTable, v3BaseBlockSingletons, v3PropTupleTable,
                     v3StateBaseIds, v3StatePropIds, v3StateMatPacked);
-            if (pos < activeEnd) {
-                if (patternArenaOut == null) {
-                    patternArenaOut = new ByteArrayOutputStream(Math.max(512, activeEnd - pos));
-                }
-                patternArenaOut.write(segBuf, pos, activeEnd - pos);
-            }
 
             int nextRelSlabs32 = (int) (trailer >>> 32);
             int nextCapSlabs24 = (int) ((trailer >>> 8) & 0xFFFFFFL);
@@ -4340,9 +3926,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
             segCap = nextCapSlabs24 << SLAB_SHIFT;
         }
 
-        byte[] patternArenaBytes = patternArenaOut == null
-                ? LcaSectionCodec.EMPTY_BYTES
-                : patternArenaOut.toByteArray();
         return factoredV3
                 ? new LcaSectionCodec.ParsedHeaderAndDict(
                         sb.formatVersion,
@@ -4353,7 +3936,6 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                         Collections.unmodifiableList(singletonBasePalettes),
                         Collections.unmodifiableList(biomes),
                         Collections.unmodifiableList(singletonBiomePalettes),
-                        patternArenaBytes,
                         v3BaseBlockTable.toArray(new String[0]),
                         v3PropTupleTable.toArray(new String[0]),
                         v3StateBaseIds.toArray(),
@@ -4367,8 +3949,7 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
                         Collections.unmodifiableList(baseBlockNames),
                         Collections.unmodifiableList(singletonBasePalettes),
                         Collections.unmodifiableList(biomes),
-                        Collections.unmodifiableList(singletonBiomePalettes),
-                        patternArenaBytes);
+                        Collections.unmodifiableList(singletonBiomePalettes));
     }
 
     private static ChunkSlabView readSlabFromChannel(
@@ -4378,13 +3959,13 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
         int ptrByteOffset = POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
         long ptr = header.pointer(rx, rz);
         long slabOffset35 = ptr >>> 29;
-        int codec1 = (int) ((ptr >>> 28) & 1L);
         int exactByteLen20 = (int) ((ptr >>> 8) & 0xFFFFFL);
         int generation8 = (int) (ptr & 0xFFL);
 
         if (slabOffset35 == 0 || exactByteLen20 == 0) {
             return null;
         }
+        verifyReservedPointerBitZero(ptr, rx, rz);
         long payloadStartOffset = slabOffset35 << SLAB_SHIFT;
         if (payloadStartOffset < DICT_ROOT_OFFSET
                 || exactByteLen20 > MAX_CHUNK_UNCOMPRESSED_BYTES
@@ -4401,14 +3982,8 @@ public final class LcaRegionReader implements RegionFileReader, BuiltInTestable 
             }
             readChannelFully(ch, scratch, 0, exactByteLen20, payloadStartOffset, null);
 
-            if (codec1 == 1) {
-                byte[] slabCopy = Arrays.copyOf(scratch, exactByteLen20);
-                return buildSlabViewFromCopy(
-                        rx, rz, ptrByteOffset, ptr, codec1, exactByteLen20, generation8,
-                        slabCopy, header.sb.sectionCount, null);
-            }
             return new ChunkSlabView(
-                    rx, rz, ptrByteOffset, ptr, codec1, exactByteLen20, generation8,
+                    rx, rz, ptrByteOffset, ptr, exactByteLen20, generation8,
                     scratch, 0, exactByteLen20);
         } finally {
             unpinHazardSlab(hazardSlot);

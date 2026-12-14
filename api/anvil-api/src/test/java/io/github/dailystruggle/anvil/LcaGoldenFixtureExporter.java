@@ -86,16 +86,14 @@ public final class LcaGoldenFixtureExporter {
             boolean expectRejected) {}
 
     /**
-     * Complete golden `.lca` fixture bundle pairing Mode A (`0-LZ`) and Mode B (`LCD2`) region
-     * binaries with their SHA-256 digests, chunk/section FNV-1a64 digests, and `CBIT` fault vectors.
+     * Complete golden `.lca` fixture bundle pairing the canonical `.lca` region binary with its
+     * SHA-256 digest, chunk/section FNV-1a64 digests, and `CBIT` fault vectors.
      */
     public record GoldenFixtureBundle(
             String fixtureId,
             int dataVersion,
-            byte[] modeALcaBytes,
-            String modeASha256,
-            byte[] modeBLcaBytes,
-            String modeBSha256,
+            byte[] lcaBytes,
+            String sha256,
             List<ChunkManifestEntry> chunks,
             List<CbitVectorEntry> cbitVectors) {}
 
@@ -107,9 +105,8 @@ public final class LcaGoldenFixtureExporter {
         List<GoldenFixtureBundle> bundles = new ArrayList<>(REAL_FIXTURES.length + 1);
         for (String[] spec : REAL_FIXTURES) {
             byte[] mcaBytes = loadClasspathResource(spec[1]);
-            byte[] modeA = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, false);
-            byte[] modeB = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, true);
-            bundles.add(buildBundleFromLcaPair(spec[0], modeA, modeB));
+            byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
+            bundles.add(buildBundleFromLca(spec[0], lcaBytes));
         }
         bundles.add(buildSyntheticAllModesBundle());
         return Collections.unmodifiableList(bundles);
@@ -128,33 +125,25 @@ public final class LcaGoldenFixtureExporter {
         LinkedHashMap<String, Object> legacyChunk00 = buildSyntheticChunkRoot(0, 0, 3953, false);
         LinkedHashMap<String, Object> modernChunk10 = buildSyntheticChunkRoot(1, 0, 5023, true);
 
-        LcaRegionWriter.LcaLiveArchive archiveA =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 5023, false, 4096);
-        archiveA.saveChunkInitial(0, 0, legacyChunk00);
-        archiveA.saveChunkInitial(1, 0, modernChunk10);
-        byte[] modeA = archiveA.toByteArray();
+        LcaRegionWriter.LcaLiveArchive archive =
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 5023, 4096);
+        archive.saveChunkInitial(0, 0, legacyChunk00);
+        archive.saveChunkInitial(1, 0, modernChunk10);
+        byte[] lcaBytes = archive.toByteArray();
 
-        LcaRegionWriter.LcaLiveArchive archiveB =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 5023, true, 4096);
-        archiveB.saveChunkInitial(0, 0, legacyChunk00);
-        archiveB.saveChunkInitial(1, 0, modernChunk10);
-        byte[] modeB = archiveB.toByteArray();
-
-        return buildBundleFromLcaPair("synthetic_all_modes", modeA, modeB);
+        return buildBundleFromLca("synthetic_all_modes", lcaBytes);
     }
 
-    private static GoldenFixtureBundle buildBundleFromLcaPair(
-            String fixtureId, byte[] modeA, byte[] modeB) throws IOException {
-        List<ChunkManifestEntry> chunks = extractChunkManifests(modeA);
+    private static GoldenFixtureBundle buildBundleFromLca(
+            String fixtureId, byte[] lcaBytes) throws IOException {
+        List<ChunkManifestEntry> chunks = extractChunkManifests(lcaBytes);
         int regionDataVersion = chunks.isEmpty() ? 4671 : chunks.get(0).dataVersion();
-        List<CbitVectorEntry> vectors = buildCbitAndSecDedVectors(modeA, modeB, chunks);
+        List<CbitVectorEntry> vectors = buildCbitAndSecDedVectors(lcaBytes, chunks);
         return new GoldenFixtureBundle(
                 fixtureId,
                 regionDataVersion,
-                modeA,
-                sha256Hex(modeA),
-                modeB,
-                sha256Hex(modeB),
+                lcaBytes,
+                sha256Hex(lcaBytes),
                 Collections.unmodifiableList(chunks),
                 Collections.unmodifiableList(vectors));
     }
@@ -251,7 +240,7 @@ public final class LcaGoldenFixtureExporter {
     }
 
     private static List<CbitVectorEntry> buildCbitAndSecDedVectors(
-            byte[] modeA, byte[] modeB, List<ChunkManifestEntry> chunks) {
+            byte[] lcaBytes, List<ChunkManifestEntry> chunks) {
         if (chunks.isEmpty()) {
             return Collections.emptyList();
         }
@@ -259,13 +248,13 @@ public final class LcaGoldenFixtureExporter {
         int chunkIdx = (firstChunk.chunkX() & 31) | ((firstChunk.chunkZ() & 31) << 5);
         int ptrOff = LcaRegionReader.POINTER_DIRECTORY_OFFSET + (chunkIdx << 3);
 
-        ByteBuffer sbA = ByteBuffer.wrap(modeA);
-        int sectionCount = sbA.getShort(0x18) & 0xFFFF;
-        long ptrA = sbA.getLong(ptrOff);
-        int frameStartA = (int) ((ptrA >>> 29) << LcaRegionReader.SLAB_SHIFT);
-        int frameLenA = (int) ((ptrA >>> 8) & 0xFFFFFL);
-        int chunkFlagsA = modeA[frameStartA + 21] & 0xFF;
-        int unitShiftA = ((chunkFlagsA & 4) != 0) ? 2 : 0;
+        ByteBuffer sb = ByteBuffer.wrap(lcaBytes);
+        int sectionCount = sb.getShort(0x18) & 0xFFFF;
+        long ptr = sb.getLong(ptrOff);
+        int frameStart = (int) ((ptr >>> 29) << LcaRegionReader.SLAB_SHIFT);
+        int frameLen = (int) ((ptr >>> 8) & 0xFFFFFL);
+        int chunkFlags = lcaBytes[frameStart + 21] & 0xFF;
+        int unitShift = ((chunkFlags & 4) != 0) ? 2 : 0;
         int sectionDirEnd = 24 + (sectionCount << 1);
 
         int nonUniformSecIdx = -1;
@@ -273,21 +262,21 @@ public final class LcaGoldenFixtureExporter {
         int firstContainerOff = -1;
         int paletteLenOff = -1;
         for (int i = 0; i < sectionCount; i++) {
-            int entry16 = sbA.getShort(frameStartA + 24 + (i << 1)) & 0xFFFF;
+            int entry16 = sb.getShort(frameStart + 24 + (i << 1)) & 0xFFFF;
             if (entry16 != 0 && (entry16 & 0x8000) == 0) {
-                int relStart = sectionDirEnd + ((entry16 - 1) << unitShiftA);
-                int secAbs = frameStartA + relStart;
-                int secHdr = modeA[secAbs] & 0xFF;
+                int relStart = sectionDirEnd + ((entry16 - 1) << unitShift);
+                int secAbs = frameStart + relStart;
+                int secHdr = lcaBytes[secAbs] & 0xFF;
                 int bMode = (secHdr >>> 4) & 3;
                 if (bMode == LcaSectionCodec.BLOCK_MODE_DELTA_ROARING) {
                     int pos = secAbs + 1 + 8;
                     int palLenPos = pos;
                     try {
-                        int palLen = LcaSectionCodec.readVarInt(modeA, pos, frameStartA + frameLenA);
+                        int palLen = LcaSectionCodec.readVarInt(lcaBytes, pos, frameStart + frameLen);
                         pos += LcaSectionCodec.varIntLen(palLen);
                         if (palLen >= 2) {
                             for (int p = 0; p < palLen; p++) {
-                                int id = LcaSectionCodec.readVarInt(modeA, pos, frameStartA + frameLenA);
+                                int id = LcaSectionCodec.readVarInt(lcaBytes, pos, frameStart + frameLen);
                                 pos += LcaSectionCodec.varIntLen(id);
                             }
                             nonUniformSecIdx = i;
@@ -303,93 +292,75 @@ public final class LcaGoldenFixtureExporter {
             }
         }
 
-        ByteBuffer sbB = ByteBuffer.wrap(modeB);
-        long ptrB = sbB.getLong(ptrOff);
-        int frameStartB = (int) ((ptrB >>> 29) << LcaRegionReader.SLAB_SHIFT);
-        int headerWords = (sectionDirEnd + 7) >>> 3;
-        int compStartB = frameStartB + sectionDirEnd + headerWords;
-
-        List<CbitVectorEntry> vectors = new ArrayList<>(16);
+        List<CbitVectorEntry> vectors = new ArrayList<>(14);
         // CBIT T1: Superblock magic & Footer canary
-        vectors.add(vector("CBIT_T1_MAGIC", "T1", modeA, 0, (byte) (modeA[0] ^ 0xFF), false, true));
+        vectors.add(vector("CBIT_T1_MAGIC", "T1", lcaBytes, 0, (byte) (lcaBytes[0] ^ 0xFF), false, true));
         vectors.add(vector(
                 "CBIT_T1_FOOTER",
                 "T1",
-                modeA,
-                modeA.length - 1,
-                (byte) (modeA[modeA.length - 1] ^ 0xFF),
+                lcaBytes,
+                lcaBytes.length - 1,
+                (byte) (lcaBytes[lcaBytes.length - 1] ^ 0xFF),
                 false,
                 true));
         // CBIT T2: Superblock checksum mismatch
-        vectors.add(vector("CBIT_T2_SUPERBLOCK_CRC", "T2", modeA, 0x0C, (byte) (modeA[0x0C] ^ 0x01), false, true));
+        vectors.add(vector("CBIT_T2_SUPERBLOCK_CRC", "T2", lcaBytes, 0x0C, (byte) (lcaBytes[0x0C] ^ 0x01), false, true));
         // CBIT T3: Out-of-bounds slab offset in pointer directory
-        vectors.add(vector("CBIT_T3_SLAB_OOB", "T3", modeA, ptrOff, (byte) 0x7F, false, true));
+        vectors.add(vector("CBIT_T3_SLAB_OOB", "T3", lcaBytes, ptrOff, (byte) 0x7F, false, true));
         // CBIT T3b: Self-describing ChunkFrame chunkIdx mismatch
         vectors.add(vector(
                 "CBIT_T3B_CHUNK_IDX_MISMATCH",
                 "T3b",
-                modeA,
-                frameStartA + 1,
-                (byte) (modeA[frameStartA + 1] ^ 0x01),
-                false,
-                true));
-        // CBIT T3c: Mode B uncompressed header double-bit flip (DED uncorrectable)
-        vectors.add(vector(
-                "CBIT_T3C_MODE_B_DOUBLE_BIT",
-                "T3c",
-                modeB,
-                frameStartB,
-                (byte) (modeB[frameStartB] ^ 0x03),
+                lcaBytes,
+                frameStart + 1,
+                (byte) (lcaBytes[frameStart + 1] ^ 0x01),
                 false,
                 true));
         // CBIT T4: ChunkFrame byteLength exceeding region bounds / ceiling
         vectors.add(vector(
                 "CBIT_T4_FRAME_LEN_OVER_16M",
                 "T4",
-                modeA,
+                lcaBytes,
                 ptrOff + 5,
                 (byte) 0xFF,
                 false,
                 true));
 
         if (nonUniformSecIdx >= 0) {
-            int secEntryOff = frameStartA + 24 + (nonUniformSecIdx << 1);
+            int secEntryOff = frameStart + 24 + (nonUniformSecIdx << 1);
             // CBIT T5: Section offset out of bounds (0x7FFF < 0x8000 non-uniform, past frameLen)
-            vectors.add(vector("CBIT_T5_SECTION_OFFSET_OOB", "T5", modeA, secEntryOff, (byte) 0x7F, false, true));
+            vectors.add(vector("CBIT_T5_SECTION_OFFSET_OOB", "T5", lcaBytes, secEntryOff, (byte) 0x7F, false, true));
             // CBIT T6: Minority container header mutated to invalid TAG_BITMAP (> 512 bytes)
             vectors.add(vector(
                     "CBIT_T6_RUN_CURSOR_OVERFLOW",
                     "T6",
-                    modeA,
+                    lcaBytes,
                     firstContainerOff,
                     (byte) 0xDF,
                     false,
                     true));
             // CBIT T6b: octreeOccupancyMask64 syndrome mismatch
-            int octreeMaskOff = frameStartA + nonUniformRelStart + 1;
+            int octreeMaskOff = frameStart + nonUniformRelStart + 1;
             vectors.add(vector(
                     "CBIT_T6B_OCTREE_MASK_MISMATCH",
                     "T6b",
-                    modeA,
+                    lcaBytes,
                     octreeMaskOff,
-                    (byte) (modeA[octreeMaskOff] ^ 0xFF),
+                    (byte) (lcaBytes[octreeMaskOff] ^ 0xFF),
                     false,
                     true));
             // CBIT T7: Section paletteLen = 0 (out of bounds)
-            vectors.add(vector("CBIT_T7_PALETTE_INDEX_OOB", "T7", modeA, paletteLenOff, (byte) 0x00, false, true));
+            vectors.add(vector("CBIT_T7_PALETTE_INDEX_OOB", "T7", lcaBytes, paletteLenOff, (byte) 0x00, false, true));
         }
 
-        // CBIT T8: Mode B LCD2 magic byte corrupted
-        vectors.add(vector("CBIT_T8_MODE_B_MAGIC", "T8", modeB, compStartB, (byte) 0xFF, false, true));
-
-        // 4-Tier SEC-DED Self-Healing Vectors
+        // SEC-DED Self-Healing Vectors
         // Tier 1: Single-bit flip in pointerDirectory[chunkIdx]
         vectors.add(vector(
                 "SECDED_TIER1_PTR_1BIT",
                 "SEC_DED_TIER1",
-                modeA,
+                lcaBytes,
                 ptrOff + 7,
-                (byte) (modeA[ptrOff + 7] ^ 0x01),
+                (byte) (lcaBytes[ptrOff + 7] ^ 0x01),
                 true,
                 false));
         // Tier 2: Single-bit flip in Layer 2 Chained Dictionary payload word 1
@@ -397,28 +368,18 @@ public final class LcaGoldenFixtureExporter {
         vectors.add(vector(
                 "SECDED_TIER2_DICT_1BIT",
                 "SEC_DED_TIER2",
-                modeA,
+                lcaBytes,
                 dictWord1Off,
-                (byte) (modeA[dictWord1Off] ^ 0x01),
-                true,
-                false));
-        // Tier 3: Single-bit flip in Mode B uncompressed ChunkFrame header word 0
-        int modeBHdrByteOff = frameStartB + 4;
-        vectors.add(vector(
-                "SECDED_TIER3_MODE_B_HDR_1BIT",
-                "SEC_DED_TIER3",
-                modeB,
-                modeBHdrByteOff,
-                (byte) (modeB[modeBHdrByteOff] ^ 0x01),
+                (byte) (lcaBytes[dictWord1Off] ^ 0x01),
                 true,
                 false));
         // Tier 4: Double-bit flip in pointerDirectory[chunkIdx] recovered via Slab Pool Reverse-Scan
         vectors.add(vector(
                 "SECDED_TIER4_SLAB_SCAN",
                 "SEC_DED_TIER4",
-                modeA,
+                lcaBytes,
                 ptrOff,
-                (byte) (modeA[ptrOff] ^ 0x03),
+                (byte) (lcaBytes[ptrOff] ^ 0x03),
                 true,
                 false));
 
@@ -525,10 +486,8 @@ public final class LcaGoldenFixtureExporter {
             sb.append("    {\n");
             sb.append("      \"fixtureId\": \"").append(b.fixtureId()).append("\",\n");
             sb.append("      \"dataVersion\": ").append(b.dataVersion()).append(",\n");
-            sb.append("      \"modeAByteLength\": ").append(b.modeALcaBytes().length).append(",\n");
-            sb.append("      \"modeASha256\": \"").append(b.modeASha256()).append("\",\n");
-            sb.append("      \"modeBByteLength\": ").append(b.modeBLcaBytes().length).append(",\n");
-            sb.append("      \"modeBSha256\": \"").append(b.modeBSha256()).append("\",\n");
+            sb.append("      \"byteLength\": ").append(b.lcaBytes().length).append(",\n");
+            sb.append("      \"sha256\": \"").append(b.sha256()).append("\",\n");
             sb.append("      \"chunks\": [\n");
             for (int cIdx = 0; cIdx < b.chunks().size(); cIdx++) {
                 ChunkManifestEntry c = b.chunks().get(cIdx);
@@ -578,15 +537,13 @@ public final class LcaGoldenFixtureExporter {
     }
 
     /**
-     * Exports all golden `.lca` Mode A and Mode B archives plus {@code lca-golden-manifest.json}
-     * to {@code outputDir}.
+     * Exports all golden `.lca` archives plus {@code lca-golden-manifest.json} to {@code outputDir}.
      */
     public static void exportToDirectory(Path outputDir) throws IOException {
         Files.createDirectories(outputDir);
         List<GoldenFixtureBundle> bundles = generateAllGoldenBundles();
         for (GoldenFixtureBundle b : bundles) {
-            Files.write(outputDir.resolve(b.fixtureId() + ".modeA.lca"), b.modeALcaBytes());
-            Files.write(outputDir.resolve(b.fixtureId() + ".modeB.lca"), b.modeBLcaBytes());
+            Files.write(outputDir.resolve(b.fixtureId() + ".lca"), b.lcaBytes());
         }
         String json = toDeterministicJsonManifest(bundles);
         Files.writeString(outputDir.resolve("lca-golden-manifest.json"), json, StandardCharsets.UTF_8);

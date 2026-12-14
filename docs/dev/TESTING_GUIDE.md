@@ -13,7 +13,6 @@ Practical router and operational guide for running tests across RTP. Explains wh
 | **Configuration / Locales** (`config.yml`, `messages.yml`, `lang/`) | `.\gradlew.bat :rtp-plugin:test --tests "*LocaleParityTest*"` | `.\gradlew.bat :rtp-core:test --tests "*Config*"` |
 | **Platform Adapters** (`rtp-bukkit`, `rtp-paper`, `rtp-folia`, `rtp-fabric`, `rtp-neoforge`) | `.\gradlew.bat :platforms:<platform>:test` (or module test) | Platform compile tasks + ArchUnit architecture tests (`:rtp-core:test --tests "*ArchitectureTest*"`) |
 | **Database / SQL Accessors** (`rtp-core/.../database/options`) | `.\gradlew.bat :rtp-core:test --tests "*DatabaseAccessorTest*"` | Docker-gated container tests (`RealMySQLDatabaseAccessorTest`, `RealPostgreSQLDatabaseAccessorTest`) |
-| **Multi-Server / Network Mode** (`rtp-proxy-*`, `rtp-core/.../network`) | `.\gradlew.bat :rtp-proxy:test :rtp-core:test --tests "*Network*"` | Headless Devstack acceptance (`devstack/run-acceptance.ps1 -Scenario all`) |
 | **Safety packages / Critical predicates** | `.\gradlew.bat :rtp-core:test --tests "*Safety*"` | PIT mutation testing (`.\gradlew.bat :rtp-core:pitest -Pmutation`) |
 | **Cross-Module API / Core SPI Changes** (`rtp-api`, `commands-api`, `effects-api`) | Scoped affected module builds (e.g. `.\gradlew.bat :rtp-api:build :rtp-core:build`) | Full multi-module build (`.\gradlew.bat build`) before merge |
 | **Documentation / Markdown** (`docs/`, `*.md`) | Link & formatting review | Exempt from build and test runs |
@@ -86,7 +85,6 @@ When modifying core safety or high-assurance logic:
 ### Tier 3: Multi-Server & Platform Acceptance (Devstack)
 The `devstack/` environment provides end-to-end integration testing for proxies, lobbies, and heterogeneous backends.
 
-* **Autonomous Execution:** Because client interaction is driven headlessly via Node.js / Mineflayer (`devstack/clients/mineflayer-bot.js`), the entire acceptance suite is **100% scriptable and executable non-interactively by AI agents or CI**.
 * **Conditional Trigger (When to run devstack):**
   - **Required:**
     - Changes to proxy dispatch, network protocol, packet framing, or cross-server handoffs.
@@ -102,29 +100,18 @@ The `devstack/` environment provides end-to-end integration testing for proxies,
 #### Acceptance Commands:
 ```powershell
 # Standard Pro acceptance (Redis + 2 Velocity + 2 Paper lobbies + Paper/Folia backends)
-.\devstack\run-acceptance.ps1 -Scenario all
 
 # Specific scenario smoke check
-.\devstack\run-acceptance.ps1 -Scenario roundtrip
-.\devstack\run-acceptance.ps1 -Scenario killswitch
 
 # Lite tier (DB-free plugin-message transport)
-.\devstack\run-acceptance.ps1 -Scenario roundtrip -Lite
 
 # Heterogeneous multi-platform cluster (Fabric on backend-c)
-.\devstack\run-acceptance.ps1 -Scenario all -Fabric
 
 # Runtime-attested JaCoCo coverage dump
-.\devstack\run-acceptance.ps1 -Coverage
 ```
 
 On Linux/POSIX runners or CI:
 ```bash
-./devstack/run-acceptance.sh --scenario all
-./devstack/run-version-sweep.sh
-./devstack/test-leafsleep-acceptance.sh
-./devstack/test-treegen-acceptance.sh
-./devstack/test-item-compat.sh
 ```
 
 ---

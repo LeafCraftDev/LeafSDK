@@ -742,6 +742,134 @@ class CpuSimdCBackendEmitterTest {
         assertEquals(0, cp512.exitValue(), "dyn seed AVX-512 compile failed:\n" + cOut512);
     }
 
+    @Test
+    @DisplayName("Floating-point REM lowers to libm-free bit-exact gl_fmodf/gl_fmod matching Java %")
+    void floatingPointRemLowersToBitExactInlineFmodWithoutLibm(@TempDir Path tempDir) throws Exception {
+        CpuSimdCBackendEmitter emitter = new CpuSimdCBackendEmitter();
+        ConceptFunction f32Fn = new ConceptFunction(
+                "test/RemKernel", "rem_f32", "(FF)F",
+                List.of(
+                        new ConceptParam("x", ConceptType.F32, 0),
+                        new ConceptParam("y", ConceptType.F32, 1)),
+                ConceptType.F32,
+                Map.of(),
+                List.of(new ConceptStmt.Return(new ConceptExpr.BinaryOp(
+                        BinaryOperator.REM,
+                        new ConceptExpr.Var("x", ConceptType.F32),
+                        new ConceptExpr.Var("y", ConceptType.F32),
+                        ConceptType.F32))),
+                false);
+        ConceptFunction f64Fn = new ConceptFunction(
+                "test/RemKernel", "rem_f64", "(DD)D",
+                List.of(
+                        new ConceptParam("x", ConceptType.F64, 0),
+                        new ConceptParam("y", ConceptType.F64, 1)),
+                ConceptType.F64,
+                Map.of(),
+                List.of(new ConceptStmt.Return(new ConceptExpr.BinaryOp(
+                        BinaryOperator.REM,
+                        new ConceptExpr.Var("x", ConceptType.F64),
+                        new ConceptExpr.Var("y", ConceptType.F64),
+                        ConceptType.F64))),
+                false);
+        ConceptModule mod = new ConceptModule("rem_mod", List.of(), List.of(f32Fn), f64Fn, null);
+        TranspiledArtifact art = emitter.emit(mod, EmitOptions.gpuFp64());
+        String src = art.sourceCode();
+        assertTrue(src.contains("gl_fmodf(x, y)"), "F32 REM must lower to gl_fmodf");
+        assertTrue(src.contains("gl_fmod(x, y)"), "F64 REM must lower to gl_fmod");
+        assertFalse(src.contains(" fmodf(") || src.contains("(fmodf("), "Must not emit libc fmodf (GLIBC_2.38)");
+        assertFalse(src.contains(" fmod(") || src.contains("(fmod("), "Must not emit libc fmod (GLIBC_2.38)");
+
+        String compiler = findCompiler();
+        if (compiler == null) {
+            return;
+        }
+        Path remC = tempDir.resolve("rem_mod.c");
+        Files.writeString(remC, src, StandardCharsets.UTF_8);
+
+        float[][] f32Cases = {
+                {0.0f, 13.0f}, {-0.0f, 13.0f}, {13.0f, 13.0f}, {-13.0f, 13.0f}, {26.0f, -13.0f},
+                {7.5f, 13.0f}, {-7.5f, 13.0f}, {12345.625f, 13.0f}, {-12345.625f, 13.0f},
+                {3750000.0f * 3439.0f + 3749999.0f * 147.0f, 13.0f},
+                {Float.MAX_VALUE, 13.0f}, {-Float.MAX_VALUE, 0.3f},
+                {Float.MIN_VALUE, Float.MIN_VALUE}, {Float.MIN_NORMAL, Float.MIN_VALUE},
+                {Float.MIN_NORMAL * 1.5f, Float.MIN_NORMAL}, {Float.MIN_VALUE * 7.0f, Float.MIN_VALUE * 3.0f},
+                {1.0f, Float.MIN_VALUE}, {1.0f, Float.POSITIVE_INFINITY}, {1.0f, Float.NEGATIVE_INFINITY},
+                {1.0f, 0.0f}, {1.0f, -0.0f}, {Float.POSITIVE_INFINITY, 13.0f}, {Float.NEGATIVE_INFINITY, 13.0f},
+                {Float.NaN, 13.0f}, {13.0f, Float.NaN}, {0.0f, 0.0f}
+        };
+        double[][] f64Cases = {
+                {0.0, 13.0}, {-0.0, 13.0}, {13.0, 13.0}, {-13.0, 13.0}, {26.0, -13.0},
+                {7.5, 13.0}, {-7.5, 13.0}, {1.0e18 + 5.25, 13.0}, {-1.0e18 - 5.25, 13.0},
+                {Double.MAX_VALUE, 13.0}, {-Double.MAX_VALUE, 0.3},
+                {Double.MIN_VALUE, Double.MIN_VALUE}, {Double.MIN_NORMAL, Double.MIN_VALUE},
+                {Double.MIN_NORMAL * 1.5, Double.MIN_NORMAL}, {Double.MIN_VALUE * 7.0, Double.MIN_VALUE * 3.0},
+                {1.0, Double.MIN_VALUE}, {1.0, Double.POSITIVE_INFINITY}, {1.0, Double.NEGATIVE_INFINITY},
+                {1.0, 0.0}, {1.0, -0.0}, {Double.POSITIVE_INFINITY, 13.0}, {Double.NEGATIVE_INFINITY, 13.0},
+                {Double.NaN, 13.0}, {13.0, Double.NaN}, {0.0, 0.0}
+        };
+
+        StringBuilder driver = new StringBuilder();
+        driver.append("#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include \"rem_mod.c\"\n");
+        driver.append("static uint32_t f32_bits(float v) { uint32_t b = 0u; memcpy(&b, &v, 4); return b; }\n");
+        driver.append("static uint64_t f64_bits(double v) { uint64_t b = 0ULL; memcpy(&b, &v, 8); return b; }\n");
+        driver.append("static float bits_f32(uint32_t b) { float v = 0.0f; memcpy(&v, &b, 4); return v; }\n");
+        driver.append("static double bits_f64(uint64_t b) { double v = 0.0; memcpy(&v, &b, 8); return v; }\n");
+        driver.append("int main(void) {\n");
+        for (int i = 0; i < f32Cases.length; i++) {
+            int xb = Float.floatToRawIntBits(f32Cases[i][0]);
+            int yb = Float.floatToRawIntBits(f32Cases[i][1]);
+            float expected = f32Cases[i][0] % f32Cases[i][1];
+            int eb = Float.floatToRawIntBits(expected);
+            driver.append("    { float r = rem_f32(bits_f32(").append(Integer.toUnsignedString(xb))
+                    .append("u), bits_f32(").append(Integer.toUnsignedString(yb)).append("u)); ");
+            if (Float.isNaN(expected)) {
+                driver.append("if (!isnan(r)) { fprintf(stderr, \"f32 NaN mismatch at ").append(i).append("\\n\"); return 10; } }\n");
+            } else {
+                driver.append("if (f32_bits(r) != ").append(Integer.toUnsignedString(eb))
+                        .append("u) { fprintf(stderr, \"f32 mismatch at ").append(i)
+                        .append(": got=%08x exp=%08x\\n\", f32_bits(r), ")
+                        .append(Integer.toUnsignedString(eb)).append("u); return 11; } }\n");
+            }
+        }
+        for (int i = 0; i < f64Cases.length; i++) {
+            long xb = Double.doubleToRawLongBits(f64Cases[i][0]);
+            long yb = Double.doubleToRawLongBits(f64Cases[i][1]);
+            double expected = f64Cases[i][0] % f64Cases[i][1];
+            long eb = Double.doubleToRawLongBits(expected);
+            driver.append("    { double r = rem_f64(bits_f64(").append(Long.toUnsignedString(xb))
+                    .append("ULL), bits_f64(").append(Long.toUnsignedString(yb)).append("ULL)); ");
+            if (Double.isNaN(expected)) {
+                driver.append("if (!isnan(r)) { fprintf(stderr, \"f64 NaN mismatch at ").append(i).append("\\n\"); return 20; } }\n");
+            } else {
+                driver.append("if (f64_bits(r) != ").append(Long.toUnsignedString(eb))
+                        .append("ULL) { fprintf(stderr, \"f64 mismatch at ").append(i)
+                        .append(": got=%016llx exp=%016llx\\n\", (unsigned long long)f64_bits(r), (unsigned long long)")
+                        .append(Long.toUnsignedString(eb)).append("ULL); return 21; } }\n");
+            }
+        }
+        driver.append("    printf(\"OK\\n\"); return 0;\n}\n");
+
+        Path driverC = tempDir.resolve("rem_driver.c");
+        Path driverBin = tempDir.resolve("rem_driver_bin");
+        Files.writeString(driverC, driver.toString(), StandardCharsets.UTF_8);
+        // Deliberately compile WITHOUT -lm to prove gl_fmodf/gl_fmod have zero libm symbol dependencies.
+        Process cp = new ProcessBuilder(
+                compiler, "-std=c11", "-O2", "-ffp-contract=off",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                driverC.toString(), "-o", driverBin.toString())
+                .redirectErrorStream(true).start();
+        String cOut = new String(cp.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(cp.waitFor(30, TimeUnit.SECONDS));
+        assertEquals(0, cp.exitValue(), "rem_driver compile failed (without -lm):\n" + cOut);
+
+        Process run = new ProcessBuilder(driverBin.toString()).redirectErrorStream(true).start();
+        String runOut = new String(run.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(run.waitFor(10, TimeUnit.SECONDS));
+        assertEquals(0, run.exitValue(), "rem_driver failed:\n" + runOut);
+        assertEquals("OK", runOut.trim());
+    }
+
     private static String findCompiler() {
         for (String candidate : List.of("/usr/bin/gcc", "/usr/bin/clang", "gcc", "clang")) {
             try {

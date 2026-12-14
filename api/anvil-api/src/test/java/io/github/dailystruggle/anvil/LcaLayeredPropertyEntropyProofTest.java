@@ -1358,26 +1358,14 @@ class LcaLayeredPropertyEntropyProofTest {
             synLayerConcat.write(layerBytes);
         }
 
-        byte[] synBaseAll = synBaseConcat.toByteArray();
-        byte[] synLayerAll = synLayerConcat.toByteArray();
-        byte[] synBaseLcd2 = LcaSectionCodec.encodeAtomicDictBody(
-                synBaseAll, 0, synBaseAll.length, new LcaSectionCodec.AtomicDictState(), true);
-        byte[] synLayerLcd2 = LcaSectionCodec.encodeAtomicDictBody(
-                synLayerAll, 0, synLayerAll.length, new LcaSectionCodec.AtomicDictState(), true);
-
         System.out.printf(Locale.ROOT,
                 "%n=== [LCA PROOF PART 1] Controlled Canopy + Deepslate/Lush Archetypes (%d sections, L_inf=0, Zero Zstd) ===%n"
-                        + "  Native Section Payload : Baseline = %,8d B | Layered = %,8d B (%+.2f%%)%n"
-                        + "  Native LCD2 Dict+Huff  : Baseline = %,8d B | Layered = %,8d B (%+.2f%%)%n",
+                        + "  Native Section Payload : Baseline = %,8d B | Layered = %,8d B (%+.2f%%)%n",
                 syntheticSections.size(),
-                synBaseRaw, synLayerRaw, 100.0 * (synLayerRaw - synBaseRaw) / synBaseRaw,
-                synBaseLcd2.length, synLayerLcd2.length,
-                100.0 * (synLayerLcd2.length - synBaseLcd2.length) / synBaseLcd2.length);
+                synBaseRaw, synLayerRaw, 100.0 * (synLayerRaw - synBaseRaw) / synBaseRaw);
 
         assertTrue(synLayerRaw < synBaseRaw * 0.72,
                 "Layered representation should shrink noisy canopy/deepslate sections by >28% raw");
-        assertTrue(synLayerLcd2.length < synBaseLcd2.length,
-                "Layered representation should remain strictly smaller through native LCD2 dictionary + Huffman");
 
         // 2. Live 26.3 .lca Overworld Corpus Audit (when available on host)
         Path liveRegionDir = Paths.get(
@@ -1392,8 +1380,14 @@ class LcaLayeredPropertyEntropyProofTest {
         List<Path> lcaFiles = new ArrayList<>();
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(liveRegionDir, "*.lca")) {
             for (Path p : ds) {
-                lcaFiles.add(p);
+                if (isSupportedLiveLca(p)) {
+                    lcaFiles.add(p);
+                }
             }
+        }
+        if (lcaFiles.isEmpty()) {
+            System.out.println("[LCA PROOF PART 2] No supported single-format .lca regions in live 26.3 directory; skipping live scan.");
+            return;
         }
         lcaFiles.sort(Comparator.comparing(p -> p.getFileName().toString()));
         // Sample up to 6 diverse region files (~6,144 chunk slots) for fast, representative empirical proof
@@ -1530,29 +1524,13 @@ class LcaLayeredPropertyEntropyProofTest {
             }
         }
 
-        byte[] folBaseArr = liveFoliageBaseStream.toByteArray();
-        byte[] folLayerArr = liveFoliageLayerStream.toByteArray();
-        byte[] folBaseLcd2 = folBaseArr.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                folBaseArr, 0, folBaseArr.length, new LcaSectionCodec.AtomicDictState(), true) : new byte[0];
-        byte[] folLayerLcd2 = folLayerArr.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                folLayerArr, 0, folLayerArr.length, new LcaSectionCodec.AtomicDictState(), true) : new byte[0];
-
-        byte[] hpBaseArr = liveHighPalBaseStream.toByteArray();
-        byte[] hpLayerArr = liveHighPalLayerStream.toByteArray();
-        byte[] hpBaseLcd2 = hpBaseArr.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                hpBaseArr, 0, hpBaseArr.length, new LcaSectionCodec.AtomicDictState(), true) : new byte[0];
-        byte[] hpLayerLcd2 = hpLayerArr.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                hpLayerArr, 0, hpLayerArr.length, new LcaSectionCodec.AtomicDictState(), true) : new byte[0];
-
         System.out.printf(Locale.ROOT,
                 "%n=== [LCA PROOF PART 2] Live Paper 26.3 Overworld Corpus (%d regions sampled, %,d chunks, %,d non-uniform sections, Zero Zstd) ===%n"
                         + "  Exact Voxel Parity  : 100.00%% (%,d / %,d voxels bit-exact, 0 regressions: %d)%n"
                         + "  1. All Non-Uniform  (n=%,5d): Base=%,10d B -> Layered=%,10d B (%+.2f%%, improved %,d sections)%n"
                         + "  2. Multi-Property   (n=%,5d): Base=%,10d B -> Layered=%,10d B (%+.2f%%)%n"
                         + "  3. Canopy / Leaves  (n=%,5d): Base=%,10d B -> Layered=%,10d B (%+.2f%%)%n"
-                        + "     • Canopy + Native LCD2    : Base=%,10d B -> Layered=%,10d B (%+.2f%%)%n"
                         + "  4. High-Palette>=16 (n=%,5d): Base=%,10d B -> Layered=%,10d B (%+.2f%%)%n"
-                        + "     • HighPal + Native LCD2   : Base=%,10d B -> Layered=%,10d B (%+.2f%%)%n"
                         + "  Throughput (1-thread): Base Enc=%.1f us/sec, Dec=%.1f us/sec | Layered Enc=%.1f us/sec, Dec=%.1f us/sec%n",
                 maxRegions, chunksDecoded, totalNonUniformSections,
                 (long) totalNonUniformSections * SECTION_VOXELS,
@@ -1564,12 +1542,8 @@ class LcaLayeredPropertyEntropyProofTest {
                 multiPropBaseRaw > 0 ? 100.0 * (multiPropLayerRaw - multiPropBaseRaw) / multiPropBaseRaw : 0.0,
                 foliageSections, foliageBaseRaw, foliageLayerRaw,
                 foliageBaseRaw > 0 ? 100.0 * (foliageLayerRaw - foliageBaseRaw) / foliageBaseRaw : 0.0,
-                folBaseLcd2.length, folLayerLcd2.length,
-                folBaseLcd2.length > 0 ? 100.0 * (folLayerLcd2.length - folBaseLcd2.length) / folBaseLcd2.length : 0.0,
                 highPalSections, highPalBaseRaw, highPalLayerRaw,
                 highPalBaseRaw > 0 ? 100.0 * (highPalLayerRaw - highPalBaseRaw) / highPalBaseRaw : 0.0,
-                hpBaseLcd2.length, hpLayerLcd2.length,
-                hpBaseLcd2.length > 0 ? 100.0 * (hpLayerLcd2.length - hpBaseLcd2.length) / hpBaseLcd2.length : 0.0,
                 totalNonUniformSections > 0 ? (baseEncodeNs / 1000.0) / totalNonUniformSections : 0.0,
                 totalNonUniformSections > 0 ? (baseDecodeNs / 1000.0) / totalNonUniformSections : 0.0,
                 totalNonUniformSections > 0 ? (layerEncodeNs / 1000.0) / totalNonUniformSections : 0.0,
@@ -3794,26 +3768,6 @@ class LcaLayeredPropertyEntropyProofTest {
         ByteArrayOutputStream rawBeStream = new ByteArrayOutputStream();
         ByteArrayOutputStream colBeStream = new ByteArrayOutputStream();
 
-        int perAssetBaseModeB = 0;
-        int perAssetRankModeB = 0;
-        int perAssetLayerModeB = 0;
-        int perAssetCombModeB = 0;
-        int perAssetBasePlusRawBeModeB = 0;
-        int perAssetBasePlusColBeModeB = 0;
-        int perAssetCombPlusColBeModeB = 0;
-        int perAssetAdaptiveVoxModeB = 0;
-        int perAssetAdaptivePlusColBeModeB = 0;
-        LcaSectionCodec.AtomicDictState sharedDictBase = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState sharedDictRank = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState sharedDictLayer = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState sharedDictComb = new LcaSectionCodec.AtomicDictState();
-        int sharedRegionBasePlusRawBeModeB = 0;
-        int sharedRegionBasePlusColBeModeB = 0;
-        int sharedRegionCombPlusColBeModeB = 0;
-        LcaSectionCodec.AtomicDictState regDictBaseRawBe = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState regDictBaseColBe = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState regDictCombColBe = new LcaSectionCodec.AtomicDictState();
-
         SuiteAccumulator(String label) {
             this.label = label;
         }
@@ -3823,10 +3777,6 @@ class LcaLayeredPropertyEntropyProofTest {
             diskBytes += asset.diskBytes;
             rawNbtBytes += asset.uncompressedNbtBytes;
             uniformSections += asset.uniformSections;
-            ByteArrayOutputStream aBase = new ByteArrayOutputStream();
-            ByteArrayOutputStream aRank = new ByteArrayOutputStream();
-            ByteArrayOutputStream aLayer = new ByteArrayOutputStream();
-            ByteArrayOutputStream aComb = new ByteArrayOutputStream();
             for (int[] sec : asset.nonUniformSections) {
                 nonUniformSections++;
                 byte[] bBase = encodeBaselineCartesianSection(sec);
@@ -3845,62 +3795,18 @@ class LcaLayeredPropertyEntropyProofTest {
                 rankStream.write(bRank);
                 layerStream.write(bLayer);
                 combStream.write(bComb);
-                aBase.write(bBase);
-                aRank.write(bRank);
-                aLayer.write(bLayer);
-                aComb.write(bComb);
             }
-            byte[] ab = aBase.toByteArray();
-            byte[] ar = aRank.toByteArray();
-            byte[] al = aLayer.toByteArray();
-            byte[] ac = aComb.toByteArray();
-            int bOne = ab.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    ab, 0, ab.length, sharedDictBase, true).length : 0;
-            int rOne = ar.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    ar, 0, ar.length, sharedDictRank, true).length : 0;
-            int lOne = al.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    al, 0, al.length, sharedDictLayer, true).length : 0;
-            int cOne = ac.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    ac, 0, ac.length, sharedDictComb, true).length : 0;
-            perAssetBaseModeB += bOne;
-            perAssetRankModeB += rOne;
-            perAssetLayerModeB += lOne;
-            perAssetCombModeB += cOne;
-            perAssetAdaptiveVoxModeB += Math.min(Math.min(bOne, rOne), Math.min(lOne, cOne));
 
-            byte[] rawBe = new byte[0];
-            byte[] colBe = new byte[0];
             if (!asset.blockEntities.isEmpty()) {
                 LinkedHashMap<String, Object> wrap = new LinkedHashMap<>();
                 wrap.put("block_entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, new ArrayList<>(asset.blockEntities)));
-                rawBe = Nbt.writeNamedRoot("", wrap);
-                colBe = encodeColumnarBlockEntities(asset.blockEntities);
+                byte[] rawBe = Nbt.writeNamedRoot("", wrap);
+                byte[] colBe = encodeColumnarBlockEntities(asset.blockEntities);
                 List<Map<String, Object>> decBe = decodeColumnarBlockEntities(colBe);
                 assertEquals(asset.blockEntities.size(), decBe.size(), "Columnar BlockEntities count parity");
                 rawBeStream.write(rawBe);
                 colBeStream.write(colBe);
             }
-
-            byte[] frameBaseRawBe = concatArrays(ab, rawBe);
-            byte[] frameBaseColBe = concatArrays(ab, colBe);
-            byte[] frameCombColBe = concatArrays(ac, colBe);
-            int fBaseRaw = frameBaseRawBe.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    frameBaseRawBe, 0, frameBaseRawBe.length, new LcaSectionCodec.AtomicDictState(), true).length : 0;
-            int fBaseCol = frameBaseColBe.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    frameBaseColBe, 0, frameBaseColBe.length, new LcaSectionCodec.AtomicDictState(), true).length : 0;
-            int fCombCol = frameCombColBe.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    frameCombColBe, 0, frameCombColBe.length, new LcaSectionCodec.AtomicDictState(), true).length : 0;
-            perAssetBasePlusRawBeModeB += fBaseRaw;
-            perAssetBasePlusColBeModeB += fBaseCol;
-            perAssetCombPlusColBeModeB += fCombCol;
-            perAssetAdaptivePlusColBeModeB += Math.min(fBaseCol, fCombCol);
-
-            sharedRegionBasePlusRawBeModeB += frameBaseRawBe.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    frameBaseRawBe, 0, frameBaseRawBe.length, regDictBaseRawBe, true).length : 0;
-            sharedRegionBasePlusColBeModeB += frameBaseColBe.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    frameBaseColBe, 0, frameBaseColBe.length, regDictBaseColBe, true).length : 0;
-            sharedRegionCombPlusColBeModeB += frameCombColBe.length > 0 ? LcaSectionCodec.encodeAtomicDictBody(
-                    frameCombColBe, 0, frameCombColBe.length, regDictCombColBe, true).length : 0;
         }
 
         void printReport() {
@@ -3909,44 +3815,21 @@ class LcaLayeredPropertyEntropyProofTest {
             byte[] lArr = layerStream.toByteArray();
             byte[] cArr = combStream.toByteArray();
 
-            int bLcd2 = perAssetBaseModeB;
-            int rLcd2 = perAssetRankModeB;
-            int lLcd2 = perAssetLayerModeB;
-            int cLcd2 = perAssetCombModeB;
-
             byte[] rawBe = rawBeStream.toByteArray();
             byte[] colBe = colBeStream.toByteArray();
 
             System.out.printf(Locale.ROOT,
                     "  [%s] (files=%d, nonUnifSecs=%d, unifSecs=%d, DiskGzip=%,d B, RawNBT=%,d B)%n"
-                            + "    Mode A (0-LZ Voxel)  : Base=%,8d B | RankExcl=%,8d B (%+.2f%%) | Layered=%,8d B (%+.2f%%) | Combined=%,8d B (%+.2f%%)%n"
-                            + "    Mode B (PerAssetLCD2): Base=%,8d B | RankExcl=%,8d B (%+.2f%%) | Layered=%,8d B (%+.2f%%) | Adaptive=%,8d B (%+.2f%%)%n",
+                            + "    LCA (0-LZ Voxel)     : Base=%,8d B | RankExcl=%,8d B (%+.2f%%) | Layered=%,8d B (%+.2f%%) | Combined=%,8d B (%+.2f%%)%n",
                     label, assets, nonUniformSections, uniformSections, diskBytes, rawNbtBytes,
                     bArr.length,
                     rArr.length, bArr.length > 0 ? 100.0 * (rArr.length - bArr.length) / bArr.length : 0.0,
                     lArr.length, bArr.length > 0 ? 100.0 * (lArr.length - bArr.length) / bArr.length : 0.0,
-                    cArr.length, bArr.length > 0 ? 100.0 * (cArr.length - bArr.length) / bArr.length : 0.0,
-                    bLcd2,
-                    rLcd2, bLcd2 > 0 ? 100.0 * (rLcd2 - bLcd2) / bLcd2 : 0.0,
-                    lLcd2, bLcd2 > 0 ? 100.0 * (lLcd2 - bLcd2) / bLcd2 : 0.0,
-                    perAssetAdaptiveVoxModeB, bLcd2 > 0 ? 100.0 * (perAssetAdaptiveVoxModeB - bLcd2) / bLcd2 : 0.0);
+                    cArr.length, bArr.length > 0 ? 100.0 * (cArr.length - bArr.length) / bArr.length : 0.0);
             if (rawBe.length > 0) {
                 System.out.printf(Locale.ROOT,
-                        "    BlockEntities (0-LZ) : RawNBT=%,7d B -> Columnar=%,7d B (%+.2f%%)%n"
-                                + "    Standalone Frame LCD2: Base+RawBE=%,8d B -> Base+ColBE=%,8d B (%+.2f%%) | Adaptive+ColBE=%,8d B (%+.2f%% vs Base, %+.2f%% vs DiskGzip)%n"
-                                + "    SharedDict RegionLCD2: Base+RawBE=%,8d B -> Base+ColBE=%,8d B (%+.2f%%) | Comb+ColBE=%,8d B (%+.2f%%)%n",
-                        rawBe.length, colBe.length, 100.0 * (colBe.length - rawBe.length) / rawBe.length,
-                        perAssetBasePlusRawBeModeB,
-                        perAssetBasePlusColBeModeB,
-                        100.0 * (perAssetBasePlusColBeModeB - perAssetBasePlusRawBeModeB) / perAssetBasePlusRawBeModeB,
-                        perAssetAdaptivePlusColBeModeB,
-                        100.0 * (perAssetAdaptivePlusColBeModeB - perAssetBasePlusRawBeModeB) / perAssetBasePlusRawBeModeB,
-                        100.0 * (perAssetAdaptivePlusColBeModeB - diskBytes) / diskBytes,
-                        sharedRegionBasePlusRawBeModeB,
-                        sharedRegionBasePlusColBeModeB,
-                        100.0 * (sharedRegionBasePlusColBeModeB - sharedRegionBasePlusRawBeModeB) / sharedRegionBasePlusRawBeModeB,
-                        sharedRegionCombPlusColBeModeB,
-                        100.0 * (sharedRegionCombPlusColBeModeB - sharedRegionBasePlusRawBeModeB) / sharedRegionBasePlusRawBeModeB);
+                        "    BlockEntities (0-LZ) : RawNBT=%,7d B -> Columnar=%,7d B (%+.2f%%)%n",
+                        rawBe.length, colBe.length, 100.0 * (colBe.length - rawBe.length) / rawBe.length);
             }
         }
     }
@@ -4076,18 +3959,23 @@ class LcaLayeredPropertyEntropyProofTest {
         List<Path> allLcaRegions = new ArrayList<>();
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(liveRegionDir, "*.lca")) {
             for (Path p : ds) {
-                allLcaRegions.add(p);
+                if (isSupportedLiveLca(p)) {
+                    allLcaRegions.add(p);
+                }
             }
+        }
+        if (allLcaRegions.isEmpty()) {
+            System.out.println("[STUDIES 3-5] No supported single-format .lca regions in live 26.3 directory; skipping live world studies.");
+            return;
         }
         allLcaRegions.sort(Comparator.comparing(p -> p.getFileName().toString()));
 
-        // Study 3 & 4: 12 uniformly strided regions across the entire overworld (per-chunk LCD2!)
+        // Study 3 & 4: 12 uniformly strided regions across the entire overworld
         int stride12 = Math.max(1, allLcaRegions.size() / 12);
-        long wBaseModeA = 0, wRankModeA = 0, wLayerModeA = 0, wCombModeA = 0;
-        long wBaseModeB = 0, wRankModeB = 0, wLayerModeB = 0, wCombModeB = 0;
+        long wBaseBytes = 0, wRankBytes = 0, wLayerBytes = 0, wCombBytes = 0;
 
-        long skyBaseModeA = 0, skyCondModeA = 0, skyBaseModeB = 0, skyCondModeB = 0;
-        long blkBaseModeA = 0, blkCondModeA = 0, blkBaseModeB = 0, blkCondModeB = 0;
+        long skyBaseBytes = 0, skyCondBytes = 0;
+        long blkBaseBytes = 0, blkCondBytes = 0;
 
         int s3Regions = 0;
         int s3Chunks = 0;
@@ -4098,14 +3986,6 @@ class LcaLayeredPropertyEntropyProofTest {
         for (int rIdx = 0; rIdx < allLcaRegions.size() && s3Regions < 12; rIdx += stride12, s3Regions++) {
             Path regPath = allLcaRegions.get(rIdx);
             byte[] regBytes = Files.readAllBytes(regPath);
-            LcaSectionCodec.AtomicDictState regDictB = new LcaSectionCodec.AtomicDictState();
-            LcaSectionCodec.AtomicDictState regDictR = new LcaSectionCodec.AtomicDictState();
-            LcaSectionCodec.AtomicDictState regDictL = new LcaSectionCodec.AtomicDictState();
-            LcaSectionCodec.AtomicDictState regDictC = new LcaSectionCodec.AtomicDictState();
-            LcaSectionCodec.AtomicDictState regDictSkyB = new LcaSectionCodec.AtomicDictState();
-            LcaSectionCodec.AtomicDictState regDictSkyC = new LcaSectionCodec.AtomicDictState();
-            LcaSectionCodec.AtomicDictState regDictBlkB = new LcaSectionCodec.AtomicDictState();
-            LcaSectionCodec.AtomicDictState regDictBlkC = new LcaSectionCodec.AtomicDictState();
 
             int chunksInReg = 0;
             for (int rz = 0; rz < 32 && chunksInReg < 36; rz += 4) {
@@ -4122,14 +4002,6 @@ class LcaLayeredPropertyEntropyProofTest {
                     }
                     chunksInReg++;
                     s3Chunks++;
-                    ByteArrayOutputStream cBase = new ByteArrayOutputStream();
-                    ByteArrayOutputStream cRank = new ByteArrayOutputStream();
-                    ByteArrayOutputStream cLayer = new ByteArrayOutputStream();
-                    ByteArrayOutputStream cComb = new ByteArrayOutputStream();
-                    ByteArrayOutputStream cSkyB = new ByteArrayOutputStream();
-                    ByteArrayOutputStream cSkyC = new ByteArrayOutputStream();
-                    ByteArrayOutputStream cBlkB = new ByteArrayOutputStream();
-                    ByteArrayOutputStream cBlkC = new ByteArrayOutputStream();
 
                     for (Object secObj : unwrapNbtList(entry.root.get("sections"))) {
                         if (!(secObj instanceof Map<?, ?> secMap)) continue;
@@ -4171,14 +4043,10 @@ class LcaLayeredPropertyEntropyProofTest {
                                 assertArrayEquals(yzxGlobal, decodeRankExcludedCartesianSection(bRank, 0, bRank.length));
                                 assertArrayEquals(yzxGlobal, decodeZeroTaxLayeredSection(bComb, globalDict, true));
                             }
-                            wBaseModeA += bBase.length;
-                            wRankModeA += bRank.length;
-                            wLayerModeA += bLayer.length;
-                            wCombModeA += bComb.length;
-                            cBase.write(bBase);
-                            cRank.write(bRank);
-                            cLayer.write(bLayer);
-                            cComb.write(bComb);
+                            wBaseBytes += bBase.length;
+                            wRankBytes += bRank.length;
+                            wLayerBytes += bLayer.length;
+                            wCombBytes += bComb.length;
                         }
 
                         if (secMap.get("SkyLight") instanceof byte[] sky2048 && sky2048.length == 2048) {
@@ -4190,10 +4058,8 @@ class LcaLayeredPropertyEntropyProofTest {
                                 // Full serialized wire decode verification (0-byte tax on baseGray!)
                                 assertArrayEquals(nibs, decodeZeroTaxBlockCondSkyLight(bestSky, yzxGlobal, globalDict));
 
-                                skyBaseModeA += baseGray.length;
-                                skyCondModeA += bestSky.length;
-                                cSkyB.write(baseGray);
-                                cSkyC.write(bestSky);
+                                skyBaseBytes += baseGray.length;
+                                skyCondBytes += bestSky.length;
                             }
                         }
 
@@ -4206,35 +4072,10 @@ class LcaLayeredPropertyEntropyProofTest {
                                 // Full serialized wire decode verification (0-byte tax on baseGray!)
                                 assertArrayEquals(nibs, decodeZeroTaxBlockCondBlockLight(bestBlk, yzxGlobal, globalDict));
 
-                                blkBaseModeA += baseGray.length;
-                                blkCondModeA += bestBlk.length;
-                                cBlkB.write(baseGray);
-                                cBlkC.write(bestBlk);
+                                blkBaseBytes += baseGray.length;
+                                blkCondBytes += bestBlk.length;
                             }
                         }
-                    }
-
-                    byte[] cb = cBase.toByteArray();
-                    byte[] cr = cRank.toByteArray();
-                    byte[] cl = cLayer.toByteArray();
-                    byte[] cc = cComb.toByteArray();
-                    if (cb.length > 0) {
-                        wBaseModeB += LcaSectionCodec.encodeAtomicDictBody(cb, 0, cb.length, regDictB, true).length;
-                        wRankModeB += LcaSectionCodec.encodeAtomicDictBody(cr, 0, cr.length, regDictR, true).length;
-                        wLayerModeB += LcaSectionCodec.encodeAtomicDictBody(cl, 0, cl.length, regDictL, true).length;
-                        wCombModeB += LcaSectionCodec.encodeAtomicDictBody(cc, 0, cc.length, regDictC, true).length;
-                    }
-                    byte[] csb = cSkyB.toByteArray();
-                    byte[] csc = cSkyC.toByteArray();
-                    if (csb.length > 0) {
-                        skyBaseModeB += LcaSectionCodec.encodeAtomicDictBody(csb, 0, csb.length, regDictSkyB, true).length;
-                        skyCondModeB += LcaSectionCodec.encodeAtomicDictBody(csc, 0, csc.length, regDictSkyC, true).length;
-                    }
-                    byte[] cbb = cBlkB.toByteArray();
-                    byte[] cbc = cBlkC.toByteArray();
-                    if (cbb.length > 0) {
-                        blkBaseModeB += LcaSectionCodec.encodeAtomicDictBody(cbb, 0, cbb.length, regDictBlkB, true).length;
-                        blkCondModeB += LcaSectionCodec.encodeAtomicDictBody(cbc, 0, cbc.length, regDictBlkC, true).length;
                     }
                 }
             }
@@ -4242,32 +4083,25 @@ class LcaLayeredPropertyEntropyProofTest {
 
         System.out.printf(Locale.ROOT,
                 "%n====================================================================================%n"
-                        + "=== [STUDY 3] UNBIASED UNIFORM 26.3 OVERWORLD BLOCK CONTAINERS (%d strided regions, %,d chunks, %,d secs, Per-Chunk LCD2) ===%n"
-                        + "  Mode A (0-LZ) : Base=%,9d B | RankExcl=%,9d B (%+.2f%%) | Layered=%,9d B (%+.2f%%) | Combined=%,9d B (%+.2f%%)%n"
-                        + "  Mode B (LCD2) : Base=%,9d B | RankExcl=%,9d B (%+.2f%%) | Layered=%,9d B (%+.2f%%) | Combined=%,9d B (%+.2f%%)%n",
+                        + "=== [STUDY 3] UNBIASED UNIFORM 26.3 OVERWORLD BLOCK CONTAINERS (%d strided regions, %,d chunks, %,d secs) ===%n"
+                        + "  LCA (0-LZ) : Base=%,9d B | RankExcl=%,9d B (%+.2f%%) | Layered=%,9d B (%+.2f%%) | Combined=%,9d B (%+.2f%%)%n",
                 s3Regions, s3Chunks, s3NonUniformSecs,
-                wBaseModeA,
-                wRankModeA, 100.0 * (wRankModeA - wBaseModeA) / Math.max(1, wBaseModeA),
-                wLayerModeA, 100.0 * (wLayerModeA - wBaseModeA) / Math.max(1, wBaseModeA),
-                wCombModeA, 100.0 * (wCombModeA - wBaseModeA) / Math.max(1, wBaseModeA),
-                wBaseModeB,
-                wRankModeB, 100.0 * (wRankModeB - wBaseModeB) / Math.max(1, wBaseModeB),
-                wLayerModeB, 100.0 * (wLayerModeB - wBaseModeB) / Math.max(1, wBaseModeB),
-                wCombModeB, 100.0 * (wCombModeB - wBaseModeB) / Math.max(1, wBaseModeB));
+                wBaseBytes,
+                wRankBytes, 100.0 * (wRankBytes - wBaseBytes) / Math.max(1, wBaseBytes),
+                wLayerBytes, 100.0 * (wLayerBytes - wBaseBytes) / Math.max(1, wBaseBytes),
+                wCombBytes, 100.0 * (wCombBytes - wBaseBytes) / Math.max(1, wBaseBytes));
 
         System.out.printf(Locale.ROOT,
                 "%n====================================================================================%n"
-                        + "=== [STUDY 4] BLOCK-CONDITIONED SKYLIGHT & BLOCKLIGHT RESIDUALS (Sky n=%,d, Blk n=%,d non-const sections, Per-Chunk LCD2) ===%n"
-                        + "  SkyLight   Mode A : GrayPlanes=%,8d B -> BlockCond=%,8d B (%+.2f%%) | Per-Chunk Mode B LCD2: %,8d B -> %,8d B (%+.2f%%)%n"
-                        + "  BlockLight Mode A : GrayPlanes=%,8d B -> BlockCond=%,8d B (%+.2f%%) | Per-Chunk Mode B LCD2: %,8d B -> %,8d B (%+.2f%%)%n",
+                        + "=== [STUDY 4] BLOCK-CONDITIONED SKYLIGHT & BLOCKLIGHT RESIDUALS (Sky n=%,d, Blk n=%,d non-const sections) ===%n"
+                        + "  SkyLight   : GrayPlanes=%,8d B -> BlockCond=%,8d B (%+.2f%%)%n"
+                        + "  BlockLight : GrayPlanes=%,8d B -> BlockCond=%,8d B (%+.2f%%)%n",
                 s4SkyNonConstSecs, s4BlkNonConstSecs,
-                skyBaseModeA, skyCondModeA, 100.0 * (skyCondModeA - skyBaseModeA) / Math.max(1, skyBaseModeA),
-                skyBaseModeB, skyCondModeB, 100.0 * (skyCondModeB - skyBaseModeB) / Math.max(1, skyBaseModeB),
-                blkBaseModeA, blkCondModeA, 100.0 * (blkCondModeA - blkBaseModeA) / Math.max(1, blkBaseModeA),
-                blkBaseModeB, blkCondModeB, 100.0 * (blkCondModeB - blkBaseModeB) / Math.max(1, blkBaseModeB));
+                skyBaseBytes, skyCondBytes, 100.0 * (skyCondBytes - skyBaseBytes) / Math.max(1, skyBaseBytes),
+                blkBaseBytes, blkCondBytes, 100.0 * (blkCondBytes - blkBaseBytes) / Math.max(1, blkBaseBytes));
 
         // =====================================================================
-        // STUDY 5: Uniform 24-Region Whole-Chunk Frame Mode B (Per-Chunk + 256B Slab) Audit
+        // STUDY 5: Uniform 24-Region Whole-Chunk Frame & Columnar Ticks/BE Audit
         // =====================================================================
         int stride24 = Math.max(1, allLcaRegions.size() / 24);
         int s5Regions = 0;
@@ -4278,8 +4112,6 @@ class LcaLayeredPropertyEntropyProofTest {
         long totalHeaderAndPaletteBytes = 0;
         long totalSectionFramesBytes = 0;
         long totalResidualTailBytes = 0;
-        long wholeChunkModeBBaseBytes = 0;
-        long wholeChunkModeBColBytes = 0;
         long wholeChunkSlab256BaseBytes = 0;
         long wholeChunkSlab256ColBytes = 0;
         long rawTicksUncompSum = 0;
@@ -4288,8 +4120,6 @@ class LcaLayeredPropertyEntropyProofTest {
         for (int rIdx = 0; rIdx < allLcaRegions.size() && s5Regions < 24; rIdx += stride24, s5Regions++) {
             Path regPath = allLcaRegions.get(rIdx);
             byte[] regBytes = Files.readAllBytes(regPath);
-            LcaSectionCodec.AtomicDictState regBaseDict = new LcaSectionCodec.AtomicDictState();
-            LcaSectionCodec.AtomicDictState regColDict = new LcaSectionCodec.AtomicDictState();
             try (FileChannel ch = FileChannel.open(regPath, StandardOpenOption.READ)) {
                 int sampled = 0;
                 for (int rz = 0; rz < 32 && sampled < 32; rz += 4) {
@@ -4398,17 +4228,8 @@ class LcaLayeredPropertyEntropyProofTest {
                             }
                         }
 
-                        int baseBodyLcd2 = LcaSectionCodec.encodeAtomicDictBody(
-                                modeBBaseCf, hdrLen, modeBBaseCf.length - hdrLen, regBaseDict, true).length;
-                        int baseTotalChunk = hdrLen + baseBodyLcd2;
-                        wholeChunkModeBBaseBytes += baseTotalChunk;
-                        wholeChunkSlab256BaseBytes += ((baseTotalChunk + 255) & ~255);
-
-                        int colBodyLcd2 = LcaSectionCodec.encodeAtomicDictBody(
-                                revisedCf, hdrLen, revisedCf.length - hdrLen, regColDict, true).length;
-                        int colTotalChunk = hdrLen + colBodyLcd2;
-                        wholeChunkModeBColBytes += colTotalChunk;
-                        wholeChunkSlab256ColBytes += ((colTotalChunk + 255) & ~255);
+                        wholeChunkSlab256BaseBytes += ((modeBBaseCf.length + 255) & ~255);
+                        wholeChunkSlab256ColBytes += ((revisedCf.length + 255) & ~255);
                     }
                 }
             }
@@ -4416,15 +4237,14 @@ class LcaLayeredPropertyEntropyProofTest {
 
         System.out.printf(Locale.ROOT,
                 "%n====================================================================================%n"
-                        + "=== [STUDY 5] UNIFORM 24-REGION WHOLE-CHUNK MODE B & COLUMNAR TICKS/BE (%d regions, %,d chunks) ===%n"
+                        + "=== [STUDY 5] UNIFORM 24-REGION WHOLE-CHUNK & COLUMNAR TICKS/BE (%d regions, %,d chunks) ===%n"
                         + "  Uncompressed ChunkFrame Total : %,10d B (avg %,d B/chunk)%n"
                         + "    • Header + Dir + SlabPal    : %,10d B (%5.2f%%)%n"
                         + "    • SectionFrames (Vox+Light) : %,10d B (%5.2f%%)%n"
                         + "    • ResidualTailBytes         : %,10d B (%5.2f%%)%n"
                         + "  Chunks w/ Ticks / BlockEnts   : Ticks=%,d/%,d (%.2f%%) | BlockEntities=%,d/%,d (%.2f%%)%n"
                         + "  Ticks Uncompressed            : RawNBT=%,9d B -> Columnar=%,9d B (%+.2f%%)%n"
-                        + "  WHOLE-CHUNK Mode B (Exact)    : Base=%,10d B -> +ColTicks/BE=%,10d B (%+.2f%%)%n"
-                        + "  WHOLE-CHUNK Mode B (256B Slab): Base=%,10d B -> +ColTicks/BE=%,10d B (%+.2f%%)%n"
+                        + "  WHOLE-CHUNK (256B Slab)       : Base=%,10d B -> +ColTicks/BE=%,10d B (%+.2f%%)%n"
                         + "====================================================================================%n",
                 s5Regions, s5Chunks,
                 totalChunkFrameBytes, s5Chunks > 0 ? totalChunkFrameBytes / s5Chunks : 0,
@@ -4435,30 +4255,24 @@ class LcaLayeredPropertyEntropyProofTest {
                 chunksWithBes, s5Chunks, 100.0 * chunksWithBes / Math.max(1, s5Chunks),
                 rawTicksUncompSum, colTicksUncompSum,
                 rawTicksUncompSum > 0 ? 100.0 * (colTicksUncompSum - rawTicksUncompSum) / rawTicksUncompSum : 0.0,
-                wholeChunkModeBBaseBytes, wholeChunkModeBColBytes,
-                100.0 * (wholeChunkModeBColBytes - wholeChunkModeBBaseBytes) / Math.max(1, wholeChunkModeBBaseBytes),
                 wholeChunkSlab256BaseBytes, wholeChunkSlab256ColBytes,
                 100.0 * (wholeChunkSlab256ColBytes - wholeChunkSlab256BaseBytes) / Math.max(1, wholeChunkSlab256BaseBytes));
 
         // =====================================================================
         // STUDY 6: End-to-End Unified Whole-Chunk / Whole-Region Synthesis
-        //   Vanilla .mca (4KiB Zlib) vs Current .lca v2 vs Unified Revised .lca
+        //   Vanilla .mca (4KiB Zlib) vs Current .lca vs Unified Revised .lca
         //   (Adaptive RankExcl+Layered Voxels + BlockCond Light + Columnar Ticks/BE)
         // =====================================================================
         long e2eMcaSectorBytes = 0;
         long e2eMcaExactZlibBytes = 0;
-        long e2eCurModeASlab256 = 0;
-        long e2eRevModeASlab256 = 0;
-        long e2eCurModeBExact = 0, e2eCurModeBSlab256 = 0;
-        long e2eRevModeBExact = 0, e2eRevModeBSlab256 = 0;
+        long e2eCurSlab256 = 0;
+        long e2eRevSlab256 = 0;
         int e2eRegions = 0;
         int e2eChunks = 0;
 
         for (int rIdx = 0; rIdx < allLcaRegions.size() && e2eRegions < 12; rIdx += stride12, e2eRegions++) {
             Path regPath = allLcaRegions.get(rIdx);
             byte[] regBytes = Files.readAllBytes(regPath);
-            LcaSectionCodec.AtomicDictState curRegDict = new LcaSectionCodec.AtomicDictState();
-            LcaSectionCodec.AtomicDictState revRegDict = new LcaSectionCodec.AtomicDictState();
             try (FileChannel ch = FileChannel.open(regPath, StandardOpenOption.READ)) {
                 int chunksInReg = 0;
                 for (int rz = 0; rz < 32 && chunksInReg < 24; rz += 6) {
@@ -4618,30 +4432,14 @@ class LcaLayeredPropertyEntropyProofTest {
                         revCfOut.write(revTailBytes);
                         byte[] revCf = revCfOut.toByteArray();
 
-                        // Mode A accounting
-                        e2eCurModeASlab256 += ((curModeACf.length + 255) & ~255);
-                        e2eRevModeASlab256 += ((revCf.length + 255) & ~255);
-
-                        // Mode B (Per-Chunk LCD2 + Shared Region AtomicDictState + 256B Slab Alignment)
-                        int curB = hdrLen + LcaSectionCodec.encodeAtomicDictBody(
-                                curModeBCf, hdrLen, curModeBCf.length - hdrLen, curRegDict, true).length;
-                        int revCandB = hdrLen + LcaSectionCodec.encodeAtomicDictBody(
-                                revCf, hdrLen, revCf.length - hdrLen, revRegDict, true).length;
-                        int revAdaptiveB = Math.min(curB, revCandB);
-
-                        e2eCurModeBExact += curB;
-                        e2eCurModeBSlab256 += ((curB + 255) & ~255);
-                        e2eRevModeBExact += revAdaptiveB;
-                        e2eRevModeBSlab256 += ((revAdaptiveB + 255) & ~255);
+                        e2eCurSlab256 += ((curModeACf.length + 255) & ~255);
+                        e2eRevSlab256 += ((revCf.length + 255) & ~255);
                     }
                 }
             }
-            // Add region header (8,256 B) + SECDED + AtomicDict (~2,176 B) parity per region
-            long regFixed = 8256 + 2176;
-            e2eCurModeASlab256 += 8256;
-            e2eRevModeASlab256 += 8256;
-            e2eCurModeBSlab256 += regFixed;
-            e2eRevModeBSlab256 += regFixed;
+            // Add region header (8,256 B) per region
+            e2eCurSlab256 += 8256;
+            e2eRevSlab256 += 8256;
             e2eMcaSectorBytes += 8192; // 8 KiB .mca header per region
         }
 
@@ -4649,28 +4447,16 @@ class LcaLayeredPropertyEntropyProofTest {
                 "%n====================================================================================%n"
                         + "=== [STUDY 6] END-TO-END UNIFIED WORLD REDUCTION (.mca -> Current .lca -> Unified Revised .lca, %d regions, %,d chunks) ===%n"
                         + "  1. Vanilla .mca (4KiB Sector Zlib) : %,10d B (100.00%%, 1.00x) [Exact Zlib streams: %,10d B]%n"
-                        + "  2. Current .lca v2 Mode A (256B)   : %,10d B (%6.2f%% of .mca, %+.2f%% vs .mca)%n"
-                        + "  3. Unified Revised Mode A (256B)   : %,10d B (%6.2f%% of .mca, %+.2f%% vs .mca, %+.2f%% vs Cur Mode A)%n"
-                        + "  4. Current .lca v2 Mode B (256B)   : %,10d B (%6.2f%% of .mca, %+.2f%% vs .mca, %.2fx)%n"
-                        + "  5. Unified Revised Mode B (256B)   : %,10d B (%6.2f%% of .mca, %+.2f%% vs .mca, %.2fx | %+.2f%% vs Cur Mode B)%n"
-                        + "     [Exact Unpadded Mode B Chunks   : Current=%,10d B -> Unified Revised=%,10d B (%+.2f%%)]%n"
+                        + "  2. Current .lca (256B)             : %,10d B (%6.2f%% of .mca, %+.2f%% vs .mca)%n"
+                        + "  3. Unified Revised .lca (256B)     : %,10d B (%6.2f%% of .mca, %+.2f%% vs .mca, %+.2f%% vs Current)%n"
                         + "====================================================================================%n",
                 e2eRegions, e2eChunks,
                 e2eMcaSectorBytes, e2eMcaExactZlibBytes,
-                e2eCurModeASlab256, 100.0 * e2eCurModeASlab256 / e2eMcaSectorBytes,
-                100.0 * (e2eCurModeASlab256 - e2eMcaSectorBytes) / e2eMcaSectorBytes,
-                e2eRevModeASlab256, 100.0 * e2eRevModeASlab256 / e2eMcaSectorBytes,
-                100.0 * (e2eRevModeASlab256 - e2eMcaSectorBytes) / e2eMcaSectorBytes,
-                100.0 * (e2eRevModeASlab256 - e2eCurModeASlab256) / e2eCurModeASlab256,
-                e2eCurModeBSlab256, 100.0 * e2eCurModeBSlab256 / e2eMcaSectorBytes,
-                100.0 * (e2eCurModeBSlab256 - e2eMcaSectorBytes) / e2eMcaSectorBytes,
-                (double) e2eMcaSectorBytes / e2eCurModeBSlab256,
-                e2eRevModeBSlab256, 100.0 * e2eRevModeBSlab256 / e2eMcaSectorBytes,
-                100.0 * (e2eRevModeBSlab256 - e2eMcaSectorBytes) / e2eMcaSectorBytes,
-                (double) e2eMcaSectorBytes / e2eRevModeBSlab256,
-                100.0 * (e2eRevModeBSlab256 - e2eCurModeBSlab256) / e2eCurModeBSlab256,
-                e2eCurModeBExact, e2eRevModeBExact,
-                100.0 * (e2eRevModeBExact - e2eCurModeBExact) / e2eCurModeBExact);
+                e2eCurSlab256, 100.0 * e2eCurSlab256 / e2eMcaSectorBytes,
+                100.0 * (e2eCurSlab256 - e2eMcaSectorBytes) / e2eMcaSectorBytes,
+                e2eRevSlab256, 100.0 * e2eRevSlab256 / e2eMcaSectorBytes,
+                100.0 * (e2eRevSlab256 - e2eMcaSectorBytes) / e2eMcaSectorBytes,
+                100.0 * (e2eRevSlab256 - e2eCurSlab256) / e2eCurSlab256);
     }
 
     private static int locateExactResidualNbtSliceOffset(byte[] frame, int resStart, int resEnd)
@@ -4993,5 +4779,16 @@ class LcaLayeredPropertyEntropyProofTest {
             return addNibblesMod16(pred, diff);
         }
         return decodeGrayLightPlanesExact(wire, 0, wire.length, LcaSectionCodec.CURVE_H3);
+    }
+
+    private static boolean isSupportedLiveLca(Path p) {
+        try (FileChannel ch = FileChannel.open(p, StandardOpenOption.READ)) {
+            if (ch.size() < 64) return false;
+            java.nio.ByteBuffer hdr = java.nio.ByteBuffer.allocate(16);
+            while (hdr.hasRemaining() && ch.read(hdr) >= 0) {}
+            return hdr.position() >= 12 && (hdr.get(0x0B) & 0x08) == 0;
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 }

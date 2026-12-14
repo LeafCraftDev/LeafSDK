@@ -16,7 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Verifies exact bit-for-bit parity of {@link LcaModeABlockSection} direct queries, container
+ * Verifies exact bit-for-bit parity of {@link LcaBlockSection} direct queries, container
  * header counting, selective coordinate emission, materialization, and {@link RawChunkFrameSnapshot}
  * extraction across all standard LCA Mode A curves and container tags.
  *
@@ -25,9 +25,9 @@ import org.junit.jupiter.api.io.TempDir;
  * @trace REQ-RTP-S-004
  * @trace REQ-RTP-S-005
  */
-class LcaModeABlockSectionTest {
+class LcaBlockSectionTest {
 
-    private static void assertSectionMatchesVoxels(LcaModeABlockSection sec, int[] expected) {
+    private static void assertSectionMatchesVoxels(LcaBlockSection sec, int[] expected) {
         assertNotNull(sec);
         assertEquals(4096, expected.length);
 
@@ -94,7 +94,7 @@ class LcaModeABlockSectionTest {
         // Uniform -> null
         int[] uniform = new int[4096];
         Arrays.fill(uniform, 42);
-        assertNull(LcaModeABlockSection.encodeFromRuntimeVoxels(uniform));
+        assertNull(LcaBlockSection.encodeFromRuntimeVoxels(uniform));
 
         // Pattern A: Sparse terrain with singletons, two-runs, short runs, and octant compaction
         int[] sparse = new int[4096];
@@ -104,7 +104,7 @@ class LcaModeABlockSectionTest {
         for (int i = 300; i < 305; i++) sparse[i] = 40; // two-run
         for (int i = 320; i < 326; i++) sparse[i] = 40;
         for (int i = 0; i < 40; i++) sparse[1024 + i * 7] = 50; // delta array
-        LcaModeABlockSection secA = LcaModeABlockSection.encodeFromRuntimeVoxels(sparse);
+        LcaBlockSection secA = LcaBlockSection.encodeFromRuntimeVoxels(sparse);
         assertSectionMatchesVoxels(secA, sparse);
         assertTrue(secA.payloadByteLength() < 256, "Sparse Mode A payload must stay compact: " + secA.payloadByteLength());
 
@@ -123,7 +123,7 @@ class LcaModeABlockSectionTest {
                 }
             }
         }
-        LcaModeABlockSection secB = LcaModeABlockSection.encodeFromRuntimeVoxels(surface);
+        LcaBlockSection secB = LcaBlockSection.encodeFromRuntimeVoxels(surface);
         assertSectionMatchesVoxels(secB, surface);
         assertTrue(secB.payloadByteLength() < 1200, "Layered surface Mode A payload should beat flat 4-bit (2048 B): " + secB.payloadByteLength());
 
@@ -132,7 +132,7 @@ class LcaModeABlockSectionTest {
         for (int i = 0; i < 4096; i++) {
             noisy[i] = 100 + rng.nextInt(16);
         }
-        LcaModeABlockSection secC = LcaModeABlockSection.encodeFromRuntimeVoxels(noisy);
+        LcaBlockSection secC = LcaBlockSection.encodeFromRuntimeVoxels(noisy);
         assertSectionMatchesVoxels(secC, noisy);
         assertEquals(LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK, secC.blockMode());
         assertEquals(4, secC.flatBits());
@@ -144,12 +144,12 @@ class LcaModeABlockSectionTest {
         for (int i = 0; i < 64; i++) {
             highCard[i * 19] = 1000 + i;
         }
-        LcaModeABlockSection secD = LcaModeABlockSection.encodeFromRuntimeVoxels(highCard);
+        LcaBlockSection secD = LcaBlockSection.encodeFromRuntimeVoxels(highCard);
         assertSectionMatchesVoxels(secD, highCard);
     }
 
     @Test
-    @DisplayName("RawChunkFrameSnapshot#tryExtractModeABlockSection reads standard Mode A .lca disk sections with zero disk bloat")
+    @DisplayName("RawChunkFrameSnapshot#tryExtractBlockSection reads standard Mode A .lca disk sections with zero disk bloat")
     void rawChunkFrameSnapshotExtractsStandardModeADiskSection(@TempDir Path tempDir) throws Exception {
         Path regionDir = tempDir.resolve("mode_a_direct_extract");
         Files.createDirectories(regionDir);
@@ -201,14 +201,14 @@ class LcaModeABlockSectionTest {
             default -> 0;
         };
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             assertFalse(storage.isDirectFlatBitPack());
             storage.writeChunkNbtBytes(0, 0, Nbt.writeNamedRoot("", root));
             RawChunkFrameSnapshot snap = storage.readRawChunkFrame(0, 0, lookup);
             assertNotNull(snap);
 
             int secIdx = 0 - snap.minSectionY();
-            LcaModeABlockSection extracted = snap.tryExtractModeABlockSection(secIdx, lookup);
+            LcaBlockSection extracted = snap.tryExtractBlockSection(secIdx, lookup);
             assertSectionMatchesVoxels(extracted, expectedRuntime);
             assertNotEquals(LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK, extracted.blockMode(),
                     "Standard Mode A should encode layered terrain with Delta-Roaring, not FlatBitPack");
@@ -281,7 +281,7 @@ class LcaModeABlockSectionTest {
         }
         root.put("sections", sections);
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             storage.writeChunkNbtBytes(0, 0, Nbt.writeNamedRoot("", root));
             LcaRegionReader.DeferredChunkSlab slab = storage.readDeferredChunkSlab(0, 0, name -> 1);
             assertNotNull(slab);
@@ -308,7 +308,7 @@ class LcaModeABlockSectionTest {
     @DisplayName("ThreadLocal 4-slot L1 ordinal cache preserves exact parity across alternating pairs and slot eviction")
     void threadLocalReadCacheMaintainsParityAcrossAlternatingPairsAndEviction() {
         int[][] expected = new int[6][4096];
-        LcaModeABlockSection[] sections = new LcaModeABlockSection[6];
+        LcaBlockSection[] sections = new LcaBlockSection[6];
         Random rng = new Random(0x13579BDF0L);
         for (int s = 0; s < 6; s++) {
             for (int y = 0; y < 16; y++) {
@@ -319,7 +319,7 @@ class LcaModeABlockSectionTest {
                     }
                 }
             }
-            sections[s] = LcaModeABlockSection.encodeFromRuntimeVoxels(expected[s]);
+            sections[s] = LcaBlockSection.encodeFromRuntimeVoxels(expected[s]);
             assertNotNull(sections[s]);
             assertNotEquals(LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK, sections[s].blockMode());
         }
@@ -337,7 +337,7 @@ class LcaModeABlockSectionTest {
         for (int yzx = 0; yzx < 4096; yzx += 17) {
             assertEquals(expected[0][yzx], sections[0].queryVoxelRuntimeId(yzx));
         }
-        LcaModeABlockSection.clearThreadLocalScratch();
+        LcaBlockSection.clearThreadLocalScratch();
         LcaSectionBacking.clearThreadLocalScratch();
         LcaSectionCodec.clearThreadLocalScratch();
         assertEquals(expected[0][0], sections[0].queryVoxelRuntimeId(0));
@@ -349,7 +349,7 @@ class LcaModeABlockSectionTest {
         // Empty palette guard
         assertThrows(
                 IllegalArgumentException.class,
-                () -> new LcaModeABlockSection(
+                () -> new LcaBlockSection(
                         LcaSectionCodec.CURVE_YZX,
                         LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK,
                         1,
@@ -359,15 +359,15 @@ class LcaModeABlockSectionTest {
                         null));
 
         // Fail-closed guards on encodeFlatBitpackFromSimpleBitStorage
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(null, 4, new long[256]));
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1, 2}, 4, null));
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1}, 4, new long[256]));
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[257], 4, new long[256]));
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1, 2}, 3, new long[256]));
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1, 2}, 9, new long[512]));
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1, 2}, 4, new long[10]));
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {-1, 2}, 4, new long[256]));
-        assertNull(LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(null, 4, new long[256]));
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1, 2}, 4, null));
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1}, 4, new long[256]));
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[257], 4, new long[256]));
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1, 2}, 3, new long[256]));
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1, 2}, 9, new long[512]));
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {1, 2}, 4, new long[10]));
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(new int[] {-1, 2}, 4, new long[256]));
+        assertNull(LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(
                 new int[] {1, LcaSectionBacking.MAX_STATE_ID_19 + 1}, 4, new long[256]));
 
         // Cover storageBits=4->flatBits=1,2,3,4; storageBits=5->5; storageBits=6->6; storageBits=7->7; storageBits=8->8
@@ -402,15 +402,15 @@ class LcaModeABlockSectionTest {
                 int bitIdx = (v % entriesPerLong) * storageBits;
                 storageRaw[longIdx] |= ((long) ord) << bitIdx;
             }
-            byte[] wire = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, storageBits, storageRaw);
+            byte[] wire = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, storageBits, storageRaw);
             assertNotNull(wire, "Failed for storageBits=" + storageBits + " palLen=" + palLen);
 
             int[] identityMap = new int[100 + palLen * 3 + 1];
             for (int i = 0; i < identityMap.length; i++) {
                 identityMap[i] = i;
             }
-            LcaModeABlockSection parsed =
-                    LcaModeABlockSection.tryExtractFromChunkFrame(wire, 0, wire.length, identityMap);
+            LcaBlockSection parsed =
+                    LcaBlockSection.tryExtractFromChunkFrame(wire, 0, wire.length, identityMap);
             assertNotNull(parsed, "Parse failed for storageBits=" + storageBits + " palLen=" + palLen);
             assertEquals(LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK, parsed.blockMode());
             assertEquals(palette[0], parsed.majorityRuntimeId());
@@ -425,7 +425,7 @@ class LcaModeABlockSectionTest {
                 long[] badRaw = Arrays.copyOf(storageRaw, storageRaw.length);
                 badRaw[badRaw.length - 1] |= ((long) palLen);
                 assertNull(
-                        LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, storageBits, badRaw),
+                        LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, storageBits, badRaw),
                         "Out-of-range ordinal must return null for storageBits=" + storageBits + " palLen=" + palLen);
             }
         }
@@ -443,7 +443,7 @@ class LcaModeABlockSectionTest {
         for (int i = 700; i < 705; i++) voxels[i] = 40;
         for (int i = 0; i < 900; i += 2) voxels[1024 + i] = 50; // dense bitmap / delta-run
         for (int i = 0; i < 35; i++) voxels[2100 + i * 19] = 60; // delta-array
-        LcaModeABlockSection sec = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        LcaBlockSection sec = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(sec);
         assertSectionMatchesVoxels(sec, voxels);
 
@@ -451,8 +451,8 @@ class LcaModeABlockSectionTest {
         byte[] wire = sec.toWireSectionFrameBytes();
         int[] idMap = new int[100];
         for (int i = 0; i < idMap.length; i++) idMap[i] = i;
-        LcaModeABlockSection roundTripped =
-                LcaModeABlockSection.tryExtractFromChunkFrame(wire, 0, wire.length, idMap);
+        LcaBlockSection roundTripped =
+                LcaBlockSection.tryExtractFromChunkFrame(wire, 0, wire.length, idMap);
         assertNotNull(roundTripped);
         assertSectionMatchesVoxels(roundTripped, voxels);
 
@@ -470,7 +470,7 @@ class LcaModeABlockSectionTest {
         // Direct hand-crafted FLAT_BITPACK section with 3-bit packing to exercise tail bytes in readFlatOrdinal
         byte[] flat3 = new byte[1536];
         int[] pal3 = {10, 11, 12, 13, 14};
-        LcaModeABlockSection flatSec3 = new LcaModeABlockSection(
+        LcaBlockSection flatSec3 = new LcaBlockSection(
                 LcaSectionCodec.CURVE_YZX,
                 LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK,
                 3,
@@ -608,9 +608,9 @@ class LcaModeABlockSectionTest {
         assertFalse(snap.hasIsLightOn());
         assertThrows(IndexOutOfBoundsException.class, () -> snap.sectionDirectoryEntry16(-1));
         assertThrows(IndexOutOfBoundsException.class, () -> snap.sectionDirectoryEntry16(4));
-        assertNull(snap.tryExtractModeABlockSection(-1, new int[4], new int[2]));
-        assertNull(snap.tryExtractModeABlockSection(0, null, new int[2]));
-        assertNull(snap.tryExtractModeABlockSection(0, new int[4], null));
+        assertNull(snap.tryExtractBlockSection(-1, new int[4], new int[2]));
+        assertNull(snap.tryExtractBlockSection(0, null, new int[2]));
+        assertNull(snap.tryExtractBlockSection(0, new int[4], null));
         assertNull(snap.tryExtractFlatBitPackSection(-1, new int[4], new int[2]));
         assertNull(snap.tryExtractFlatBitPackSection(0, null, new int[2]));
         assertNull(snap.tryExtractFlatBitPackSection(0, new int[4], null));
@@ -634,7 +634,7 @@ class LcaModeABlockSectionTest {
     }
 
     @Test
-    @DisplayName("fromPreEncodedDeltaRoaring and encodeSectionModeAPassthroughToBuf enforce compact Delta-Roaring and Gray-Planes")
+    @DisplayName("fromPreEncodedDeltaRoaring and encodeSectionPassthroughToBuf enforce compact Delta-Roaring and Gray-Planes")
     void preEncodedDeltaRoaringAndModeAPassthroughGuardrail() {
         // Build a realistic Overworld surface section: 75% air, 20% stone, 4% dirt, 1% grass_block
         int[] voxels = new int[4096];
@@ -652,14 +652,14 @@ class LcaModeABlockSectionTest {
                 }
             }
         }
-        LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(encoded);
         assertTrue(
                 encoded.blockMode() == LcaSectionCodec.BLOCK_MODE_DELTA_ROARING
                         || encoded.blockMode() == LcaSectionCodec.BLOCK_MODE_DELTA_ROARING_FULL_MASK);
 
         // 1. Verify fromPreEncodedDeltaRoaring validates and wraps raw payload directly
-        LcaModeABlockSection wrapped = LcaModeABlockSection.fromPreEncodedDeltaRoaring(
+        LcaBlockSection wrapped = LcaBlockSection.fromPreEncodedDeltaRoaring(
                 encoded.blockPayloadRaw(),
                 0,
                 encoded.blockPayloadRaw().length,
@@ -668,10 +668,10 @@ class LcaModeABlockSectionTest {
                 encoded.octreeMask64(),
                 encoded.paletteRuntimeIds());
         assertSectionMatchesVoxels(wrapped, voxels);
-        assertNull(LcaModeABlockSection.fromPreEncodedDeltaRoaring(
+        assertNull(LcaBlockSection.fromPreEncodedDeltaRoaring(
                 encoded.blockPayloadRaw(), 0, 1, encoded.curveId(), encoded.blockMode(),
                 encoded.octreeMask64(), encoded.paletteRuntimeIds()));
-        assertNull(LcaModeABlockSection.fromPreEncodedDeltaRoaring(
+        assertNull(LcaBlockSection.fromPreEncodedDeltaRoaring(
                 encoded.blockPayloadRaw(), 0, encoded.blockPayloadRaw().length, encoded.curveId(),
                 LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK, encoded.octreeMask64(), encoded.paletteRuntimeIds()));
 
@@ -691,7 +691,7 @@ class LcaModeABlockSectionTest {
             }
         }
 
-        // 3. Verify encodeSectionModeAPassthroughToBuf from rawBlockDataLongs (CPU worldgen path)
+        // 3. Verify encodeSectionPassthroughToBuf from rawBlockDataLongs (CPU worldgen path)
         //    NEVER regresses to uncompressed FLAT_BITPACK or RAW_2048B light on compressible sections.
         int[] blockDictIds = {10, 20, 30, 1}; // unsorted palette (air is at index 3, not 0)
         long[] rawBlockLongs = new long[256];
@@ -701,7 +701,7 @@ class LcaModeABlockSectionTest {
         }
         byte[] dst = new byte[8192];
         LcaSectionCodec.ScratchArena arena = LcaSectionCodec.scratch();
-        int len = LcaSectionCodec.encodeSectionModeAPassthroughToBuf(
+        int len = LcaSectionCodec.encodeSectionPassthroughToBuf(
                 blockDictIds, null, null, 0, false, 0L, rawBlockLongs,
                 new int[] {0}, null, skyLight, blkLight, 0, -1, arena, dst, 0);
         assertTrue(len > 0 && len < 600,
@@ -774,16 +774,16 @@ class LcaModeABlockSectionTest {
 
         java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("lca-compact-tail-test");
         try {
-            try (LcaRegionFileStorage storage = new LcaRegionFileStorage(dir, false)) {
+            try (LcaRegionFileStorage storage = new LcaRegionFileStorage(dir)) {
                 String[][] blockPal = new String[24][];
                 String[][] biomePal = new String[24][];
                 for (int s = 0; s < 24; s++) {
                     blockPal[s] = new String[] {"minecraft:air"};
                     biomePal[s] = new String[] {"minecraft:plains"};
                 }
-                storage.writeFreshChunkDirectModeA(
+                storage.writeFreshChunkDirect(
                         2, 3, 3953, 100L, 50L, "minecraft:full",
-                        blockPal, new LcaModeABlockSection[24], new byte[24][], new int[24],
+                        blockPal, new LcaBlockSection[24], new byte[24][], new int[24],
                         null, null, null, new long[24][], biomePal, new long[24][],
                         new byte[24][], new byte[24][], compactTail);
                 storage.flush();
@@ -872,16 +872,16 @@ class LcaModeABlockSectionTest {
 
         java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("lca-dict-struct-pp-test");
         try {
-            try (LcaRegionFileStorage storage = new LcaRegionFileStorage(dir, false)) {
+            try (LcaRegionFileStorage storage = new LcaRegionFileStorage(dir)) {
                 String[][] blockPal = new String[24][];
                 String[][] biomePal = new String[24][];
                 for (int s = 0; s < 24; s++) {
                     blockPal[s] = new String[] {"minecraft:air"};
                     biomePal[s] = new String[] {"minecraft:plains"};
                 }
-                storage.writeFreshChunkDirectModeA(
+                storage.writeFreshChunkDirect(
                         5, -3, 3953, 200L, 75L, "minecraft:full",
-                        blockPal, new LcaModeABlockSection[24], new byte[24][], new int[24],
+                        blockPal, new LcaBlockSection[24], new byte[24][], new int[24],
                         null, null, null, new long[24][], biomePal, new long[24][],
                         new byte[24][], new byte[24][], compactTail);
                 storage.flush();

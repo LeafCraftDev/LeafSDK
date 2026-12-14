@@ -73,7 +73,7 @@ public final class LcaSectionBacking {
         THREAD_LOCAL_WORD_MASKS_64.remove();
         THREAD_DECODE_YZX_4096.remove();
         THREAD_ENCODE_SCRATCH.remove();
-        LcaOffHeapModeAView.clearThreadLocalScratch();
+        LcaOffHeapSectionView.clearThreadLocalScratch();
     }
 
     private static int[] decodeYzx4096Scratch() {
@@ -1132,14 +1132,14 @@ public final class LcaSectionBacking {
     }
 
     /**
-     * Constructs a zero-copy off-heap Mode A {@link LcaSectionBacking} directly over a validated
-     * {@link LcaModeABlockSection.OffHeapModeASlice} (`anvil-api-ADR-007`), computing exact
+     * Constructs a zero-copy off-heap `.lca` {@link LcaSectionBacking} directly over a validated
+     * {@link LcaBlockSection.OffHeapSectionSlice} (`anvil-api-ADR-007`), computing exact
      * {@code nonEmptyBlockCount}, {@code tickingBlockCount}, and {@code tickingFluidCount} in
-     * {@code O(paletteSize)} from {@link LcaModeABlockSection.OffHeapModeASlice#paletteVoxelCounts()}
+     * {@code O(paletteSize)} from {@link LcaBlockSection.OffHeapSectionSlice#paletteVoxelCounts()}
      * with zero 4,096-voxel scan and zero heap {@code byte[]} copy.
      */
-    public static LcaSectionBacking fromOffHeapModeASlice(
-            LcaModeABlockSection.OffHeapModeASlice slice,
+    public static LcaSectionBacking fromOffHeapSectionSlice(
+            LcaBlockSection.OffHeapSectionSlice slice,
             IntPredicate nonEmptyPredicate,
             IntPredicate tickingBlockPredicate,
             IntPredicate tickingFluidPredicate) {
@@ -1183,7 +1183,7 @@ public final class LcaSectionBacking {
                     null);
         }
         return new LcaSectionBacking(
-                new LcaOffHeapModeAView(slice),
+                new LcaOffHeapSectionView(slice),
                 nonEmpty,
                 tickingBlock,
                 tickingFluid,
@@ -1193,7 +1193,7 @@ public final class LcaSectionBacking {
     }
 
     private LcaSectionBacking(
-            LcaOffHeapModeAView offHeapView,
+            LcaOffHeapSectionView offHeapView,
             int nonEmptyBlockCount,
             int tickingBlockCount,
             int tickingFluidCount,
@@ -1669,7 +1669,7 @@ public final class LcaSectionBacking {
     /**
      * Evaluates {@code stateIdPredicate} against the distinct block state IDs present in this
      * section in $O(|P| + |\text{dirty}|)$ time (`1..20` palette entries) without materializing
-     * 4,096 voxels when backed by {@link CompactBaseIndex} or {@link LcaOffHeapModeAView}.
+     * 4,096 voxels when backed by {@link CompactBaseIndex} or {@link LcaOffHeapSectionView}.
      */
     public boolean testMaybeHas(IntPredicate stateIdPredicate) {
         Objects.requireNonNull(stateIdPredicate, "stateIdPredicate");
@@ -1712,7 +1712,7 @@ public final class LcaSectionBacking {
             return overwritten < BULK_4096_CAPACITY && stateIdPredicate.test(snap.uniformStateId);
         }
 
-        final LcaOffHeapModeAView offHeapView = snap.offHeapView;
+        final LcaOffHeapSectionView offHeapView = snap.offHeapView;
         if (offHeapView != null) {
             if (activeDirty == 0 && frozenDirty == 0) {
                 return offHeapView.testMaybeHas(stateIdPredicate);
@@ -1811,7 +1811,7 @@ public final class LcaSectionBacking {
     /**
      * Reports exact {@code (stateId19, count)} pairs for all states present in this section in
      * $O(|P| + |\text{dirty}|)$ time when backed by {@link CompactBaseIndex} or
-     * {@link LcaOffHeapModeAView}.
+     * {@link LcaOffHeapSectionView}.
      */
     public void forEachStateCount(IntPairConsumer stateIdAndCountConsumer) {
         Objects.requireNonNull(stateIdAndCountConsumer, "stateIdAndCountConsumer");
@@ -1826,7 +1826,7 @@ public final class LcaSectionBacking {
             return;
         }
 
-        final LcaOffHeapModeAView offHeapView = snap.offHeapView;
+        final LcaOffHeapSectionView offHeapView = snap.offHeapView;
         if (offHeapView != null) {
             if (activeDirty == 0 && frozenDirty == 0) {
                 offHeapView.forEachStateCount(stateIdAndCountConsumer);
@@ -2047,7 +2047,7 @@ public final class LcaSectionBacking {
             return 1 + varIntByteSize(snap.uniformStateId);
         }
 
-        final LcaOffHeapModeAView offHeapView = snap.offHeapView;
+        final LcaOffHeapSectionView offHeapView = snap.offHeapView;
         if (offHeapView != null) {
             if (activeDirty == 0 && frozenDirty == 0) {
                 return offHeapView.computeCleanVanillaSerializedSize(globalPaletteBits);
@@ -2812,39 +2812,39 @@ public final class LcaSectionBacking {
     }
 
     /**
-     * Returns {@code true} when this section is backed directly by a zero-copy off-heap Mode A
-     * {@link LcaModeABlockSection.OffHeapModeASlice} (`anvil-api-ADR-007`).
+     * Returns {@code true} when this section is backed directly by a zero-copy off-heap `.lca`
+     * {@link LcaBlockSection.OffHeapSectionSlice} (`anvil-api-ADR-007`).
      */
-    public boolean isOffHeapModeABacked() {
+    public boolean isOffHeapLcaBacked() {
         return ((SectionSnapshotState) COMMITTED_STATE.getAcquire(this)).offHeapView != null;
     }
 
     /**
-     * Returns the runtime state-ID palette array of the underlying off-heap Mode A slice, or
-     * {@code null} when this section is not off-heap Mode A backed.
+     * Returns the runtime state-ID palette array of the underlying off-heap `.lca` slice, or
+     * {@code null} when this section is not off-heap `.lca` backed.
      */
     @SuppressWarnings("java:S1168")
     public int[] offHeapPaletteRuntimeIds() {
-        LcaOffHeapModeAView view = ((SectionSnapshotState) COMMITTED_STATE.getAcquire(this)).offHeapView;
+        LcaOffHeapSectionView view = ((SectionSnapshotState) COMMITTED_STATE.getAcquire(this)).offHeapView;
         return view != null ? view.paletteRuntimeIds() : null;
     }
 
     /**
-     * Returns the single-pass per-palette-entry voxel counts of the underlying off-heap Mode A
-     * slice, or {@code null} when this section is not off-heap Mode A backed.
+     * Returns the single-pass per-palette-entry voxel counts of the underlying off-heap `.lca`
+     * slice, or {@code null} when this section is not off-heap `.lca` backed.
      */
     @SuppressWarnings("java:S1168")
     public int[] offHeapPaletteVoxelCounts() {
-        LcaOffHeapModeAView view = ((SectionSnapshotState) COMMITTED_STATE.getAcquire(this)).offHeapView;
+        LcaOffHeapSectionView view = ((SectionSnapshotState) COMMITTED_STATE.getAcquire(this)).offHeapView;
         return view != null ? view.paletteVoxelCounts() : null;
     }
 
     /**
-     * Exports a zero-copy {@link LcaModeABlockSection.DirectModeASectionRef} suitable for gather
+     * Exports a zero-copy {@link LcaBlockSection.DirectSectionRef} suitable for gather
      * write-back when this section is clean ({@code dirtyCount == 0 && frozenOverlay == null}) and
-     * backed directly by an off-heap Mode A slice; returns {@code null} otherwise.
+     * backed directly by an off-heap `.lca` slice; returns {@code null} otherwise.
      */
-    public LcaModeABlockSection.DirectModeASectionRef toDirectModeASectionRef() {
+    public LcaBlockSection.DirectSectionRef toDirectSectionRef() {
         OverlayTable active = (OverlayTable) ACTIVE_OVERLAY.getAcquire(this);
         if (active != null && active.dirtyCount() != 0) {
             return null;
@@ -2853,7 +2853,7 @@ public final class LcaSectionBacking {
         if (snap.frozenOverlay != null && snap.frozenOverlay.dirtyCount() != 0) {
             return null;
         }
-        return snap.offHeapView != null ? snap.offHeapView.toDirectModeASectionRef() : null;
+        return snap.offHeapView != null ? snap.offHeapView.toDirectSectionRef() : null;
     }
 
     public int uniformStateId() {
@@ -2877,7 +2877,7 @@ public final class LcaSectionBacking {
 
     /**
      * Returns {@code true} when this section is a clean non-uniform 3D slab holding only its compact
-     * {@code .lca} {@code baseFrame} or off-heap Mode A slice ({@code compactIndex == null}).
+     * {@code .lca} {@code baseFrame} or off-heap `.lca` slice ({@code compactIndex == null}).
      */
     public boolean isColdBaseFrameOnly() {
         OverlayTable active = (OverlayTable) ACTIVE_OVERLAY.getAcquire(this);
@@ -3910,7 +3910,7 @@ public final class LcaSectionBacking {
         final byte[] baseFrame;
         final int uniformStateId;
         final CompactBaseIndex compactIndex;
-        final LcaOffHeapModeAView offHeapView;
+        final LcaOffHeapSectionView offHeapView;
         final OverlayTable frozenOverlay;
         final long frozenOctantMask;
         final long chunkEpoch;
@@ -3930,7 +3930,7 @@ public final class LcaSectionBacking {
                 byte[] baseFrame,
                 int uniformStateId,
                 CompactBaseIndex compactIndex,
-                LcaOffHeapModeAView offHeapView,
+                LcaOffHeapSectionView offHeapView,
                 OverlayTable frozenOverlay,
                 long frozenOctantMask,
                 long chunkEpoch) {

@@ -46,7 +46,7 @@ import org.junit.jupiter.api.io.TempDir;
 class LcaGoldenFixtureTest {
 
     @Test
-    @DisplayName("leafanvil-ADR-004: Golden .lca Mode A/B bundles and JSON manifest are 100% byte-deterministic across runs")
+    @DisplayName("leafanvil-ADR-004: Golden .lca bundles and JSON manifest are 100% byte-deterministic across runs")
     void goldenBundlesAndManifestAreByteDeterministic(@TempDir Path tempDir) throws IOException {
         assertTrue(LcaRegionReader.INSTANCE.executePbit().passed(), "LcaRegionReader PBIT must pass");
 
@@ -59,10 +59,8 @@ class LcaGoldenFixtureTest {
             GoldenFixtureBundle b1 = run1.get(i);
             GoldenFixtureBundle b2 = run2.get(i);
             assertEquals(b1.fixtureId(), b2.fixtureId());
-            assertEquals(b1.modeASha256(), b2.modeASha256(), "Mode A SHA-256 drifted for " + b1.fixtureId());
-            assertEquals(b1.modeBSha256(), b2.modeBSha256(), "Mode B SHA-256 drifted for " + b1.fixtureId());
-            assertArrayEquals(b1.modeALcaBytes(), b2.modeALcaBytes());
-            assertArrayEquals(b1.modeBLcaBytes(), b2.modeBLcaBytes());
+            assertEquals(b1.sha256(), b2.sha256(), "SHA-256 drifted for " + b1.fixtureId());
+            assertArrayEquals(b1.lcaBytes(), b2.lcaBytes());
             assertFalse(b1.chunks().isEmpty(), "Golden bundle must contain active chunks: " + b1.fixtureId());
         }
 
@@ -76,9 +74,7 @@ class LcaGoldenFixtureTest {
         assertTrue(Files.isRegularFile(tempDir.resolve("lca-golden-manifest.json")));
         for (GoldenFixtureBundle b : run1) {
             assertArrayEquals(
-                    b.modeALcaBytes(), Files.readAllBytes(tempDir.resolve(b.fixtureId() + ".modeA.lca")));
-            assertArrayEquals(
-                    b.modeBLcaBytes(), Files.readAllBytes(tempDir.resolve(b.fixtureId() + ".modeB.lca")));
+                    b.lcaBytes(), Files.readAllBytes(tempDir.resolve(b.fixtureId() + ".lca")));
         }
 
         String optionalExportDir = System.getProperty("lca.golden.exportDir");
@@ -87,16 +83,15 @@ class LcaGoldenFixtureTest {
         }
     }
     @Test
-    @DisplayName("REQ-RTP-S-004 / REQ-RTP-S-005: Cross-path FNV-1a64 voxel, biome, and light parity across Mode A, Mode B, Section jump, and NBT tail")
+    @DisplayName("REQ-RTP-S-004 / REQ-RTP-S-005: Cross-path FNV-1a64 voxel, biome, and light parity across Section jump and NBT tail")
     void crossPathVoxelBiomeAndLightDigestParity() throws IOException {
         List<GoldenFixtureBundle> bundles = LcaGoldenFixtureExporter.generateAllGoldenBundles();
 
         for (GoldenFixtureBundle bundle : bundles) {
-            for (boolean modeB : new boolean[] {false, true}) {
-                byte[] lcaBytes = modeB ? bundle.modeBLcaBytes() : bundle.modeALcaBytes();
-                String modeLabel = bundle.fixtureId() + (modeB ? " [Mode B]" : " [Mode A]");
+            byte[] lcaBytes = bundle.lcaBytes();
+            String modeLabel = bundle.fixtureId();
 
-                for (ChunkManifestEntry chunk : bundle.chunks()) {
+            for (ChunkManifestEntry chunk : bundle.chunks()) {
                     int cx = chunk.chunkX();
                     int cz = chunk.chunkZ();
 
@@ -203,11 +198,10 @@ class LcaGoldenFixtureTest {
                     }
                 }
             }
-        }
     }
 
     @Test
-    @DisplayName("REQ-RTP-S-004: All exported CBIT T1..T8 fault vectors reject cleanly and all 4 SEC-DED tiers self-heal to exact golden FNV-1a64 digests")
+    @DisplayName("REQ-RTP-S-004: All exported CBIT fault vectors reject cleanly and SEC-DED tiers self-heal to exact golden FNV-1a64 digests")
     void allCbitFaultVectorsRejectAndSecDedTiersSelfHeal() throws IOException {
         List<GoldenFixtureBundle> bundles = LcaGoldenFixtureExporter.generateAllGoldenBundles();
         Set<String> observedRules = new TreeSet<>();
@@ -219,8 +213,7 @@ class LcaGoldenFixtureTest {
 
             for (CbitVectorEntry vec : bundle.cbitVectors()) {
                 observedRules.add(vec.tripwireRule());
-                boolean usesModeB = vec.vectorId().contains("MODE_B");
-                byte[] baseBytes = usesModeB ? bundle.modeBLcaBytes() : bundle.modeALcaBytes();
+                byte[] baseBytes = bundle.lcaBytes();
                 assertEquals(
                         vec.originalByte(),
                         baseBytes[vec.mutatedByteOffset()],
@@ -249,7 +242,6 @@ class LcaGoldenFixtureTest {
                                     + vec.vectorId());
                     int totalHeals = report.secDedHealedPointers()
                             + report.slabScanReconstructedPointers()
-                            + report.chunkHeaderSecDedHealedWords()
                             + report.dictSecDedHealedWords();
                     assertTrue(
                             totalHeals > 0,
@@ -283,22 +275,19 @@ class LcaGoldenFixtureTest {
                         "T2",
                         "T3",
                         "T3b",
-                        "T3c",
                         "T4",
                         "T5",
                         "T6",
                         "T6b",
                         "T7",
-                        "T8",
                         "SEC_DED_TIER1",
                         "SEC_DED_TIER2",
-                        "SEC_DED_TIER3",
                         "SEC_DED_TIER4")),
                 "Observed rules missing expected CBIT/SEC-DED entries: " + observedRules);
     }
 
     @Test
-    @DisplayName("leafanvil-ADR-004 Section 3: Five-axis performance proof gates (.lca Mode A/B vs .mca and .linear)")
+    @DisplayName("leafanvil-ADR-004 Section 3: Five-axis performance proof gates (.lca vs .mca and .linear)")
     void fiveAxisPerformanceProofGates() throws IOException {
         Path mountainMcaPath = Paths.get(
                 "../../resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/overworld_mountain_r.0.0.mca");
@@ -330,36 +319,32 @@ class LcaGoldenFixtureTest {
 
         byte[] mcaRegion = buildMcaRegion(coords, roots);
         byte[] linearRegion = buildLinearRegion(coords, roots);
-        byte[] lcaModeA = LcaRegionWriter.transcodeFromMca(mcaRegion, 0, 0, false);
-        byte[] lcaModeB = LcaRegionWriter.transcodeFromMca(mcaRegion, 0, 0, true);
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaRegion, 0, 0);
 
         // Axis 1: Disk Footprint Proof Gate
         assertTrue(
-                lcaModeA.length < linearRegion.length,
-                "Axis 1: .lca Mode A (" + lcaModeA.length + " B) must be smaller than .linear (" + linearRegion.length + " B)");
+                lcaBytes.length < linearRegion.length,
+                "Axis 1: .lca (" + lcaBytes.length + " B) must be smaller than .linear (" + linearRegion.length + " B)");
         assertTrue(
-                lcaModeB.length < lcaModeA.length,
-                "Axis 1: .lca Mode B (" + lcaModeB.length + " B) must be smaller than .lca Mode A (" + lcaModeA.length + " B)");
-        assertTrue(
-                lcaModeB.length <= (int) (mcaRegion.length * 0.60),
-                "Axis 1: .lca Mode B (" + lcaModeB.length + " B) must be <= 60% of .mca (" + mcaRegion.length + " B)");
+                lcaBytes.length <= (int) (mcaRegion.length * 0.70),
+                "Axis 1: .lca (" + lcaBytes.length + " B) must be <= 70% of .mca (" + mcaRegion.length + " B)");
 
         // Warmup JIT
         for (int w = 0; w < 40; w++) {
             int idx = w & 63;
             int rx = idx & 7;
             int rz = (idx >>> 3) & 7;
-            assertNotNull(LcaRegionReader.readChunkView(lcaModeA, rx, rz));
+            assertNotNull(LcaRegionReader.readChunkView(lcaBytes, rx, rz));
             assertNotNull(AnvilReader.readChunkView(mcaRegion, rx, rz));
-            assertNotNull(LcaRegionReader.readTerrainProbe(lcaModeA, lcaModeA.length, rx, rz, 48, 112));
+            assertNotNull(LcaRegionReader.readTerrainProbe(lcaBytes, lcaBytes.length, rx, rz, 48, 112));
         }
 
-        // Axis 2 & 3: Random 1-Chunk Read Latency (.lca Mode A vs .mca Zlib & cold .linear Zstd)
+        // Axis 2 & 3: Random 1-Chunk Read Latency (.lca vs .mca Zlib & cold .linear Zstd)
         int readIters = 128;
         long t0 = System.nanoTime();
         for (int i = 0; i < readIters; i++) {
             int idx = i & 63;
-            AnvilChunkView v = LcaRegionReader.readChunkView(lcaModeA, idx & 7, (idx >>> 3) & 7);
+            AnvilChunkView v = LcaRegionReader.readChunkView(lcaBytes, idx & 7, (idx >>> 3) & 7);
             assertNotNull(v);
         }
         long lcaReadNs = System.nanoTime() - t0;
@@ -386,14 +371,14 @@ class LcaGoldenFixtureTest {
 
         assertTrue(
                 lcaPerOpNs < coldLinearPerOpNs,
-                "Axis 2: .lca Mode A 1-chunk read (" + lcaPerOpNs + " ns) must beat cold .linear (" + coldLinearPerOpNs + " ns)");
+                "Axis 2: .lca 1-chunk read (" + lcaPerOpNs + " ns) must beat cold .linear (" + coldLinearPerOpNs + " ns)");
 
         // Axis 4: Sub-Chunk Y-Window Terrain Probe (Y=[48..112]) vs .mca full-chunk decode
         long t3 = System.nanoTime();
         for (int i = 0; i < readIters; i++) {
             int idx = i & 63;
             ColumnProbe p = LcaRegionReader.readTerrainProbe(
-                    lcaModeA, lcaModeA.length, idx & 7, (idx >>> 3) & 7, 48, 112);
+                    lcaBytes, lcaBytes.length, idx & 7, (idx >>> 3) & 7, 48, 112);
             assertNotNull(p);
         }
         long lcaProbePerOpNs = (System.nanoTime() - t3) / readIters;
@@ -402,7 +387,7 @@ class LcaGoldenFixtureTest {
                 "Axis 4: .lca sub-chunk terrain probe (" + lcaProbePerOpNs + " ns) must beat .mca chunk read (" + mcaPerOpNs + " ns)");
 
         // Axis 5: Single-Chunk Incremental CoW Save Write Amplification (< 1/10th of whole-region .linear)
-        LcaRegionWriter.LcaLiveArchive liveArchive = LcaRegionWriter.openLiveArchive(lcaModeA);
+        LcaRegionWriter.LcaLiveArchive liveArchive = LcaRegionWriter.openLiveArchive(lcaBytes);
         int beforeSaveBytes = liveArchive.activeByteLength();
         LinkedHashMap<String, Object> dirtyChunk = new LinkedHashMap<>(roots.get(0));
         dirtyChunk.put("LastUpdate", 999L);
@@ -414,11 +399,10 @@ class LcaGoldenFixtureTest {
 
         System.out.printf(
                 Locale.ROOT,
-                "%n[leafanvil-ADR-004 Perf Proof] 64-chunk region: .mca=%d B | .linear=%d B | .lca(A)=%d B | .lca(B)=%d B | read(A)=%.1f us vs .mca=%.1f us vs cold .linear=%.1f us | probe(A)=%.1f us%n",
+                "%n[leafanvil-ADR-004 Perf Proof] 64-chunk region: .mca=%d B | .linear=%d B | .lca=%d B | read=%.1f us vs .mca=%.1f us vs cold .linear=%.1f us | probe=%.1f us%n",
                 mcaRegion.length,
                 linearRegion.length,
-                lcaModeA.length,
-                lcaModeB.length,
+                lcaBytes.length,
                 lcaPerOpNs / 1000.0,
                 mcaPerOpNs / 1000.0,
                 coldLinearPerOpNs / 1000.0,

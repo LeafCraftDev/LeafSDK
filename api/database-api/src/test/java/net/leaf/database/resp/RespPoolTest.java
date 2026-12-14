@@ -10,10 +10,17 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -23,6 +30,8 @@ class RespPoolTest {
     private int port;
     private ExecutorService serverExecutor;
     private final AtomicBoolean running = new AtomicBoolean(true);
+    private final List<OutputStream> delayedSubscribers = new CopyOnWriteArrayList<>();
+    private final AtomicReference<CountDownLatch> subscribedLatch = new AtomicReference<>();
 
     @BeforeEach
     void setupMockServer() throws IOException {
@@ -53,6 +62,9 @@ class RespPoolTest {
                         String key = RespProtocol.toUtf8((byte[]) list.get(1));
                         if ("foo".equals(key)) {
                             out.write("$3\r\nbar\r\n".getBytes(StandardCharsets.UTF_8));
+                        } else if ("stall".equals(key)) {
+                            Thread.sleep(450);
+                            out.write("$4\r\nslow\r\n".getBytes(StandardCharsets.UTF_8));
                         } else {
                             out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
                         }
@@ -76,12 +88,30 @@ class RespPoolTest {
                         out.write("$4\r\nsha1\r\n".getBytes(StandardCharsets.UTF_8));
                         out.flush();
                     } else if ("SUBSCRIBE".equals(op)) {
-                        out.write("*3\r\n$9\r\nsubscribe\r\n$4\r\nchan\r\n:1\r\n".getBytes(StandardCharsets.UTF_8));
-                        out.write("*3\r\n$7\r\nmessage\r\n$4\r\nchan\r\n$5\r\nhello\r\n".getBytes(StandardCharsets.UTF_8));
-                        out.flush();
+                        String ch = list.size() >= 2 ? RespProtocol.toUtf8((byte[]) list.get(1)) : "chan";
+                        byte[] chBytes = ch.getBytes(StandardCharsets.UTF_8);
+                        synchronized (out) {
+                            out.write(("*3\r\n$9\r\nsubscribe\r\n$" + chBytes.length + "\r\n")
+                                    .getBytes(StandardCharsets.UTF_8));
+                            out.write(chBytes);
+                            out.write("\r\n:1\r\n".getBytes(StandardCharsets.UTF_8));
+                            if ("chan".equals(ch)) {
+                                out.write("*3\r\n$7\r\nmessage\r\n$4\r\nchan\r\n$5\r\nhello\r\n".getBytes(StandardCharsets.UTF_8));
+                            }
+                            out.flush();
+                        }
+                        if (!"chan".equals(ch)) {
+                            delayedSubscribers.add(out);
+                            CountDownLatch latch = subscribedLatch.get();
+                            if (latch != null) {
+                                latch.countDown();
+                            }
+                        }
                     } else if ("UNSUBSCRIBE".equals(op)) {
-                        out.write("*3\r\n$11\r\nunsubscribe\r\n$4\r\nchan\r\n:0\r\n".getBytes(StandardCharsets.UTF_8));
-                        out.flush();
+                        synchronized (out) {
+                            out.write("*3\r\n$11\r\nunsubscribe\r\n$4\r\nchan\r\n:0\r\n".getBytes(StandardCharsets.UTF_8));
+                            out.flush();
+                        }
                     } else {
                         out.write("+OK\r\n".getBytes(StandardCharsets.UTF_8));
                         out.flush();
@@ -178,6 +208,117 @@ class RespPoolTest {
                 RespConnection held = pool.getResource()) {
             assertNotNull(held);
             assertThrows(IllegalStateException.class, pool::getResource);
+        }
+    }
+
+    @Test
+    @DisplayName("Idle RespPubSub over pooled connection stays connected beyond timeoutMs and restores SO_TIMEOUT")
+    void testPubSubStaysConnectedPastTimeoutAndRestoresSoTimeout() throws Exception {
+        int shortTimeoutMs = 150;
+        CountDownLatch subReady = new CountDownLatch(1);
+        subscribedLatch.set(subReady);
+        AtomicReference<String> received = new AtomicReference<>();
+
+        try (RespPool pool = new RespPool("127.0.0.1", port, shortTimeoutMs, null, 1)) {
+            RespPubSub pubSub = new RespPubSub() {
+                @Override
+                public void onMessage(String channel, String message) {
+                    received.set(message);
+                    unsubscribe();
+                }
+            };
+
+            Future<?> subFuture = serverExecutor.submit(() -> {
+                try (RespConnection conn = pool.getResource()) {
+                    pubSub.proceed(conn, "delayed-chan");
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+
+            assertTrue(subReady.await(3, TimeUnit.SECONDS), "subscriber should subscribe");
+            // Stay completely idle for > 3x timeoutMs.
+            Thread.sleep(shortTimeoutMs * 3L + 50L);
+            assertFalse(subFuture.isDone(), "idle subscriber must not fail with Read timed out");
+
+            // Push a delayed message to the idle subscriber.
+            for (OutputStream subOut : delayedSubscribers) {
+                synchronized (subOut) {
+                    subOut.write("*3\r\n$7\r\nmessage\r\n$12\r\ndelayed-chan\r\n$5\r\nlater\r\n"
+                            .getBytes(StandardCharsets.UTF_8));
+                    subOut.flush();
+                }
+            }
+
+            subFuture.get(3, TimeUnit.SECONDS);
+            assertEquals("later", received.get());
+            assertFalse(pubSub.isSubscribed());
+
+            // Connection returned to pool must have SO_TIMEOUT restored (not left at 0).
+            try (RespConnection reused = pool.getResource()) {
+                assertThrows(SocketTimeoutException.class, () -> reused.get("stall"));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Cross-thread RespPubSub close and unsubscribe unblock idle subscriber without deadlock or pool leak")
+    void testCrossThreadCloseAndUnsubscribeDoNotDeadlockOrLeakPool() throws Exception {
+        int shortTimeoutMs = 150;
+        try (RespPool pool = new RespPool("127.0.0.1", port, shortTimeoutMs, null, 1)) {
+            // 1) Cross-thread close()
+            CountDownLatch subReady1 = new CountDownLatch(1);
+            subscribedLatch.set(subReady1);
+            RespPubSub pubSub1 = new RespPubSub() {
+                @Override
+                public void onMessage(String channel, String message) {}
+            };
+            Future<?> f1 = serverExecutor.submit(() -> {
+                try (RespConnection conn = pool.getResource()) {
+                    pubSub1.proceed(conn, "idle-close");
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            assertTrue(subReady1.await(3, TimeUnit.SECONDS));
+            Thread.sleep(shortTimeoutMs * 2L);
+            pubSub1.close();
+            f1.get(3, TimeUnit.SECONDS);
+
+            // Pool slot must be freed and clean (maxTotal=1).
+            try (RespConnection check1 = pool.getResource()) {
+                assertEquals("PONG", check1.ping());
+            }
+
+            // Calling proceed() on an already-closed RespPubSub must return immediately.
+            try (RespConnection checkClosed = pool.getResource()) {
+                pubSub1.proceed(checkClosed, "idle-close");
+                assertEquals("PONG", checkClosed.ping());
+            }
+
+            // 2) Cross-thread unsubscribe()
+            CountDownLatch subReady2 = new CountDownLatch(1);
+            subscribedLatch.set(subReady2);
+            RespPubSub pubSub2 = new RespPubSub() {
+                @Override
+                public void onMessage(String channel, String message) {}
+            };
+            Future<?> f2 = serverExecutor.submit(() -> {
+                try (RespConnection conn = pool.getResource()) {
+                    pubSub2.proceed(conn, "idle-unsub");
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            assertTrue(subReady2.await(3, TimeUnit.SECONDS));
+            Thread.sleep(shortTimeoutMs * 2L);
+            pubSub2.unsubscribe();
+            f2.get(3, TimeUnit.SECONDS);
+
+            // Pool slot must still be freed and clean.
+            try (RespConnection check2 = pool.getResource()) {
+                assertEquals("PONG", check2.ping());
+            }
         }
     }
 }

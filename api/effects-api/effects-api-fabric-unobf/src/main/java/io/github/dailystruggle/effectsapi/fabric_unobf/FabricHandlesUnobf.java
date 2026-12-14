@@ -206,13 +206,111 @@ public final class FabricHandlesUnobf implements HandleProvider {
 
         @Override
         public void sendTitle(String title, String subtitle, int fadeIn, int stay, int fadeOut) {
+            if (player.connection == null) return;
+            boolean hasTitle = title != null && !title.isEmpty();
+            boolean hasSubtitle = subtitle != null && !subtitle.isEmpty();
+            if (!hasTitle && !hasSubtitle) return;
             player.connection.send(new ClientboundSetTitlesAnimationPacket(fadeIn, stay, fadeOut));
-            if (title != null && !title.isEmpty()) {
-                player.connection.send(new ClientboundSetTitleTextPacket(Component.literal(title)));
+            if (hasSubtitle) {
+                player.connection.send(new ClientboundSetSubtitleTextPacket(parseLegacyText(subtitle)));
             }
-            if (subtitle != null && !subtitle.isEmpty()) {
-                player.connection.send(new ClientboundSetSubtitleTextPacket(Component.literal(subtitle)));
+            if (hasTitle) {
+                player.connection.send(new ClientboundSetTitleTextPacket(parseLegacyText(title)));
+            } else {
+                player.connection.send(new ClientboundSetTitleTextPacket(Component.empty()));
             }
+        }
+
+        private static Component parseLegacyText(String raw) {
+            if (raw == null || raw.isEmpty()) return Component.empty();
+            net.minecraft.network.chat.MutableComponent out = Component.empty();
+            net.minecraft.network.chat.Style style = net.minecraft.network.chat.Style.EMPTY;
+            StringBuilder buf = new StringBuilder();
+            int i = 0;
+            int n = raw.length();
+            while (i < n) {
+                char c = raw.charAt(i);
+                if (c == '#' && i + 6 < n && isHex6(raw, i + 1)) {
+                    flushStyled(out, style, buf);
+                    style = style.withColor(net.minecraft.network.chat.TextColor.fromRgb(
+                            Integer.parseInt(raw.substring(i + 1, i + 7), 16)));
+                    i += 7;
+                    continue;
+                }
+                if ((c == '&' || c == '\u00a7') && i + 1 < n) {
+                    char code = raw.charAt(i + 1);
+                    if (code == '#' && i + 7 < n && isHex6(raw, i + 2)) {
+                        flushStyled(out, style, buf);
+                        style = style.withColor(net.minecraft.network.chat.TextColor.fromRgb(
+                                Integer.parseInt(raw.substring(i + 2, i + 8), 16)));
+                        i += 8;
+                        continue;
+                    }
+                    if ((code == 'x' || code == 'X') && i + 13 < n) {
+                        int rgb = parseBukkitHex(raw, i + 2);
+                        if (rgb >= 0) {
+                            flushStyled(out, style, buf);
+                            style = style.withColor(net.minecraft.network.chat.TextColor.fromRgb(rgb));
+                            i += 14;
+                            continue;
+                        }
+                    }
+                    net.minecraft.ChatFormatting fmt = net.minecraft.ChatFormatting.getByCode(Character.toLowerCase(code));
+                    if (fmt != null) {
+                        flushStyled(out, style, buf);
+                        style = applyLegacyFormat(style, fmt);
+                        i += 2;
+                        continue;
+                    }
+                }
+                buf.append(c);
+                i++;
+            }
+            flushStyled(out, style, buf);
+            return out;
+        }
+
+        private static net.minecraft.network.chat.Style applyLegacyFormat(
+                net.minecraft.network.chat.Style current, net.minecraft.ChatFormatting fmt) {
+            if (fmt == net.minecraft.ChatFormatting.RESET) {
+                return net.minecraft.network.chat.Style.EMPTY;
+            }
+            return fmt.isColor()
+                    ? net.minecraft.network.chat.Style.EMPTY.withColor(fmt)
+                    : current.applyFormat(fmt);
+        }
+
+        private static int parseBukkitHex(String raw, int start) {
+            StringBuilder hex = new StringBuilder(6);
+            for (int k = 0; k < 6; k++) {
+                int idx = start + k * 2;
+                char sep = raw.charAt(idx);
+                char h = raw.charAt(idx + 1);
+                if ((sep != '&' && sep != '\u00a7') || !isHexChar(h)) {
+                    return -1;
+                }
+                hex.append(h);
+            }
+            return Integer.parseInt(hex.toString(), 16);
+        }
+
+        private static void flushStyled(net.minecraft.network.chat.MutableComponent out,
+                                        net.minecraft.network.chat.Style style,
+                                        StringBuilder buf) {
+            if (buf.isEmpty()) return;
+            out.append(Component.literal(buf.toString()).withStyle(style));
+            buf.setLength(0);
+        }
+
+        private static boolean isHex6(String s, int start) {
+            for (int k = 0; k < 6; k++) {
+                if (!isHexChar(s.charAt(start + k))) return false;
+            }
+            return true;
+        }
+
+        private static boolean isHexChar(char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
         }
 
         @Override

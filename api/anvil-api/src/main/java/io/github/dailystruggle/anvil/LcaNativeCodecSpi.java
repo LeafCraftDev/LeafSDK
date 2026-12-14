@@ -6,11 +6,11 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Optional native C11/SIMD accelerator SPI for `.lca` Mode A section codecs ({@code goldleaf-ADR-028}).
+ * Optional native C11/SIMD accelerator SPI for `.lca` section codecs ({@code goldleaf-ADR-028}).
  *
  * <p>Keeps {@code :anvil-api} standalone with zero platform or server imports ({@code ADR-115},
  * {@code ADR-126}). Implementations are discovered via {@link ServiceLoader} and must produce
- * bit-exact output identical to the pure-Java reference paths in {@link LcaModeABlockSection}.
+ * bit-exact output identical to the pure-Java reference paths in {@link LcaBlockSection}.
  * When no provider is registered or a provider returns {@link #STATUS_FALLBACK}, callers fall back
  * cleanly to pure Java.</p>
  *

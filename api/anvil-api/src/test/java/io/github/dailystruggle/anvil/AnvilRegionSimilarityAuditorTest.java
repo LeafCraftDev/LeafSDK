@@ -51,7 +51,7 @@ class AnvilRegionSimilarityAuditorTest {
                 true,
                 "minecraft:full");
         byte[] mcaBytes = AnvilTestFixtures.writeSingleChunkRegion(root);
-        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, false);
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
 
         Path refWorld = tmpDir.resolve("vanilla_world");
         Path candWorld = tmpDir.resolve("leafgen_world");
@@ -202,7 +202,7 @@ class AnvilRegionSimilarityAuditorTest {
         byte[] refMca = AnvilTestFixtures.writeSingleChunkRegion(refRoot);
         byte[] candMca = AnvilTestFixtures.writeSingleChunkRegion(candRoot);
         Files.write(refFile, refMca);
-        Files.write(candFile, LcaRegionWriter.transcodeFromMca(candMca, 1, -2, false));
+        Files.write(candFile, LcaRegionWriter.transcodeFromMca(candMca, 1, -2));
 
         RegionSimilarityAuditor.RegionSimilarityScorecard sc =
                 RegionSimilarityAuditor.compareDirectories(

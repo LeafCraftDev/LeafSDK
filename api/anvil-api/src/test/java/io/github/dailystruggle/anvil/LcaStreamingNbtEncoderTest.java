@@ -195,12 +195,12 @@ class LcaStreamingNbtEncoderTest {
     @Test
     void bitExactParityAcrossLegacyAndModernDataVersionsAndZeroCopySlice() throws IOException {
         int[][] cases = {
-            // {dataVersion, modernPalette(0/1), chunkX, chunkZ, includeResiduals(0/1), modeBLcd2(0/1)}
-            {3953, 0, 5, 11, 0, 0},
-            {4189, 0, -12, 7, 1, 0},
-            {5006, 1, 3, -9, 1, 0},
-            {5120, 1, 34, 65, 1, 1},
-            {3465, 0, 34, 65, 1, 1}
+            // {dataVersion, modernPalette(0/1), chunkX, chunkZ, includeResiduals(0/1)}
+            {3953, 0, 5, 11, 0},
+            {4189, 0, -12, 7, 1},
+            {5006, 1, 3, -9, 1},
+            {5120, 1, 34, 65, 1},
+            {3465, 0, 34, 65, 1}
         };
 
         for (int[] tc : cases) {
@@ -209,7 +209,6 @@ class LcaStreamingNbtEncoderTest {
             int cx = tc[2];
             int cz = tc[3];
             boolean residuals = tc[4] == 1;
-            boolean modeB = tc[5] == 1;
             int regionX = cx >> 5;
             int regionZ = cz >> 5;
 
@@ -228,9 +227,9 @@ class LcaStreamingNbtEncoderTest {
             ByteBuffer directSlice = directBuf.slice();
 
             LcaRegionWriter.LcaLiveArchive refArchive =
-                    LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv, modeB);
+                    LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv);
             LcaRegionWriter.LcaLiveArchive streamArchive =
-                    LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv, modeB);
+                    LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv);
 
             LinkedHashMap<String, Object> parsedRef = Nbt.readRootCompound(padded, sliceOffset, rawNbt.length);
             byte[] expectedSlab = refArchive.encodeChunkPayloadForSlab(cx & 31, cz & 31, parsedRef);
@@ -240,11 +239,11 @@ class LcaStreamingNbtEncoderTest {
             assertArrayEquals(
                     expectedSlab,
                     actualSlabFromSlice,
-                    "Streaming slab must be bit-identical for dv=" + dv + ", modern=" + modern + ", modeB=" + modeB);
+                    "Streaming slab must be bit-identical for dv=" + dv + ", modern=" + modern);
 
             // Also verify end-to-end LcaRegionFileStorage write + read round-trip parity.
-            Path storageDir = tempDir.resolve("storage-" + dv + "-" + modern + "-" + modeB);
-            try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir, false)) {
+            Path storageDir = tempDir.resolve("storage-" + dv + "-" + modern);
+            try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir)) {
                 ByteBuffer sliceForStorage = ByteBuffer.wrap(padded, sliceOffset, rawNbt.length).slice();
                 byte[] preEncoded = storage.encodeChunkNbtForRegionSlab(regionX, regionZ, sliceForStorage);
                 assertTrue(preEncoded.length > 24);
@@ -266,7 +265,7 @@ class LcaStreamingNbtEncoderTest {
     @Test
     void malformedOrTruncatedBinaryNbtFailsClosedWithIoException() {
         LcaRegionWriter.LcaLiveArchive archive =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 5006, false);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 5006);
         byte[] truncated = new byte[] {Nbt.TAG_COMPOUND, 0, 0, Nbt.TAG_INT, 0, 4, 'x', 'P', 'o', 's', 0};
         assertThrows(
                 IOException.class,
@@ -332,9 +331,9 @@ class LcaStreamingNbtEncoderTest {
 
         byte[] rawNbt = Nbt.writeNamedRoot("", root);
         LcaRegionWriter.LcaLiveArchive refArchive =
-                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv, false);
+                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv);
         LcaRegionWriter.LcaLiveArchive streamArchive =
-                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv, false);
+                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv);
 
         LinkedHashMap<String, Object> parsedRef = Nbt.readRootCompound(rawNbt);
         byte[] expectedSlab = refArchive.encodeChunkPayloadForSlab(cx & 31, cz & 31, parsedRef);
@@ -344,7 +343,7 @@ class LcaStreamingNbtEncoderTest {
                 "LcaStreamingNbtEncoder and LcaRegionWriter must encode identical slabs for Starlight state=1 cave sections");
 
         Path storageDir = tempDir.resolve("starlight-cave-sky");
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir)) {
             byte[] storageSlab = storage.encodeChunkNbtForRegionSlab(regionX, regionZ, ByteBuffer.wrap(rawNbt));
             storage.commitPreEncodedChunkSlab(cx, cz, ByteBuffer.wrap(storageSlab));
             byte[] roundTrip = storage.readChunkNbtBytes(cx, cz);
@@ -445,7 +444,7 @@ class LcaStreamingNbtEncoderTest {
 
         byte[] rawNbt = Nbt.writeNamedRoot("", root);
         Path storageDir = tempDir.resolve("starlight-state-two");
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir)) {
             byte[] slab = storage.encodeChunkNbtForRegionSlab(regionX, regionZ, ByteBuffer.wrap(rawNbt));
             storage.commitPreEncodedChunkSlab(cx, cz, ByteBuffer.wrap(slab));
             storage.flush();
@@ -481,7 +480,7 @@ class LcaStreamingNbtEncoderTest {
         vanillaRoot.remove("starlight.light_version");
         byte[] vanRaw = Nbt.writeNamedRoot("", vanillaRoot);
         Path vanDir = tempDir.resolve("vanilla-no-starlight");
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(vanDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(vanDir)) {
             byte[] vanSlab = storage.encodeChunkNbtForRegionSlab(regionX, regionZ, ByteBuffer.wrap(vanRaw));
             storage.commitPreEncodedChunkSlab(cx, cz, ByteBuffer.wrap(vanSlab));
             LinkedHashMap<String, Object> vanDec = Nbt.readRootCompound(storage.readChunkNbtBytes(cx, cz));
@@ -537,12 +536,12 @@ class LcaStreamingNbtEncoderTest {
 
         byte[] rawNbt = Nbt.writeNamedRoot("", root);
         LcaRegionWriter.LcaLiveArchive archive =
-                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv, false);
+                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv);
         assertNotNull(LcaStreamingNbtEncoder.encodeChunkSlab(
                 archive, regionX, regionZ, ByteBuffer.wrap(rawNbt)));
 
         Path storageDir = tempDir.resolve("starlight-inline-full");
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir)) {
             byte[] storageSlab = storage.encodeChunkNbtForRegionSlab(regionX, regionZ, ByteBuffer.wrap(rawNbt));
             storage.commitPreEncodedChunkSlab(cx, cz, ByteBuffer.wrap(storageSlab));
             byte[] nbtFast = storage.readChunkNbtBytes(cx, cz);
@@ -614,9 +613,9 @@ class LcaStreamingNbtEncoderTest {
         byte[] rawNbt = Nbt.writeNamedRoot("", root);
 
         LcaRegionWriter.LcaLiveArchive refArchive =
-                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv, false);
+                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv);
         LcaRegionWriter.LcaLiveArchive streamArchive =
-                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv, false);
+                LcaRegionWriter.createEmptyLiveArchive(regionX, regionZ, -4, 24, dv);
 
         LinkedHashMap<String, Object> parsedRef = Nbt.readRootCompound(rawNbt);
         byte[] expectedSlab = refArchive.encodeChunkPayloadForSlab(cx & 31, cz & 31, parsedRef);
@@ -635,7 +634,7 @@ class LcaStreamingNbtEncoderTest {
         ByteBuffer offsetBuf = ByteBuffer.wrap(padded, offset, rawNbt.length);
 
         Path storageDir = tempDir.resolve("multi-boundary-sections");
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(storageDir)) {
             byte[] storageSlab = storage.encodeChunkNbtForRegionSlab(regionX, regionZ, offsetBuf);
             storage.commitPreEncodedChunkSlab(cx, cz, ByteBuffer.wrap(storageSlab));
 

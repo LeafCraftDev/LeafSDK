@@ -231,6 +231,28 @@ Entries in the *Open* section are ordered by **priority** (highest first): runti
 - **Impact:** Occasional non-deterministic failure in `GoldLeafTestSuite` under heavy JUnit JVM heap usage (passes cleanly on fresh `--rerun-tasks` run).
 - **Suggested next step:** Construct an isolated `AdaptiveChunkGenBackpressure` with a deterministic heap-occupancy supplier (e.g., `() -> 0.50D`) or test against the deterministic constructor instead of live `Runtime` heap in `Wave2AdrCompletionTest`.
 
+### 2026-12-13 - `ThreadingBootstrapRegistrar` resets `EntitySleepSpi` when `ticklessEntityScheduling=false`, disabling `ConfinedMobEpochFolder` fallback
+
+- **Severity:** Medium
+- **Status:** Open
+- **Discovered during:** `goldleaf-ADR-046` Gate 1A regression run (`TicklessEntitySchedulerParityTest#consolidatedEntitySleepSpiFallbackConfinedMobFoldingAndWakeParity`)
+- **Location:** `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/threading/ThreadingBootstrapRegistrar.java` lines 108–112
+- **Symptom / hypothesis:** When `config.entities.ticklessEntityScheduling == false` and `config.entities.confinedMobEpochFolding == true`, `ThreadingBootstrapRegistrar.register` calls `EntitySleepSpi.resetDefault()`, leaving no provider registered to invoke the fallback `ConfinedMobEpochFolder` through `EntitySleepSpi.onPostMobAiStep` / `shouldSkipMobAiStep`.
+- **Impact:** `TicklessEntitySchedulerParityTest#consolidatedEntitySleepSpiFallbackConfinedMobFoldingAndWakeParity` fails at line 798 (`cow.goldleaf$confinedFoldState` remains `null`), and operators who disable tickless scheduling lose `ConfinedMobEpochFolder` fallback folding.
+- **Suggested next step:** Register the `TicklessEntityScheduler` provider even when `ticklessEntityScheduling == false` (with `enabled = false` and `confinedMobEpochFolding` active), or register a lightweight fallback `EntitySleepSpi.Provider` delegating to `ConfinedMobEpochFolder`.
+
+### 2026-12-14 - `RedisNetworkStateBinding` pub/sub subscriber disconnects every ~2s with `Read timed out`
+
+- **Severity:** Medium
+- **Status:** Open
+- **Discovered during:** PR #63 `Devstack Acceptance Smoke` CI log investigation (`proxy-a.log` / `proxy-b.log`)
+- **Location:** `platforms/proxy/proxy-common/src/main/java/io/github/dailystruggle/rtp/proxy/common/transport/redis/RedisNetworkStateBinding.java` lines 173–175, 247–262 and `api/database-api/src/main/java/net/leaf/database/resp/RespPubSub.java` lines 32–50 (`RespConnection#connect` line 68)
+- **Symptom / hypothesis:** `RedisNetworkStateBinding#buildPool` configures `RespPool` with `timeoutMs = 2000`, and `RespConnection#connect` sets `plain.setSoTimeout(2000)` on every pooled socket. `RedisNetworkStateBinding`'s subscriber thread borrows a pooled connection and blocks inside `RespPubSub#proceed` (`connection.executeCommand()`), which throws `SocketTimeoutException: Read timed out` whenever the pub/sub channel is idle for >2s (default heartbeat interval is 5s), logging `[WARN] redis subscriber disconnected; reconnecting in 1s: Read timed out` and dropping heartbeats published during the 1s reconnect sleep.
+- **Impact:** Continuous warning spam on every proxy and missed backend heartbeat pub/sub notifications during the recurring 1-second disconnect/reconnect window.
+- **Suggested next step:** Disable or handle `SO_TIMEOUT` for long-lived `RespPubSub` connections (e.g. set `soTimeout = 0` or dedicated non-pooled subscriber socket in `RespPubSub#proceed` / `RespConnection`, restoring on exit or closing dedicated socket on unsubscribe) and add a unit/integration test verifying an idle subscriber stays connected beyond `timeoutMs`.
+
 <!-- Append new entries above this comment, ordered by priority (highest severity first). Resolved entries are deleted, not archived. -->
 
 
+
+- **2026-12-14 / GoldLeaf 8-region efficiency harness:** `GoldLeaf/folia-server/src/minecraft/java/net/minecraft/world/ticks/LevelTicks.java:84` (`LevelTicks#split`) — Spawning entities via `RegionScheduler.execute` into 8 un-ticketed chunks simultaneously before any players join triggered `NullPointerException: Cannot read field "allContainers" because Long2ReferenceOpenHashMap.get(long) is null` during immediate Folia region split/unload (`1`-core test). Impact: crashes region scheduler if a plugin populates multiple un-ticketed regions that unload and split immediately. Suggested next step: guard `into == null` / verify chunk-to-region map ownership in `LevelTicks#split` with a targeted Folia region-split unit test.

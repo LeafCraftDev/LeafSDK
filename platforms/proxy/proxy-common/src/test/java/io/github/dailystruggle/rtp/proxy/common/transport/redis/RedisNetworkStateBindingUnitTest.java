@@ -409,4 +409,152 @@ class RedisNetworkStateBindingUnitTest {
         assertEquals("tok-1", res.get(0).tokenId());
         assertEquals("reg-1", res.get(0).regionKey().orElse(""));
     }
+
+    @Test
+    void subscriberStaysConnectedWhenIdleBeyondPoolTimeoutAndClosesCleanly() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean serverRunning = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicInteger subscribeCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.CountDownLatch firstSubscribed = new java.util.concurrent.CountDownLatch(1);
+        java.util.List<java.io.OutputStream> subStreams = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.concurrent.ExecutorService serverExec = java.util.concurrent.Executors.newCachedThreadPool();
+
+        try (java.net.ServerSocket ss = new java.net.ServerSocket(0)) {
+            int mockPort = ss.getLocalPort();
+            serverExec.submit(() -> {
+                while (serverRunning.get() && !ss.isClosed()) {
+                    try {
+                        java.net.Socket client = ss.accept();
+                        serverExec.submit(() -> handleMockRedisClient(
+                                client, serverRunning, subscribeCount, firstSubscribed, subStreams));
+                    } catch (java.io.IOException ignored) {
+                        // Socket closed on teardown
+                    }
+                }
+            });
+
+            int shortTimeoutMs = 150;
+            try (RespPool realPool = new RespPool("127.0.0.1", mockPort, shortTimeoutMs, null, 4)) {
+                RedisNetworkStateBinding liveBinding = new RedisNetworkStateBinding(realPool, 1000L, null, 1);
+                try {
+                    assertTrue(firstSubscribed.await(3, java.util.concurrent.TimeUnit.SECONDS),
+                            "subscriber should connect and issue SUBSCRIBE");
+
+                    // Idle for > 3x pool SO_TIMEOUT; subscriber must remain connected without reconnecting.
+                    Thread.sleep(shortTimeoutMs * 3L + 50L);
+                    assertEquals(1, subscribeCount.get(),
+                            "idle subscriber must not disconnect/reconnect due to pool SO_TIMEOUT");
+
+                    java.util.concurrent.CountDownLatch received = new java.util.concurrent.CountDownLatch(1);
+                    java.util.concurrent.atomic.AtomicReference<BackendHeartbeat> got = new java.util.concurrent.atomic.AtomicReference<>();
+                    Subscription sub = liveBinding.subscribeBackendHeartbeats(hb -> {
+                        got.set(hb);
+                        received.countDown();
+                    });
+                    try {
+                        BackendHeartbeat row = new BackendHeartbeat(
+                                "srv-idle", 1, BackendHeartbeat.PluginState.READY, true, System.currentTimeMillis(),
+                                3, 0, 20, 0, 0, 0, List.of("world"), List.of("default"));
+                        liveBinding.publishBackendHeartbeat(row).get(3, java.util.concurrent.TimeUnit.SECONDS);
+
+                        assertTrue(received.await(3, java.util.concurrent.TimeUnit.SECONDS),
+                                "delayed heartbeat published after idle gap must be delivered");
+                        assertNotNull(got.get());
+                        assertEquals("srv-idle", got.get().serverId());
+                        assertEquals(1, subscribeCount.get(),
+                                "subscriber should still be on the original SUBSCRIBE session");
+                    } finally {
+                        sub.close();
+                    }
+                } finally {
+                    java.util.concurrent.Future<?> closeFuture = serverExec.submit(liveBinding::close);
+                    closeFuture.get(3, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            }
+        } finally {
+            serverRunning.set(false);
+            serverExec.shutdownNow();
+        }
+    }
+
+    private static void handleMockRedisClient(
+            java.net.Socket client,
+            java.util.concurrent.atomic.AtomicBoolean serverRunning,
+            java.util.concurrent.atomic.AtomicInteger subscribeCount,
+            java.util.concurrent.CountDownLatch firstSubscribed,
+            java.util.List<java.io.OutputStream> subStreams) {
+        try (client;
+             java.io.InputStream in = client.getInputStream();
+             java.io.OutputStream out = client.getOutputStream()) {
+            while (serverRunning.get() && !client.isClosed()) {
+                Object cmd = net.leaf.database.resp.RespProtocol.readReply(in);
+                if (!(cmd instanceof List<?> list) || list.isEmpty()) {
+                    continue;
+                }
+                String op = net.leaf.database.resp.RespProtocol.toUtf8((byte[]) list.get(0)).toUpperCase();
+                if ("PING".equals(op)) {
+                    out.write("+PONG\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.flush();
+                } else if ("SCRIPT".equals(op) && list.size() >= 3) {
+                    String body = net.leaf.database.resp.RespProtocol.toUtf8((byte[]) list.get(2));
+                    String sha = RedisLuaScripts.load("claim").sha1();
+                    for (String name : List.of("claim", "release", "reap", "redeem")) {
+                        RedisLuaScripts s = RedisLuaScripts.load(name);
+                        if (s.body().equals(body)) {
+                            sha = s.sha1();
+                            break;
+                        }
+                    }
+                    out.write(("$" + sha.length() + "\r\n" + sha + "\r\n")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.flush();
+                } else if ("SUBSCRIBE".equals(op) && list.size() >= 2) {
+                    String ch = net.leaf.database.resp.RespProtocol.toUtf8((byte[]) list.get(1));
+                    byte[] chBytes = ch.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    synchronized (out) {
+                        out.write(("*3\r\n$9\r\nsubscribe\r\n$" + chBytes.length + "\r\n")
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        out.write(chBytes);
+                        out.write("\r\n:1\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        out.flush();
+                    }
+                    subStreams.add(out);
+                    subscribeCount.incrementAndGet();
+                    firstSubscribed.countDown();
+                } else if ("PUBLISH".equals(op) && list.size() >= 3) {
+                    byte[] chBytes = (byte[]) list.get(1);
+                    byte[] msgBytes = (byte[]) list.get(2);
+                    for (java.io.OutputStream subOut : subStreams) {
+                        try {
+                            synchronized (subOut) {
+                                subOut.write(("*3\r\n$7\r\nmessage\r\n$" + chBytes.length + "\r\n")
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                                subOut.write(chBytes);
+                                subOut.write(("\r\n$" + msgBytes.length + "\r\n")
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                                subOut.write(msgBytes);
+                                subOut.write("\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                                subOut.flush();
+                            }
+                        } catch (java.io.IOException ignored) {
+                            subStreams.remove(subOut);
+                        }
+                    }
+                    out.write(":1\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.flush();
+                } else if ("UNSUBSCRIBE".equals(op)) {
+                    out.write("*3\r\n$11\r\nunsubscribe\r\n$15\r\nrtp:net:backend\r\n:0\r\n"
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.flush();
+                } else if ("EXPIRE".equals(op)) {
+                    out.write(":1\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.flush();
+                } else {
+                    out.write("+OK\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.flush();
+                }
+            }
+        } catch (Exception ignored) {
+            // Client closed or test finished
+        }
+    }
 }

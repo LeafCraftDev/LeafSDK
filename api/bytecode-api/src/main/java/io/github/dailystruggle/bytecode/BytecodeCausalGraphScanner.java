@@ -673,13 +673,15 @@ public final class BytecodeCausalGraphScanner {
      * @param subcommandLiterals literal subcommand/branch tokens compared against {@code args[i]} or declared via {@code @Subcommand}/{@code @Execute}
      * @param argumentParsers    inferred Brigadier-compatible argument parser kinds (e.g. {@code "brigadier:integer"}, {@code "minecraft:dimension"})
      * @param inlinePermissions  permission node literals checked via {@code hasPermission("...")} or {@code @CommandPermission}/{@code @Permission}
+     * @param dictionaryTokens   bytecode comparison constants (numeric literals, switch keys, string comparison literals) harvested along the command slice
      */
     public record BytecodeCommandSchema(
             String rootCommand,
             String handlerSymbol,
             List<String> subcommandLiterals,
             List<String> argumentParsers,
-            List<String> inlinePermissions
+            List<String> inlinePermissions,
+            List<String> dictionaryTokens
     ) {
         public BytecodeCommandSchema {
             rootCommand = (rootCommand == null || rootCommand.isBlank()) ? "cmd" : rootCommand.trim().toLowerCase(Locale.ROOT);
@@ -687,6 +689,17 @@ public final class BytecodeCausalGraphScanner {
             subcommandLiterals = subcommandLiterals == null ? List.of() : List.copyOf(subcommandLiterals);
             argumentParsers = argumentParsers == null ? List.of() : List.copyOf(argumentParsers);
             inlinePermissions = inlinePermissions == null ? List.of() : List.copyOf(inlinePermissions);
+            dictionaryTokens = dictionaryTokens == null ? List.of() : List.copyOf(dictionaryTokens);
+        }
+
+        public BytecodeCommandSchema(
+                String rootCommand,
+                String handlerSymbol,
+                List<String> subcommandLiterals,
+                List<String> argumentParsers,
+                List<String> inlinePermissions
+        ) {
+            this(rootCommand, handlerSymbol, subcommandLiterals, argumentParsers, inlinePermissions, List.of());
         }
     }
 
@@ -704,7 +717,8 @@ public final class BytecodeCausalGraphScanner {
             List<BytecodeCommandSchema> commandSchemas,
             List<ClassSharedStateHazard> classSharedStateHazards,
             Set<String> inferredEcosystemDependencies,
-            Set<String> inferredExternalPackages
+            Set<String> inferredExternalPackages,
+            List<BytecodeCweAnalyzers.DirectedFuzzTarget> directedFuzzTargets
     ) {
         public CausalGraphReport {
             artifactId = (artifactId == null || artifactId.isBlank()) ? "plugin:unknown" : artifactId;
@@ -728,6 +742,41 @@ public final class BytecodeCausalGraphScanner {
             inferredExternalPackages = inferredExternalPackages == null
                     ? Set.of()
                     : Collections.unmodifiableSet(new LinkedHashSet<>(inferredExternalPackages));
+            directedFuzzTargets = directedFuzzTargets == null ? List.of() : List.copyOf(directedFuzzTargets);
+        }
+
+        @Override
+        public Set<String> closedWorldSymbols() {
+            return closedWorldSymbols;
+        }
+
+        public CausalGraphReport(
+                String artifactId,
+                String displayName,
+                List<CausalChainSlice> entryChains,
+                Map<String, ListenerRegistrationMode> listenerRegistrations,
+                Map<String, String> configGatedListeners,
+                List<CausalFinding> findings,
+                Set<String> closedWorldSymbols,
+                List<BytecodeCommandSchema> commandSchemas,
+                List<ClassSharedStateHazard> classSharedStateHazards,
+                Set<String> inferredEcosystemDependencies,
+                Set<String> inferredExternalPackages
+        ) {
+            this(
+                    artifactId,
+                    displayName,
+                    entryChains,
+                    listenerRegistrations,
+                    configGatedListeners,
+                    findings,
+                    closedWorldSymbols,
+                    commandSchemas,
+                    classSharedStateHazards,
+                    inferredEcosystemDependencies,
+                    inferredExternalPackages,
+                    List.of()
+            );
         }
 
         public CausalGraphReport(
@@ -920,8 +969,115 @@ public final class BytecodeCausalGraphScanner {
             Set<String> receiverMutatedFields,
             Set<String> dynamicFunctionalDispatches,
             Set<String> asyncFunctionalDispatches,
-            String returnedField
+            String returnedField,
+            Set<String> comparisonConstants
     ) {
+        MethodNode {
+            comparisonConstants = comparisonConstants == null
+                    ? Set.of()
+                    : Collections.unmodifiableSet(new LinkedHashSet<>(comparisonConstants));
+        }
+
+        MethodNode(
+                String ownerClass,
+                String name,
+                String descriptor,
+                int accessFlags,
+                boolean isEventHandler,
+                String eventTypeSimpleName,
+                boolean isCommandAnnotated,
+                List<String> annotatedCommandRoots,
+                List<String> subcommandLiterals,
+                List<String> argumentParsers,
+                List<String> inlinePermissions,
+                String commandDescription,
+                List<String> calledMethods,
+                List<String> spawnedLambdas,
+                List<String> orphanedSuppliers,
+                Set<String> instantiatedClasses,
+                Map<String, String> conditionalInstantiations,
+                Map<String, String> conditionalMethodCalls,
+                Set<String> readFields,
+                Set<String> writtenFields,
+                Set<String> producedQueueFields,
+                Set<String> dispatchedEventTypes,
+                Map<String, String> configKeyToAssignedField,
+                Map<String, String> configKeyScalingHint,
+                Set<String> referencedConfigKeys,
+                Set<String> stringLiterals,
+                List<String> guards,
+                Set<String> directEffectSinks,
+                Set<String> syncMainThreadCalls,
+                List<String> swallowedExceptions,
+                boolean callsCurrentTimeMillis,
+                boolean multipliesBy1000Or20,
+                boolean usesDynamicConfigIteration,
+                Set<String> acquiredLocks,
+                Set<String> blockingIoCalls,
+                List<String> allocatedResources,
+                boolean closesOrTracksResourcesOnAllPaths,
+                String resourceLeakReason,
+                Set<String> semanticMacros,
+                boolean callsAccessOrderLinkedHashMap,
+                Set<String> collectionAddedFields,
+                Set<String> collectionRemovedFields,
+                Set<String> arrayMutatedFields,
+                Set<String> receiverMutatedFields,
+                Set<String> dynamicFunctionalDispatches,
+                Set<String> asyncFunctionalDispatches,
+                String returnedField
+        ) {
+            this(
+                    ownerClass,
+                    name,
+                    descriptor,
+                    accessFlags,
+                    isEventHandler,
+                    eventTypeSimpleName,
+                    isCommandAnnotated,
+                    annotatedCommandRoots,
+                    subcommandLiterals,
+                    argumentParsers,
+                    inlinePermissions,
+                    commandDescription,
+                    calledMethods,
+                    spawnedLambdas,
+                    orphanedSuppliers,
+                    instantiatedClasses,
+                    conditionalInstantiations,
+                    conditionalMethodCalls,
+                    readFields,
+                    writtenFields,
+                    producedQueueFields,
+                    dispatchedEventTypes,
+                    configKeyToAssignedField,
+                    configKeyScalingHint,
+                    referencedConfigKeys,
+                    stringLiterals,
+                    guards,
+                    directEffectSinks,
+                    syncMainThreadCalls,
+                    swallowedExceptions,
+                    callsCurrentTimeMillis,
+                    multipliesBy1000Or20,
+                    usesDynamicConfigIteration,
+                    acquiredLocks,
+                    blockingIoCalls,
+                    allocatedResources,
+                    closesOrTracksResourcesOnAllPaths,
+                    resourceLeakReason,
+                    semanticMacros,
+                    callsAccessOrderLinkedHashMap,
+                    collectionAddedFields,
+                    collectionRemovedFields,
+                    arrayMutatedFields,
+                    receiverMutatedFields,
+                    dynamicFunctionalDispatches,
+                    asyncFunctionalDispatches,
+                    returnedField,
+                    Set.of()
+            );
+        }
         MethodNode(
                 String ownerClass,
                 String name,
@@ -2110,6 +2266,52 @@ public final class BytecodeCausalGraphScanner {
         ExternalDependencyClassification depClassification =
                 classifyExternalDependencies(allReferencedClasses, classesByName.keySet());
 
+        List<BytecodeCweAnalyzers.CweBytecodeFinding> cweFindings =
+                BytecodeCweAnalyzers.analyzeParsedClasses(classesByName);
+        List<BytecodeCweAnalyzers.DirectedFuzzTarget> directedFuzzTargets =
+                BytecodeCweAnalyzers.synthesizeDirectedFuzzTargets(cweFindings, classesByName);
+        List<String> reachableCweChains =
+                BytecodeCweAnalyzers.findReachableVulnerabilityChains(classesByName, cweFindings);
+        Set<String> emittedSecurityKeys = new LinkedHashSet<>();
+        for (CausalFinding existing : findings) {
+            emittedSecurityKeys.add(existing.entryPointSymbol() + "::" + existing.declaredSurface());
+        }
+        for (BytecodeCweAnalyzers.CweBytecodeFinding cwe : cweFindings) {
+            if (!isPromotedReachableSecurityRule(cwe.ruleId())) {
+                continue;
+            }
+            String sinkTag = cwe.ownerClass() + "#" + cwe.methodName();
+            String matchingChain = null;
+            for (String rc : reachableCweChains) {
+                if (rc.contains(sinkTag) && rc.contains(cwe.ruleId())) {
+                    matchingChain = rc;
+                    break;
+                }
+            }
+            if (matchingChain == null) {
+                continue;
+            }
+            String surface = "[" + cwe.ruleId() + " | " + cwe.cweId() + "] " + sinkTag;
+            if (emittedSecurityKeys.add(sinkTag + "::" + surface)) {
+                List<String> trace = new ArrayList<>(cwe.chain());
+                trace.add(matchingChain);
+                findings.add(new CausalFinding(
+                        "CAUSAL-" + (findingSeq++),
+                        effName,
+                        2,
+                        FindingKind.CAUSAL_LLM_SEMANTIC_MISMATCH,
+                        ConfidenceTier.HIGH,
+                        90,
+                        sinkTag,
+                        surface,
+                        cwe.message(),
+                        cwe.remediation(),
+                        trace,
+                        ""
+                ));
+            }
+        }
+
         return new CausalGraphReport(
                 effId,
                 effName,
@@ -2121,7 +2323,8 @@ public final class BytecodeCausalGraphScanner {
                 commandSchemas,
                 sharedStateResult.hazards(),
                 depClassification.inferredEcosystemDependencies(),
-                depClassification.inferredExternalPackages()
+                depClassification.inferredExternalPackages(),
+                directedFuzzTargets
         );
     }
 
@@ -2327,18 +2530,26 @@ public final class BytecodeCausalGraphScanner {
         Set<String> subcommands = new LinkedHashSet<>(root.subcommandLiterals());
         Set<String> argParsers = new LinkedHashSet<>(root.argumentParsers());
         Set<String> inlinePerms = new LinkedHashSet<>();
+        Set<String> dictionaryTokens = new LinkedHashSet<>(root.comparisonConstants());
         if (ownerPc != null) {
             inlinePerms.addAll(ownerPc.classAnnotations().permissions());
         }
         inlinePerms.addAll(root.inlinePermissions());
 
-        // Merge 1-hop helper methods in the same plugin JAR
+        // Merge 1-hop and 2-hop helper methods in the same plugin JAR
         for (String called : root.calledMethods()) {
             MethodNode hop1 = findMethodNodeFlexible(methodsBySymbol, methodsByName, root.ownerClass(), called);
             if (hop1 != null) {
                 subcommands.addAll(hop1.subcommandLiterals());
                 argParsers.addAll(hop1.argumentParsers());
                 inlinePerms.addAll(hop1.inlinePermissions());
+                addBoundedDictionaryTokens(dictionaryTokens, hop1.comparisonConstants(), 64);
+                for (String hop2Call : hop1.calledMethods()) {
+                    MethodNode hop2 = findMethodNodeFlexible(methodsBySymbol, methodsByName, hop1.ownerClass(), hop2Call);
+                    if (hop2 != null) {
+                        addBoundedDictionaryTokens(dictionaryTokens, hop2.comparisonConstants(), 64);
+                    }
+                }
             }
         }
 
@@ -2352,10 +2563,40 @@ public final class BytecodeCausalGraphScanner {
                     root.symbol(),
                     new ArrayList<>(subcommands),
                     new ArrayList<>(argParsers),
-                    new ArrayList<>(inlinePerms)
+                    new ArrayList<>(inlinePerms),
+                    new ArrayList<>(dictionaryTokens)
             ));
         }
         return out;
+    }
+
+    private static boolean isPromotedReachableSecurityRule(String ruleId) {
+        if (ruleId == null) {
+            return false;
+        }
+        return switch (ruleId) {
+            case "SEC-PATH-TRAVERSAL",
+                    "SEC-SQL-INJECTION",
+                    "SEC-XXE",
+                    "SEC-UNSAFE-DESERIALIZE",
+                    "SEC-COMMAND-INJECTION",
+                    "SEC-SSRF" -> true;
+            default -> false;
+        };
+    }
+
+    private static void addBoundedDictionaryTokens(Set<String> target, Collection<String> additions, int cap) {
+        if (additions == null || additions.isEmpty() || target.size() >= cap) {
+            return;
+        }
+        for (String tok : additions) {
+            if (target.size() >= cap) {
+                break;
+            }
+            if (tok != null && !tok.isBlank()) {
+                target.add(tok);
+            }
+        }
     }
 
     private static String resolveDeclaredBehavior(
@@ -3201,6 +3442,7 @@ public final class BytecodeCausalGraphScanner {
         Map<String, String> configKeyScalingHint = new LinkedHashMap<>();
         Set<String> referencedConfigKeys = new LinkedHashSet<>();
         Set<String> stringLiterals = new LinkedHashSet<>();
+        Set<String> comparisonConstants = new LinkedHashSet<>();
         List<String> guards = new ArrayList<>();
         for (String annPerm : inlinePermissions) {
             guards.add("hasPermission(" + annPerm + ")");
@@ -3290,11 +3532,49 @@ public final class BytecodeCausalGraphScanner {
                 }
             }
 
-            // Detect numeric constants 1000 or 20 used for unit scaling
+            // Detect numeric constants 1000 or 20 used for unit scaling, plus harvest comparison constants for fuzzing
             String pushedConst = extractPushedConstant(code, pc, numericPool, stringUtf8Idx, utf8Pool);
             if ("1000".equals(pushedConst) || "1000.0".equals(pushedConst)
                     || "20".equals(pushedConst) || "20.0".equals(pushedConst)) {
                 multipliesBy1000Or20 = true;
+            }
+            if (pushedConst != null
+                    && comparisonConstants.size() < 48
+                    && isNumericConstantToken(pushedConst)
+                    && lookaheadNumericComparison(code, pc + insLen)) {
+                comparisonConstants.add(pushedConst);
+            }
+            if (op == 0xAA && comparisonConstants.size() < 48) { // TABLESWITCH
+                int aligned = (pc + 4) & ~3;
+                if (aligned + 12 <= code.length) {
+                    int low = readInt(code, aligned + 4);
+                    int high = readInt(code, aligned + 8);
+                    long span = (long) high - (long) low + 1L;
+                    if (span > 0 && span <= 64) {
+                        int added = 0;
+                        for (int k = low; k <= high && added < 16 && comparisonConstants.size() < 48; k++) {
+                            comparisonConstants.add(Integer.toString(k));
+                            added++;
+                        }
+                    } else if (span > 64) {
+                        comparisonConstants.add(Integer.toString(low));
+                        comparisonConstants.add(Integer.toString(high));
+                    }
+                }
+            } else if (op == 0xAB && comparisonConstants.size() < 48) { // LOOKUPSWITCH
+                int aligned = (pc + 4) & ~3;
+                if (aligned + 8 <= code.length) {
+                    int npairs = readInt(code, aligned + 4);
+                    if (npairs > 0 && npairs <= 128) {
+                        int limit = Math.min(npairs, 16);
+                        for (int i = 0; i < limit && comparisonConstants.size() < 48; i++) {
+                            int pairOff = aligned + 8 + i * 8;
+                            if (pairOff + 4 <= code.length) {
+                                comparisonConstants.add(Integer.toString(readInt(code, pairOff)));
+                            }
+                        }
+                    }
+                }
             }
 
             // String literals, Class literals (ldc Class.class) & config keys
@@ -3330,8 +3610,7 @@ public final class BytecodeCausalGraphScanner {
             if (strLiteral != null && !strLiteral.isBlank()) {
                 stringLiterals.add(strLiteral);
                 recentStringLiteral = strLiteral;
-                if (isCandidateSubcommandLiteral(strLiteral)
-                        && lookaheadStringComparison(
+                boolean comparedAsString = lookaheadStringComparison(
                         code,
                         pc + insLen,
                         methodClassIdx,
@@ -3339,8 +3618,14 @@ public final class BytecodeCausalGraphScanner {
                         classNameIdx,
                         natNameIdx,
                         utf8Pool
-                )) {
-                    subcommandLiterals.add(strLiteral.toLowerCase(Locale.ROOT));
+                );
+                if (comparedAsString) {
+                    if (isCandidateSubcommandLiteral(strLiteral)) {
+                        subcommandLiterals.add(strLiteral.toLowerCase(Locale.ROOT));
+                    }
+                    if (comparisonConstants.size() < 48 && isSafeDictionaryToken(strLiteral)) {
+                        comparisonConstants.add(strLiteral);
+                    }
                 }
                 if (BytecodeConfigScanner.isPlausibleConfigKeyLiteral(strLiteral)) {
                     LookaheadConfigRead look = lookaheadConfigGetter(
@@ -3917,8 +4202,66 @@ public final class BytecodeCausalGraphScanner {
                 stackSummary.receiverMutatedFields(),
                 stackSummary.dynamicFunctionalDispatches(),
                 stackSummary.asyncFunctionalDispatches(),
-                returnedField
+                returnedField,
+                comparisonConstants
         );
+    }
+
+    private static boolean isNumericConstantToken(String s) {
+        if (s == null || s.isBlank() || s.length() > 24) {
+            return false;
+        }
+        int start = (s.charAt(0) == '-' || s.charAt(0) == '+') ? 1 : 0;
+        if (start >= s.length()) {
+            return false;
+        }
+        boolean sawDigit = false;
+        boolean sawDot = false;
+        for (int i = start; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') {
+                sawDigit = true;
+            } else if (c == '.' && !sawDot) {
+                sawDot = true;
+            } else {
+                return false;
+            }
+        }
+        return sawDigit;
+    }
+
+    private static boolean isSafeDictionaryToken(String s) {
+        if (s == null || s.isEmpty() || s.length() > 48) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x20 || c >= 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean lookaheadNumericComparison(byte[] code, int startPc) {
+        int pc = startPc;
+        int steps = 0;
+        while (pc < code.length && steps < 4 && (pc - startPc) <= 12) {
+            int op = code[pc] & 0xFF;
+            int len = instructionLength(code, pc);
+            if (len <= 0) {
+                break;
+            }
+            if ((op >= 0x94 && op <= 0xA4) || op == 0xAA || op == 0xAB) {
+                return true;
+            }
+            if (op >= 0xAC && op <= 0xB1) {
+                break;
+            }
+            pc += len;
+            steps++;
+        }
+        return false;
     }
 
     private record LookaheadConfigRead(
@@ -4859,7 +5202,8 @@ public final class BytecodeCausalGraphScanner {
                           callsFoliaDetect,
                           callsFoliaSched,
                           callsAsyncTp,
-                          callsAsyncChunk
+                          callsAsyncChunk,
+                          classesByName
                   );
                   if (!sinkViolations.isEmpty() && alreadyFlaggedSymbols.add(node.symbol())) {
                       alreadyFlaggedSymbols.add(root.symbol() + "->" + node.symbol());
@@ -4996,7 +5340,8 @@ public final class BytecodeCausalGraphScanner {
               boolean callsFoliaDetect,
               boolean callsFoliaSched,
               boolean callsAsyncTp,
-              boolean callsAsyncChunk
+              boolean callsAsyncChunk,
+              Map<String, ParsedClass> classesByName
       ) {
           Set<String> sinks = new LinkedHashSet<>();
           if (!callsFoliaDetect && !callsFoliaSched) {
@@ -5013,13 +5358,18 @@ public final class BytecodeCausalGraphScanner {
           }
           if (!callsFoliaDetect && !callsAsyncTp) {
               for (String syncCall : node.syncMainThreadCalls()) {
-                  if (syncCall.endsWith("#teleport")) {
+                  if (syncCall.endsWith("#teleport")
+                          && !isDischargedPluginTeleportWrapper(node, syncCall, classesByName)) {
                       sinks.add(syncCall);
                   }
               }
           }
           if ((onGlobalRegion || onAsync) && !onOwnedRegion && !callsFoliaDetect) {
               for (String syncCall : node.syncMainThreadCalls()) {
+                  if (syncCall.endsWith("#teleport")
+                          && isDischargedPluginTeleportWrapper(node, syncCall, classesByName)) {
+                      continue;
+                  }
                   sinks.add(syncCall);
               }
           } else if (!onOwnedRegion && !callsFoliaDetect && !callsAsyncChunk) {
@@ -5030,6 +5380,93 @@ public final class BytecodeCausalGraphScanner {
               }
           }
           return new ArrayList<>(sinks);
+      }
+
+      private static boolean isDischargedPluginTeleportWrapper(
+              MethodNode caller,
+              String syncCall,
+              Map<String, ParsedClass> classesByName
+      ) {
+          if (classesByName == null || classesByName.isEmpty() || !syncCall.endsWith("#teleport")) {
+              return false;
+          }
+          Set<String> matchedOwners = new LinkedHashSet<>();
+          for (String rawCall : caller.calledMethods()) {
+              if (!rawCall.endsWith("#teleport")) {
+                  continue;
+              }
+              int hash = rawCall.lastIndexOf('#');
+              if (hash <= 0) {
+                  continue;
+              }
+              String ownerBinary = rawCall.substring(0, hash);
+              String simple = simpleClassName(ownerBinary.replace('.', '/')) + "#teleport";
+              if (syncCall.equals(simple)) {
+                  matchedOwners.add(ownerBinary);
+              }
+          }
+          if (matchedOwners.isEmpty()) {
+              return false;
+          }
+          for (String ownerBinary : matchedOwners) {
+              if (!classesByName.containsKey(ownerBinary)) {
+                  return false;
+              }
+              int concreteImplCount = 0;
+              for (ParsedClass candidate : classesByName.values()) {
+                  if (!candidate.isConcrete() || !isSubtypeOf(candidate, ownerBinary, classesByName, 0)) {
+                      continue;
+                  }
+                  for (MethodNode m : candidate.methods().values()) {
+                      if (!"teleport".equals(m.name())) {
+                          continue;
+                      }
+                      concreteImplCount++;
+                      boolean implAsyncTp = m.calledMethods().stream().anyMatch(c -> c.endsWith("#teleportAsync"));
+                      boolean implGuarded = implAsyncTp || callsFoliaRuntimeDetection(m) || callsFoliaSchedulerApi(m);
+                      if (!implGuarded) {
+                          return false;
+                      }
+                  }
+              }
+              if (concreteImplCount == 0) {
+                  return false;
+              }
+          }
+          return true;
+      }
+
+      private static boolean isSubtypeOf(
+              ParsedClass candidate,
+              String targetBinaryName,
+              Map<String, ParsedClass> classesByName,
+              int depth
+      ) {
+          if (candidate == null || targetBinaryName == null || depth > 4) {
+              return false;
+          }
+          if (targetBinaryName.equals(candidate.binaryClassName())) {
+              return true;
+          }
+          if (candidate.interfaces().contains(targetBinaryName)) {
+              return true;
+          }
+          if (targetBinaryName.equals(candidate.superClassName())) {
+              return true;
+          }
+          for (String iface : candidate.interfaces()) {
+              ParsedClass ifacePc = classesByName.get(iface);
+              if (ifacePc != null && isSubtypeOf(ifacePc, targetBinaryName, classesByName, depth + 1)) {
+                  return true;
+              }
+          }
+          if (candidate.superClassName() != null) {
+              ParsedClass superPc = classesByName.get(candidate.superClassName());
+              if (superPc != null && isSubtypeOf(superPc, targetBinaryName, classesByName, depth + 1)) {
+                  return true;
+              }
+          }
+          return false;
       }
 
       private static void expandFoliaHops(

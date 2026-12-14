@@ -143,7 +143,6 @@ class LcaRegionFileStorageTest {
                 -4,
                 24,
                 4671,
-                1,
                 false,
                 true,
                 16,
@@ -152,7 +151,7 @@ class LcaRegionFileStorageTest {
             assertFalse(readerStorage.doesChunkExist(5, 5));
 
             LcaRegionWriter.LcaLiveArchive external =
-                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false);
+                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671);
             external.saveChunkCoW(0, 0, buildChunkNbt(0, 0, "minecraft:stone"));
             external.saveChunkCoW(5, 5, buildChunkNbt(5, 5, "minecraft:gold_block"));
             Files.write(regionDir.resolve("r.0.0.lca"), external.toByteArray());
@@ -181,7 +180,6 @@ class LcaRegionFileStorageTest {
                 -4,
                 24,
                 4671,
-                1,
                 false,
                 true,
                 1,
@@ -226,7 +224,7 @@ class LcaRegionFileStorageTest {
         Files.createDirectories(regionDir);
 
         LcaRegionWriter.LcaLiveArchive srcLca =
-                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false);
+                LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671);
         LinkedHashMap<String, Object> expected = buildChunkNbt(4, 9, "minecraft:obsidian");
         srcLca.saveChunkCoW(4, 9, expected);
         byte[] mcaBytes = LcaRegionWriter.transcodeToMca(srcLca.toByteArray());
@@ -382,7 +380,7 @@ class LcaRegionFileStorageTest {
     }
 
     @Test
-    @DisplayName("Mode A (0-LZ) and Mode B (LCD2 0x4C44) readRawChunkFrame + commitSplicedChunkFrameCoW preserve 23 untouched SectionFrames bit-for-bit")
+    @DisplayName("readRawChunkFrame + commitSplicedChunkFrameCoW preserve 23 untouched SectionFrames bit-for-bit")
     void rawChunkFrameAndSplicedCoWFlushPreserve23UntouchedSectionsBitForBit(@TempDir Path tempDir) throws Exception {
         Map<String, Integer> runtimeRegistry = new LinkedHashMap<>();
         String[] allStates = {
@@ -394,91 +392,85 @@ class LcaRegionFileStorageTest {
             runtimeRegistry.put(allStates[i], 100 + i);
         }
 
-        for (int lcd2Level : new int[] {0, 1}) {
-            Path regionDir = tempDir.resolve("region_mode_" + lcd2Level);
-            Files.createDirectories(regionDir);
+        Path regionDir = tempDir.resolve("region_spliced");
+        Files.createDirectories(regionDir);
 
-            try (LcaRegionFileStorage storage = new LcaRegionFileStorage(
-                    regionDir,
-                    LcaRegionReader.STORAGE_KIND_REGION_VOXEL,
-                    -4,
-                    24,
-                    4671,
-                    lcd2Level,
-                    true,
-                    true,
-                    16,
-                    0.35)) {
-                assertEquals(lcd2Level, storage.lcd2Level());
-                assertEquals(lcd2Level > 0, storage.modeBLcd2());
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(
+                regionDir,
+                LcaRegionReader.STORAGE_KIND_REGION_VOXEL,
+                -4,
+                24,
+                4671,
+                true,
+                true,
+                16,
+                0.35)) {
+            storage.writeChunkCompound(3, 5, build24SectionNonUniformChunkNbt(3, 5));
 
-                storage.writeChunkCompound(3, 5, build24SectionNonUniformChunkNbt(3, 5));
+            // Test both cached live-archive readRawChunkFrame and cold channel readRawChunkFrame
+            RawChunkFrameSnapshot liveSnap = storage.readRawChunkFrame(3, 5, runtimeRegistry::get);
+            assertNotNull(liveSnap);
+            assertEquals(4671, liveSnap.dataVersion());
+            assertEquals(-4, liveSnap.minSectionY());
+            assertEquals(24, liveSnap.sectionCount());
+            assertNotNull(liveSnap.dictIdToRuntimeId());
 
-                // Test both cached live-archive readRawChunkFrame and cold channel readRawChunkFrame
-                RawChunkFrameSnapshot liveSnap = storage.readRawChunkFrame(3, 5, runtimeRegistry::get);
-                assertNotNull(liveSnap);
-                assertEquals(4671, liveSnap.dataVersion());
-                assertEquals(-4, liveSnap.minSectionY());
-                assertEquals(24, liveSnap.sectionCount());
-                assertNotNull(liveSnap.dictIdToRuntimeId());
+            storage.closeRegion(0, 0);
+            RawChunkFrameSnapshot coldSnap = storage.readRawChunkFrame(3, 5, runtimeRegistry::get);
+            assertNotNull(coldSnap);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(
+                    liveSnap.chunkFrame(),
+                    coldSnap.chunkFrame(),
+                    "Cold FileChannel pread ChunkFrame must match live archive ChunkFrame");
 
-                storage.closeRegion(0, 0);
-                RawChunkFrameSnapshot coldSnap = storage.readRawChunkFrame(3, 5, runtimeRegistry::get);
-                assertNotNull(coldSnap);
-                org.junit.jupiter.api.Assertions.assertArrayEquals(
-                        liveSnap.chunkFrame(),
-                        coldSnap.chunkFrame(),
-                        "Cold FileChannel pread ChunkFrame must match live archive ChunkFrame in Mode " + lcd2Level);
-
-                byte[][] beforeSlices = new byte[24][];
-                for (int s = 0; s < 24; s++) {
-                    beforeSlices[s] = coldSnap.sliceSectionFrame(s);
-                    assertTrue(beforeSlices[s].length > 0, "Fixture section " + s + " must have non-uniform SectionFrame bytes");
-                }
-
-                // Mutate 2 blocks in section y = 4 (sectionIdx = 8, since minSectionY = -4)
-                int editedSectionIdx = 8; // y = 4 -> worldY in [64..79]
-                int diamondDictId = storage.resolveRuntimeIdToDictId(0, 0, 110, id -> allStates[id - 100]);
-                int emeraldDictId = storage.resolveRuntimeIdToDictId(0, 0, 111, id -> allStates[id - 100]);
-                int[] sparseModifiers = new int[] {
-                        LcaSectionBacking.packEntry32(LcaSectionBacking.pos12(2, 3, 4), diamondDictId),
-                        LcaSectionBacking.packEntry32(LcaSectionBacking.pos12(14, 15, 9), emeraldDictId)
-                };
-
-                storage.commitSplicedChunkFrameCoW(
-                        3,
-                        5,
-                        coldSnap.chunkFrame(),
-                        1 << editedSectionIdx,
-                        secIdx -> secIdx == editedSectionIdx ? sparseModifiers : null,
-                        null
-                );
-
-                RawChunkFrameSnapshot afterSnap = storage.readRawChunkFrame(3, 5, runtimeRegistry::get);
-                assertNotNull(afterSnap);
-                for (int s = 0; s < 24; s++) {
-                    if (s != editedSectionIdx) {
-                        org.junit.jupiter.api.Assertions.assertArrayEquals(
-                                beforeSlices[s],
-                                afterSnap.sliceSectionFrame(s),
-                                "Untouched section " + s + " SectionFrame bytes must remain bit-for-bit identical in Mode " + lcd2Level);
-                    }
-                }
-
-                storage.flush();
-                AnvilChunkView view = LcaRegionReader.readChunkViewFromFile(regionDir.resolve("r.0.0.lca"), 3, 5);
-                assertNotNull(view);
-                assertEquals("minecraft:diamond_block", view.blockIdAt(2, 64 + 3, 4));
-                assertEquals("minecraft:emerald_block", view.blockIdAt(14, 64 + 15, 9));
-                // Untouched section y = 0 (worldY = 0) voxel 0 was palette[1] = blocks[5] = minecraft:iron_ore
-                assertEquals("minecraft:iron_ore", view.blockIdAt(0, 0, 0));
+            byte[][] beforeSlices = new byte[24][];
+            for (int s = 0; s < 24; s++) {
+                beforeSlices[s] = coldSnap.sliceSectionFrame(s);
+                assertTrue(beforeSlices[s].length > 0, "Fixture section " + s + " must have non-uniform SectionFrame bytes");
             }
+
+            // Mutate 2 blocks in section y = 4 (sectionIdx = 8, since minSectionY = -4)
+            int editedSectionIdx = 8; // y = 4 -> worldY in [64..79]
+            int diamondDictId = storage.resolveRuntimeIdToDictId(0, 0, 110, id -> allStates[id - 100]);
+            int emeraldDictId = storage.resolveRuntimeIdToDictId(0, 0, 111, id -> allStates[id - 100]);
+            int[] sparseModifiers = new int[] {
+                    LcaSectionBacking.packEntry32(LcaSectionBacking.pos12(2, 3, 4), diamondDictId),
+                    LcaSectionBacking.packEntry32(LcaSectionBacking.pos12(14, 15, 9), emeraldDictId)
+            };
+
+            storage.commitSplicedChunkFrameCoW(
+                    3,
+                    5,
+                    coldSnap.chunkFrame(),
+                    1 << editedSectionIdx,
+                    secIdx -> secIdx == editedSectionIdx ? sparseModifiers : null,
+                    null
+            );
+
+            RawChunkFrameSnapshot afterSnap = storage.readRawChunkFrame(3, 5, runtimeRegistry::get);
+            assertNotNull(afterSnap);
+            for (int s = 0; s < 24; s++) {
+                if (s != editedSectionIdx) {
+                    org.junit.jupiter.api.Assertions.assertArrayEquals(
+                            beforeSlices[s],
+                            afterSnap.sliceSectionFrame(s),
+                            "Untouched section " + s + " SectionFrame bytes must remain bit-for-bit identical");
+                }
+            }
+
+            storage.flush();
+            AnvilChunkView view = LcaRegionReader.readChunkViewFromFile(regionDir.resolve("r.0.0.lca"), 3, 5);
+            assertNotNull(view);
+            assertEquals("minecraft:diamond_block", view.blockIdAt(2, 64 + 3, 4));
+            assertEquals("minecraft:emerald_block", view.blockIdAt(14, 64 + 15, 9));
+            // Untouched section y = 0 (worldY = 0) voxel 0 was palette[1] = blocks[5] = minecraft:iron_ore
+            assertEquals("minecraft:iron_ore", view.blockIdAt(0, 0, 0));
         }
     }
 
     @Test
-    @DisplayName("Mode A lazy AtomicDictState, shared per-region dictIdToRuntimeId array, and bounded default region cache")
-    void modeALazyAtomicDictStateSharedRuntimeDictArrayAndBoundedCacheDefaults(@TempDir Path tempDir) throws Exception {
+    @DisplayName("Shared per-region dictIdToRuntimeId array and bounded default region cache")
+    void sharedRuntimeDictArrayAndBoundedCacheDefaults(@TempDir Path tempDir) throws Exception {
         assertEquals(
                 128,
                 LcaRegionFileStorage.DEFAULT_MAX_OPEN_REGIONS,
@@ -495,18 +487,18 @@ class LcaRegionFileStorageTest {
         }
         java.util.function.Function<String, Integer> lookup = runtimeRegistry::get;
 
-        Path modeADir = tempDir.resolve("region_lazy_mode_a");
-        Files.createDirectories(modeADir);
-        try (LcaRegionFileStorage modeAStorage = new LcaRegionFileStorage(modeADir, false)) {
-            modeAStorage.writeChunkCompound(1, 2, build24SectionNonUniformChunkNbt(1, 2));
-            modeAStorage.writeChunkCompound(2, 2, build24SectionNonUniformChunkNbt(2, 2));
-            modeAStorage.flush();
+        Path regionDir = tempDir.resolve("region_shared_dict");
+        Files.createDirectories(regionDir);
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
+            storage.writeChunkCompound(1, 2, build24SectionNonUniformChunkNbt(1, 2));
+            storage.writeChunkCompound(2, 2, build24SectionNonUniformChunkNbt(2, 2));
+            storage.flush();
         }
 
-        Path modeAFile = modeADir.resolve("r.0.0.lca");
-        LcaRegionReader.invalidateFileCache(modeAFile);
-        RawChunkFrameSnapshot snapA = LcaRegionReader.readRawChunkFrameFromFile(modeAFile, 1, 2, lookup);
-        RawChunkFrameSnapshot snapB = LcaRegionReader.readRawChunkFrameFromFile(modeAFile, 2, 2, lookup);
+        Path regionFile = regionDir.resolve("r.0.0.lca");
+        LcaRegionReader.invalidateFileCache(regionFile);
+        RawChunkFrameSnapshot snapA = LcaRegionReader.readRawChunkFrameFromFile(regionFile, 1, 2, lookup);
+        RawChunkFrameSnapshot snapB = LcaRegionReader.readRawChunkFrameFromFile(regionFile, 2, 2, lookup);
         assertNotNull(snapA);
         assertNotNull(snapB);
         assertNotNull(snapA.dictIdToRuntimeId());
@@ -514,33 +506,6 @@ class LcaRegionFileStorageTest {
                 snapA.dictIdToRuntimeId(),
                 snapB.dictIdToRuntimeId(),
                 "CachedFileHeader must share a single dictIdToRuntimeId int[] across chunk reads in the same region");
-
-        java.lang.reflect.Field atomicField =
-                LcaRegionWriter.LcaLiveArchive.class.getDeclaredField("atomicDictState");
-        atomicField.setAccessible(true);
-
-        try (LcaRegionWriter.LcaLiveArchive modeALive = LcaRegionWriter.openLiveArchive(modeAFile)) {
-            org.junit.jupiter.api.Assertions.assertNull(
-                    atomicField.get(modeALive),
-                    "Mode A LcaLiveArchive must not allocate 502 KB AtomicDictState when Mode B is inactive");
-            modeALive.saveChunkCoW(3, 2, build24SectionNonUniformChunkNbt(3, 2));
-            org.junit.jupiter.api.Assertions.assertNull(
-                    atomicField.get(modeALive),
-                    "Saving Mode A chunks must keep AtomicDictState unallocated (null)");
-        }
-
-        Path modeBDir = tempDir.resolve("region_lazy_mode_b");
-        Files.createDirectories(modeBDir);
-        try (LcaRegionFileStorage modeBStorage = new LcaRegionFileStorage(modeBDir, true)) {
-            modeBStorage.writeChunkCompound(1, 2, build24SectionNonUniformChunkNbt(1, 2));
-            modeBStorage.flush();
-        }
-        try (LcaRegionWriter.LcaLiveArchive modeBLive = LcaRegionWriter.openLiveArchive(modeBDir.resolve("r.0.0.lca"))) {
-            modeBLive.saveChunkCoW(2, 2, build24SectionNonUniformChunkNbt(2, 2));
-            assertNotNull(
-                    atomicField.get(modeBLive),
-                    "Mode B LcaLiveArchive must lazily initialize AtomicDictState on Mode B encode");
-        }
     }
 
     @Test
@@ -551,7 +516,7 @@ class LcaRegionFileStorageTest {
         Files.createDirectories(upgradeDir);
         Path v2File = upgradeDir.resolve("r.0.0.lca");
         LcaRegionWriter.LcaLiveArchive v2Arch = LcaRegionWriter.createEmptyLiveArchiveWithVersion(
-                0, 0, -4, 24, 4671, 0, LcaRegionReader.STORAGE_KIND_REGION_VOXEL,
+                0, 0, -4, 24, 4671, LcaRegionReader.STORAGE_KIND_REGION_VOXEL,
                 LcaRegionWriter.DEFAULT_ROOT_DICT_CAPACITY_BYTES, LcaRegionReader.LCA_FORMAT_VERSION_V2);
         v2Arch.saveChunkCoW(2, 3, build24SectionNonUniformChunkNbt(2, 3));
         byte[] v2Bytes = v2Arch.toByteArray();
@@ -565,7 +530,7 @@ class LcaRegionFileStorageTest {
                 "Read-only LcaRegionReader must leave 0x0002 archive untouched on disk");
 
         // Opening via LcaRegionFileStorage for write atomically upgrades 0x0002 -> 0x0003
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(upgradeDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(upgradeDir)) {
             storage.writeChunkCompound(4, 5, build24SectionNonUniformChunkNbt(4, 5));
             storage.flush();
         }
@@ -624,7 +589,7 @@ class LcaRegionFileStorageTest {
         LcaV3Codec.setThreadFeatureMask(LcaV3Codec.DEFAULT_V3_FEATURES | LcaV3Codec.FEATURE_GRAY_BITPLANES);
         try {
             LcaRegionWriter.LcaLiveArchive arch =
-                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 1024);
+                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 1024);
             arch.saveChunkCoW(0, 0, v3Chunk);
             RawChunkFrameSnapshot snap = arch.readRawChunkFrame(0, 0, runtimeMap::get);
             assertNotNull(snap);
@@ -671,7 +636,7 @@ class LcaRegionFileStorageTest {
         Path lcaFile = entitiesDir.resolve("r.1.1.lca");
 
         // Create an entities archive in headerOnlyChannelMode with 32 chunks (including idx=4 and idx=25)
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(entitiesDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(entitiesDir)) {
             for (int rx = 0; rx < 32; rx++) {
                 LinkedHashMap<String, Object> root = new LinkedHashMap<>();
                 root.put("DataVersion", 5023);
@@ -759,102 +724,100 @@ class LcaRegionFileStorageTest {
     }
 
     @Test
-    @DisplayName("Chest block_entities and ENTITY_DATA roundtrip via stream API in Mode A and Mode B across CoW updates and reopen")
-    void chestBlockEntitiesAndEntityDataRoundtripAcrossModeAAndModeB(@TempDir Path tempDir) throws Exception {
-        for (boolean modeB : new boolean[] {false, true}) {
-            Path regionDir = tempDir.resolve("region_modeB_" + modeB);
-            Path entitiesDir = tempDir.resolve("entities_modeB_" + modeB);
-            Files.createDirectories(regionDir);
-            Files.createDirectories(entitiesDir);
+    @DisplayName("Chest block_entities and ENTITY_DATA roundtrip via stream API across CoW updates and reopen")
+    void chestBlockEntitiesAndEntityDataRoundtrip(@TempDir Path tempDir) throws Exception {
+        Path regionDir = tempDir.resolve("region_roundtrip");
+        Path entitiesDir = tempDir.resolve("entities_roundtrip");
+        Files.createDirectories(regionDir);
+        Files.createDirectories(entitiesDir);
 
-            // 1. Write a chunk with a chest containing items via getChunkDataOutputStream
-            LinkedHashMap<String, Object> chunkWithChest = build24SectionNonUniformChunkNbt(4, 0);
-            LinkedHashMap<String, Object> chest = new LinkedHashMap<>();
-            chest.put("id", "minecraft:chest");
-            chest.put("x", 4 * 16 + 3);
-            chest.put("y", 64);
-            chest.put("z", 5);
-            chest.put("keepPacked", (byte) 0);
-            LinkedHashMap<String, Object> item = new LinkedHashMap<>();
-            item.put("Slot", (byte) 0);
-            item.put("id", "minecraft:diamond");
-            item.put("count", 16);
-            chest.put("Items", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(item)));
-            chunkWithChest.put("block_entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(chest)));
+        // 1. Write a chunk with a chest containing items via getChunkDataOutputStream
+        LinkedHashMap<String, Object> chunkWithChest = build24SectionNonUniformChunkNbt(4, 0);
+        LinkedHashMap<String, Object> chest = new LinkedHashMap<>();
+        chest.put("id", "minecraft:chest");
+        chest.put("x", 4 * 16 + 3);
+        chest.put("y", 64);
+        chest.put("z", 5);
+        chest.put("keepPacked", (byte) 0);
+        LinkedHashMap<String, Object> item = new LinkedHashMap<>();
+        item.put("Slot", (byte) 0);
+        item.put("id", "minecraft:diamond");
+        item.put("count", 16);
+        chest.put("Items", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(item)));
+        chunkWithChest.put("block_entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(chest)));
 
-            byte[] chestChunkNbt = Nbt.writeNamedRoot("", chunkWithChest);
+        byte[] chestChunkNbt = Nbt.writeNamedRoot("", chunkWithChest);
 
-            try (LcaRegionFileStorage regionStorage = new LcaRegionFileStorage(regionDir, modeB);
-                 LcaRegionFileStorage entityStorage = new LcaRegionFileStorage(entitiesDir, modeB)) {
-                try (java.io.DataOutputStream dos = regionStorage.getChunkDataOutputStream(4, 0)) {
-                    dos.write(chestChunkNbt);
-                }
-
-                // Write 32 entity chunks, update them, remove some, and re-write
-                for (int rx = 0; rx < 32; rx++) {
-                    LinkedHashMap<String, Object> entRoot = new LinkedHashMap<>();
-                    entRoot.put("DataVersion", 5023);
-                    entRoot.put("Position", new int[] {32 + rx, 32});
-                    LinkedHashMap<String, Object> ent = new LinkedHashMap<>();
-                    ent.put("id", "minecraft:villager");
-                    ent.put("CustomName", "\"villager-" + rx + "\"");
-                    entRoot.put("Entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(ent)));
-                    try (java.io.DataOutputStream dos = entityStorage.getChunkDataOutputStream(32 + rx, 32)) {
-                        dos.write(Nbt.writeNamedRoot("", entRoot));
-                    }
-                }
-                entityStorage.removeChunk(32 + 4, 32);
-                for (int rx = 0; rx < 32; rx++) {
-                    LinkedHashMap<String, Object> entRoot = new LinkedHashMap<>();
-                    entRoot.put("DataVersion", 5023);
-                    entRoot.put("Position", new int[] {32 + rx, 32});
-                    LinkedHashMap<String, Object> ent = new LinkedHashMap<>();
-                    ent.put("id", "minecraft:cow");
-                    ent.put("CustomName", "\"cow-v2-" + rx + "\"");
-                    entRoot.put("Entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(ent)));
-                    try (java.io.DataOutputStream dos = entityStorage.getChunkDataOutputStream(32 + rx, 32)) {
-                        dos.write(Nbt.writeNamedRoot("", entRoot));
-                    }
-                }
-                regionStorage.flush();
-                entityStorage.flush();
+        try (LcaRegionFileStorage regionStorage = new LcaRegionFileStorage(regionDir);
+             LcaRegionFileStorage entityStorage = new LcaRegionFileStorage(entitiesDir)) {
+            try (java.io.DataOutputStream dos = regionStorage.getChunkDataOutputStream(4, 0)) {
+                dos.write(chestChunkNbt);
             }
 
-            // Reopen and verify both chest block_entities and all 32 entity chunks
-            try (LcaRegionFileStorage regionStorage = new LcaRegionFileStorage(regionDir, modeB);
-                 LcaRegionFileStorage entityStorage = new LcaRegionFileStorage(entitiesDir, modeB)) {
-                try (java.io.DataInputStream dis = regionStorage.getChunkDataInputStream(4, 0)) {
-                    assertNotNull(dis);
+            // Write 32 entity chunks, update them, remove some, and re-write
+            for (int rx = 0; rx < 32; rx++) {
+                LinkedHashMap<String, Object> entRoot = new LinkedHashMap<>();
+                entRoot.put("DataVersion", 5023);
+                entRoot.put("Position", new int[] {32 + rx, 32});
+                LinkedHashMap<String, Object> ent = new LinkedHashMap<>();
+                ent.put("id", "minecraft:villager");
+                ent.put("CustomName", "\"villager-" + rx + "\"");
+                entRoot.put("Entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(ent)));
+                try (java.io.DataOutputStream dos = entityStorage.getChunkDataOutputStream(32 + rx, 32)) {
+                    dos.write(Nbt.writeNamedRoot("", entRoot));
+                }
+            }
+            entityStorage.removeChunk(32 + 4, 32);
+            for (int rx = 0; rx < 32; rx++) {
+                LinkedHashMap<String, Object> entRoot = new LinkedHashMap<>();
+                entRoot.put("DataVersion", 5023);
+                entRoot.put("Position", new int[] {32 + rx, 32});
+                LinkedHashMap<String, Object> ent = new LinkedHashMap<>();
+                ent.put("id", "minecraft:cow");
+                ent.put("CustomName", "\"cow-v2-" + rx + "\"");
+                entRoot.put("Entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(ent)));
+                try (java.io.DataOutputStream dos = entityStorage.getChunkDataOutputStream(32 + rx, 32)) {
+                    dos.write(Nbt.writeNamedRoot("", entRoot));
+                }
+            }
+            regionStorage.flush();
+            entityStorage.flush();
+        }
+
+        // Reopen and verify both chest block_entities and all 32 entity chunks
+        try (LcaRegionFileStorage regionStorage = new LcaRegionFileStorage(regionDir);
+             LcaRegionFileStorage entityStorage = new LcaRegionFileStorage(entitiesDir)) {
+            try (java.io.DataInputStream dis = regionStorage.getChunkDataInputStream(4, 0)) {
+                assertNotNull(dis);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> decoded = (Map<String, Object>) Nbt.readNamedRoot(dis.readAllBytes()).value;
+                Nbt.NbtList besList = (Nbt.NbtList) decoded.get("block_entities");
+                assertNotNull(besList, "block_entities missing");
+                assertEquals(1, besList.items.size());
+                @SuppressWarnings("unchecked")
+                Map<String, Object> decChest = (Map<String, Object>) besList.items.get(0);
+                assertEquals("minecraft:chest", decChest.get("id"));
+                Nbt.NbtList itemsList = (Nbt.NbtList) decChest.get("Items");
+                assertNotNull(itemsList, "Chest Items missing");
+                assertEquals(1, itemsList.items.size());
+                @SuppressWarnings("unchecked")
+                Map<String, Object> decItem = (Map<String, Object>) itemsList.items.get(0);
+                assertEquals("minecraft:diamond", decItem.get("id"));
+                assertEquals(16, ((Number) decItem.get("count")).intValue());
+            }
+
+            for (int rx = 0; rx < 32; rx++) {
+                try (java.io.DataInputStream dis = entityStorage.getChunkDataInputStream(32 + rx, 32)) {
+                    assertNotNull(dis, "Missing entity chunk (" + (32 + rx) + ",32)");
                     @SuppressWarnings("unchecked")
                     Map<String, Object> decoded = (Map<String, Object>) Nbt.readNamedRoot(dis.readAllBytes()).value;
-                    Nbt.NbtList besList = (Nbt.NbtList) decoded.get("block_entities");
-                    assertNotNull(besList, "block_entities missing in modeB=" + modeB);
-                    assertEquals(1, besList.items.size());
+                    Nbt.NbtList entsList = (Nbt.NbtList) decoded.get("Entities");
+                    assertNotNull(entsList);
+                    assertEquals(1, entsList.items.size());
                     @SuppressWarnings("unchecked")
-                    Map<String, Object> decChest = (Map<String, Object>) besList.items.get(0);
-                    assertEquals("minecraft:chest", decChest.get("id"));
-                    Nbt.NbtList itemsList = (Nbt.NbtList) decChest.get("Items");
-                    assertNotNull(itemsList, "Chest Items missing in modeB=" + modeB);
-                    assertEquals(1, itemsList.items.size());
-                    @SuppressWarnings("unchecked")
-                    Map<String, Object> decItem = (Map<String, Object>) itemsList.items.get(0);
-                    assertEquals("minecraft:diamond", decItem.get("id"));
-                    assertEquals(16, ((Number) decItem.get("count")).intValue());
-                }
-
-                for (int rx = 0; rx < 32; rx++) {
-                    try (java.io.DataInputStream dis = entityStorage.getChunkDataInputStream(32 + rx, 32)) {
-                        assertNotNull(dis, "Missing entity chunk (" + (32 + rx) + ",32) in modeB=" + modeB);
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> decoded = (Map<String, Object>) Nbt.readNamedRoot(dis.readAllBytes()).value;
-                        Nbt.NbtList entsList = (Nbt.NbtList) decoded.get("Entities");
-                        assertNotNull(entsList);
-                        assertEquals(1, entsList.items.size());
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> decEnt = (Map<String, Object>) entsList.items.get(0);
-                        assertEquals("minecraft:cow", decEnt.get("id"));
-                        assertEquals("\"cow-v2-" + rx + "\"", decEnt.get("CustomName"));
-                    }
+                    Map<String, Object> decEnt = (Map<String, Object>) entsList.items.get(0);
+                    assertEquals("minecraft:cow", decEnt.get("id"));
+                    assertEquals("\"cow-v2-" + rx + "\"", decEnt.get("CustomName"));
                 }
             }
         }
@@ -880,7 +843,7 @@ class LcaRegionFileStorageTest {
         chunkWithChest.put("block_entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(chest)));
         byte[] chestChunkNbt = Nbt.writeNamedRoot("", chunkWithChest);
 
-        LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, true);
+        LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir);
         // Prime archive with an initial chunk
         storage.writeChunkCompound(0, 0, build24SectionNonUniformChunkNbt(0, 0));
         // Paper opens output stream for chest chunk, then LeafAnvil.onDisable() calls storage.close() before stream closes
@@ -891,7 +854,7 @@ class LcaRegionFileStorageTest {
         storage.close();
 
         // Reopen and verify chest chunk was NOT silently dropped
-        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir)) {
             try (java.io.DataInputStream dis = reopened.getChunkDataInputStream(4, 0)) {
                 assertNotNull(dis, "Chest chunk (4,0) was silently dropped when output stream closed after storage.close()");
                 @SuppressWarnings("unchecked")
@@ -909,7 +872,7 @@ class LcaRegionFileStorageTest {
         Path entitiesDir = tempDir.resolve("entities_close_race");
         Files.createDirectories(entitiesDir);
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(entitiesDir, true)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(entitiesDir)) {
             for (int rx = 0; rx < 32; rx++) {
                 LinkedHashMap<String, Object> root = new LinkedHashMap<>();
                 root.put("DataVersion", 5023);
@@ -978,7 +941,7 @@ class LcaRegionFileStorageTest {
         }
 
         // Reopen and read all 32 chunks — any overlapping slab allocation throws CBIT T3b
-        try (LcaRegionFileStorage verify = new LcaRegionFileStorage(entitiesDir, true)) {
+        try (LcaRegionFileStorage verify = new LcaRegionFileStorage(entitiesDir)) {
             for (int rx = 0; rx < 32; rx++) {
                 try (java.io.DataInputStream dis = verify.getChunkDataInputStream(32 + rx, 32)) {
                     assertNotNull(dis, "Entity chunk (" + (32 + rx) + ",32) missing");
@@ -997,7 +960,7 @@ class LcaRegionFileStorageTest {
         Path lcaFile = entitiesDir.resolve("r.1.0.lca");
 
         // 1. Create a valid entity archive with chunkIdx=707 (rx=3, rz=22) and chunkIdx=900 (rx=4, rz=28)
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(entitiesDir, true)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(entitiesDir)) {
             for (int i = 0; i < 4; i++) {
                 int rx = (i == 0) ? 3 : (i == 1) ? 4 : 10 + i;
                 int rz = (i == 0) ? 22 : (i == 1) ? 28 : 5;
@@ -1068,7 +1031,7 @@ class LcaRegionFileStorageTest {
 
         // 6. Verify every live chunk in the file decodes cleanly via read-only LcaRegionReader (zero CBIT T3b)
         LcaRegionReader.invalidateFileCache(lcaFile);
-        try (LcaRegionFileStorage verify = new LcaRegionFileStorage(entitiesDir, true)) {
+        try (LcaRegionFileStorage verify = new LcaRegionFileStorage(entitiesDir)) {
             try (java.io.DataInputStream dis = verify.getChunkDataInputStream(32 + 3, 22)) {
                 assertNotNull(dis, "Owner chunk (35,22) must remain readable");
                 assertTrue(dis.readAllBytes().length > 0);
@@ -1091,7 +1054,7 @@ class LcaRegionFileStorageTest {
         Files.createDirectories(entitiesDir);
 
         // Seed r.1.-2.lca with 128 chunks including (35,-62) [rx=3, rz=2, idx=67] and (39,-60) [rx=7, rz=4, idx=135]
-        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(entitiesDir, true)) {
+        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(entitiesDir)) {
             for (int i = 0; i < 128; i++) {
                 int cx = 32 + (i & 15);
                 int cz = -64 + (i >>> 4);
@@ -1113,7 +1076,7 @@ class LcaRegionFileStorageTest {
         try (LcaRegionFileStorage storage = new LcaRegionFileStorage(
                 entitiesDir,
                 LcaRegionReader.STORAGE_KIND_ENTITIES,
-                -4, 24, 5023, 1,
+                -4, 24, 5023,
                 false, false, 1, 0.01)) {
 
             java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -1207,7 +1170,7 @@ class LcaRegionFileStorageTest {
         Files.createDirectories(entitiesDir);
         Path lcaFile = entitiesDir.resolve("r.1.-2.lca");
 
-        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(entitiesDir, true)) {
+        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(entitiesDir)) {
             for (int[] coord : new int[][] {{35, -62}, {39, -60}}) {
                 LinkedHashMap<String, Object> root = new LinkedHashMap<>();
                 root.put("DataVersion", 5023);
@@ -1235,7 +1198,7 @@ class LcaRegionFileStorageTest {
         Files.write(lcaFile, raw);
         LcaRegionReader.invalidateFileCache(lcaFile);
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(entitiesDir, true)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(entitiesDir)) {
             org.junit.jupiter.api.Assertions.assertThrows(CorruptRegionEntryException.class, () -> {
                 try (java.io.DataInputStream dis = storage.getChunkDataInputStream(35, -62)) {
                     assertNotNull(dis);
@@ -1253,7 +1216,7 @@ class LcaRegionFileStorageTest {
         Path lcaFile = entitiesDir.resolve("r.0.0.lca");
 
         // Seed 8 multi-slab entity chunks so removed slabs have 3-slab holes
-        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(entitiesDir, true)) {
+        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(entitiesDir)) {
             for (int i = 0; i < 8; i++) {
                 LinkedHashMap<String, Object> root = new LinkedHashMap<>();
                 root.put("DataVersion", 5023);
@@ -1316,7 +1279,7 @@ class LcaRegionFileStorageTest {
 
         // Verify all remaining live chunks decode cleanly
         LcaRegionReader.invalidateFileCache(lcaFile);
-        try (LcaRegionFileStorage verify = new LcaRegionFileStorage(entitiesDir, true)) {
+        try (LcaRegionFileStorage verify = new LcaRegionFileStorage(entitiesDir)) {
             for (int k = 2; k < 8; k++) {
                 try (java.io.DataInputStream dis = verify.getChunkDataInputStream(k, 0)) {
                     assertNotNull(dis, "Chunk (" + k + ",0) missing after remove+write sequence");
@@ -1332,7 +1295,7 @@ class LcaRegionFileStorageTest {
         Path regionDir = tempDir.resolve("region_buffered_writeback");
         Files.createDirectories(regionDir);
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             assertTrue(storage.isBufferedIoEnabled(), "Buffered I/O should be enabled by default in LcaRegionFileStorage");
             LcaRegionWriter.LcaLiveArchive archive = storage.getOrOpenRegion(0, 0, true);
             assertTrue(archive.isBufferedWriteBackEnabled());
@@ -1374,7 +1337,7 @@ class LcaRegionFileStorageTest {
         // Reopen cleanly from disk and verify adaptive sequential read-ahead promotes on cold reads
         Path lcaFile = regionDir.resolve("r.0.0.lca");
         LcaRegionReader.invalidateFileCache(lcaFile);
-        try (LcaRegionFileStorage readerStorage = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage readerStorage = new LcaRegionFileStorage(regionDir)) {
             for (int rx = 0; rx < 14; rx++) {
                 byte[] nbt = readerStorage.readChunkNbtBytes(rx, 0);
                 assertNotNull(nbt, "Chunk (" + rx + ",0) must persist across buffered flush & reopen");
@@ -1392,7 +1355,7 @@ class LcaRegionFileStorageTest {
         Path regionDir = tempDir.resolve("region_readahead");
         Files.createDirectories(regionDir);
 
-        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(regionDir)) {
             for (int rx = 0; rx < 12; rx++) {
                 seed.writeChunkCompound(rx, 0, buildChunkNbt(rx, 0, "minecraft:deepslate"));
             }
@@ -1401,7 +1364,7 @@ class LcaRegionFileStorageTest {
 
         // Verify live-archive sequential read-ahead triggers after default 4 cold reads
         LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             LcaRegionWriter.LcaLiveArchive live = storage.getOrOpenRegion(0, 0, false);
             assertNotNull(live);
             assertTrue(live.isSequentialReadAheadEnabled());
@@ -1425,7 +1388,7 @@ class LcaRegionFileStorageTest {
         Path regionDir = tempDir.resolve("region_meta_only");
         Files.createDirectories(regionDir);
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir)) {
             byte[] chunkNbt = Nbt.writeNamedRoot("", buildChunkNbt(2, 3, "minecraft:stone"));
             writer.writeChunkNbtBytes(2, 3, chunkNbt);
             writer.flush();
@@ -1436,7 +1399,7 @@ class LcaRegionFileStorageTest {
                 "minecraft:stone", 1
         );
         LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir)) {
             LcaRegionReader.RawChunkFrameWithMetadata paired =
                     reader.readRawChunkFrameWithMetadata(2, 3, s -> runtimeLookup.getOrDefault(s, -1));
             assertNotNull(paired);
@@ -1473,7 +1436,7 @@ class LcaRegionFileStorageTest {
         Path regionDir = tempDir.resolve("region_meta_readahead");
         Files.createDirectories(regionDir);
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir)) {
             for (int rx = 0; rx < 10; rx++) {
                 byte[] chunkNbt = Nbt.writeNamedRoot("", buildChunkNbt(rx, 1, "minecraft:stone"));
                 writer.writeChunkNbtBytes(rx, 1, chunkNbt);
@@ -1488,7 +1451,7 @@ class LcaRegionFileStorageTest {
                 "minecraft:grass_block", 3
         );
         LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir)) {
             for (int rx = 0; rx < 10; rx++) {
                 LcaRegionReader.RawChunkFrameWithMetadata paired =
                         reader.readRawChunkFrameWithMetadata(rx, 1, s -> runtimeLookup.getOrDefault(s, 99));
@@ -1563,13 +1526,13 @@ class LcaRegionFileStorageTest {
         litSec.remove("BlockLight");
         litSec.put("starlight.blocklight_state", 1);
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir)) {
             writer.writeChunkNbtBytes(4, 5, Nbt.writeNamedRoot("", root));
             writer.flush();
         }
 
         LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir)) {
             LcaRegionReader.RawChunkFrameWithMetadata paired =
                     reader.readRawChunkFrameWithMetadata(4, 5, s -> 0);
             assertNotNull(paired);
@@ -1621,7 +1584,7 @@ class LcaRegionFileStorageTest {
         sections.get(0).put("SkyLight", gradSky);
         sections.get(0).put("BlockLight", gradBlk);
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir)) {
             writer.writeChunkNbtBytes(6, 7, Nbt.writeNamedRoot("", root));
             writer.flush();
         }
@@ -1633,7 +1596,7 @@ class LcaRegionFileStorageTest {
                 "minecraft:grass_block", 3
         );
         LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir)) {
             LcaRegionReader.RawChunkFrameWithMetadata paired =
                     reader.readRawChunkFrameWithMetadata(6, 7, s -> runtimeLookup.getOrDefault(s, 99));
             assertNotNull(paired);
@@ -1743,13 +1706,13 @@ class LcaRegionFileStorageTest {
         sections.get(1).put("BlockLight", gradBlk);
         sections.get(1).put("starlight.blocklight_state", 2);
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir)) {
             writer.writeChunkNbtBytes(8, 9, Nbt.writeNamedRoot("", root));
             writer.flush();
         }
 
         LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir, true)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir)) {
             LcaRegionReader.RawChunkFrameWithDirectMeta paired =
                     reader.readRawChunkFrameWithDirectMeta(8, 9, s -> 0);
             assertNotNull(paired);
@@ -1807,105 +1770,101 @@ class LcaRegionFileStorageTest {
     }
 
     @Test
-    @DisplayName("DeferredChunkSlab decodes identically to synchronous direct-meta across Mode B, Mode A, and parallel worker threads")
+    @DisplayName("DeferredChunkSlab decodes identically to synchronous direct-meta across parallel worker threads")
     void readDeferredChunkSlabMatchesDirectMetaConcurrently(@TempDir Path tempDir) throws Exception {
-        for (boolean modeB : new boolean[] { true, false }) {
-            Path regionDir = tempDir.resolve(modeB ? "deferred_mode_b" : "deferred_mode_a");
-            Files.createDirectories(regionDir);
+        Path regionDir = tempDir.resolve("deferred_concurrent");
+        Files.createDirectories(regionDir);
 
-            try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir, modeB)) {
-                for (int i = 0; i < 16; i++) {
-                    LinkedHashMap<String, Object> root = build24SectionNonUniformChunkNbt(i, 3);
-                    root.put("isLightOn", (byte) 1);
-                    root.put("starlight.light_version", 9);
-                    writer.writeChunkNbtBytes(i, 3, Nbt.writeNamedRoot("", root));
-                }
-                writer.flush();
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir)) {
+            for (int i = 0; i < 16; i++) {
+                LinkedHashMap<String, Object> root = build24SectionNonUniformChunkNbt(i, 3);
+                root.put("isLightOn", (byte) 1);
+                root.put("starlight.light_version", 9);
+                writer.writeChunkNbtBytes(i, 3, Nbt.writeNamedRoot("", root));
             }
-
-            LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
-            try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir, true)) {
-                List<LcaRegionReader.DeferredChunkSlab> slabs = new ArrayList<>(16);
-                for (int i = 0; i < 16; i++) {
-                    LcaRegionReader.DeferredChunkSlab slab = reader.readDeferredChunkSlab(i, 3, s -> 0);
-                    assertNotNull(slab, "Deferred slab must exist for chunk (" + i + ",3)");
-                    slabs.add(slab);
-                }
-
-                java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
-                try {
-                    List<java.util.concurrent.Future<LcaRegionReader.RawChunkFrameWithDirectMeta>> futures = new ArrayList<>(16);
-                    for (LcaRegionReader.DeferredChunkSlab slab : slabs) {
-                        futures.add(pool.submit(slab::decodeToDirectMeta));
-                    }
-                    for (int i = 0; i < 16; i++) {
-                        LcaRegionReader.RawChunkFrameWithDirectMeta decoded = futures.get(i).get();
-                        LcaRegionReader.RawChunkFrameWithDirectMeta sync =
-                                reader.readRawChunkFrameWithDirectMeta(i, 3, s -> 0);
-                        assertNotNull(decoded);
-                        assertNotNull(sync);
-                        org.junit.jupiter.api.Assertions.assertArrayEquals(
-                                sync.frame().chunkFrame(), decoded.frame().chunkFrame());
-                        assertNotNull(decoded.directMeta());
-                        assertEquals(sync.directMeta().chunkX(), decoded.directMeta().chunkX());
-                        assertEquals(sync.directMeta().chunkZ(), decoded.directMeta().chunkZ());
-                        assertEquals(sync.directMeta().statusName(), decoded.directMeta().statusName());
-                        assertEquals(sync.directMeta().sections().length, decoded.directMeta().sections().length);
-                    }
-                } finally {
-                    pool.shutdownNow();
-                }
-            }
+            writer.flush();
         }
-    }
 
-    @Test
-    @DisplayName("DeferredChunkSlab reads staged buffered write-back payloads before flush in Mode B and Mode A")
-    void readDeferredChunkSlabReadsUnflushedPendingPayloads(@TempDir Path tempDir) throws Exception {
-        for (boolean modeB : new boolean[] { true, false }) {
-            Path regionDir = tempDir.resolve(modeB ? "deferred_pending_mode_b" : "deferred_pending_mode_a");
-            Files.createDirectories(regionDir);
+        LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir)) {
+            List<LcaRegionReader.DeferredChunkSlab> slabs = new ArrayList<>(16);
+            for (int i = 0; i < 16; i++) {
+                LcaRegionReader.DeferredChunkSlab slab = reader.readDeferredChunkSlab(i, 3, s -> 0);
+                assertNotNull(slab, "Deferred slab must exist for chunk (" + i + ",3)");
+                slabs.add(slab);
+            }
 
-            try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, modeB)) {
-                storage.configureBufferedIo(true, 64, 4 * 1024 * 1024, false, 4);
-
-                for (int i = 0; i < 4; i++) {
-                    LinkedHashMap<String, Object> root = build24SectionNonUniformChunkNbt(i, 5);
-                    root.put("LastUpdate", 1000L + i);
-                    root.put("isLightOn", (byte) 1);
-                    root.put("starlight.light_version", 9);
-                    storage.writeChunkNbtBytes(i, 5, Nbt.writeNamedRoot("", root));
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+            try {
+                List<java.util.concurrent.Future<LcaRegionReader.RawChunkFrameWithDirectMeta>> futures = new ArrayList<>(16);
+                for (LcaRegionReader.DeferredChunkSlab slab : slabs) {
+                    futures.add(pool.submit(slab::decodeToDirectMeta));
                 }
-
-                // Read staged payloads BEFORE flush()
-                for (int i = 0; i < 4; i++) {
-                    LcaRegionReader.DeferredChunkSlab slab = storage.readDeferredChunkSlab(i, 5, s -> 0);
-                    assertNotNull(slab, "Deferred slab must read staged pending payload for chunk (" + i + ",5)");
-                    LcaRegionReader.RawChunkFrameWithDirectMeta decoded = slab.decodeToDirectMeta();
+                for (int i = 0; i < 16; i++) {
+                    LcaRegionReader.RawChunkFrameWithDirectMeta decoded = futures.get(i).get();
                     LcaRegionReader.RawChunkFrameWithDirectMeta sync =
-                            storage.readRawChunkFrameWithDirectMeta(i, 5, s -> 0);
+                            reader.readRawChunkFrameWithDirectMeta(i, 3, s -> 0);
                     assertNotNull(decoded);
                     assertNotNull(sync);
                     org.junit.jupiter.api.Assertions.assertArrayEquals(
                             sync.frame().chunkFrame(), decoded.frame().chunkFrame());
                     assertNotNull(decoded.directMeta());
-                    assertEquals(1000L + i, decoded.directMeta().lastUpdateTick());
+                    assertEquals(sync.directMeta().chunkX(), decoded.directMeta().chunkX());
+                    assertEquals(sync.directMeta().chunkZ(), decoded.directMeta().chunkZ());
+                    assertEquals(sync.directMeta().statusName(), decoded.directMeta().statusName());
+                    assertEquals(sync.directMeta().sections().length, decoded.directMeta().sections().length);
                 }
-
-                // Flush to disk, then overwrite chunk (0,5) with a newer staged payload and verify RYOW
-                storage.flush();
-                LinkedHashMap<String, Object> updated = build24SectionNonUniformChunkNbt(0, 5);
-                updated.put("LastUpdate", 9999L);
-                updated.put("isLightOn", (byte) 1);
-                updated.put("starlight.light_version", 9);
-                storage.writeChunkNbtBytes(0, 5, Nbt.writeNamedRoot("", updated));
-
-                LcaRegionReader.DeferredChunkSlab overwrittenSlab = storage.readDeferredChunkSlab(0, 5, s -> 0);
-                assertNotNull(overwrittenSlab, "Deferred slab must return updated staged payload");
-                LcaRegionReader.RawChunkFrameWithDirectMeta overwrittenDecoded = overwrittenSlab.decodeToDirectMeta();
-                assertNotNull(overwrittenDecoded.directMeta());
-                assertEquals(9999L, overwrittenDecoded.directMeta().lastUpdateTick());
+            } finally {
+                pool.shutdownNow();
             }
+        }
+    }
+
+    @Test
+    @DisplayName("DeferredChunkSlab reads staged buffered write-back payloads before flush")
+    void readDeferredChunkSlabReadsUnflushedPendingPayloads(@TempDir Path tempDir) throws Exception {
+        Path regionDir = tempDir.resolve("deferred_pending");
+        Files.createDirectories(regionDir);
+
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
+            storage.configureBufferedIo(true, 64, 4 * 1024 * 1024, false, 4);
+
+            for (int i = 0; i < 4; i++) {
+                LinkedHashMap<String, Object> root = build24SectionNonUniformChunkNbt(i, 5);
+                root.put("LastUpdate", 1000L + i);
+                root.put("isLightOn", (byte) 1);
+                root.put("starlight.light_version", 9);
+                storage.writeChunkNbtBytes(i, 5, Nbt.writeNamedRoot("", root));
+            }
+
+            // Read staged payloads BEFORE flush()
+            for (int i = 0; i < 4; i++) {
+                LcaRegionReader.DeferredChunkSlab slab = storage.readDeferredChunkSlab(i, 5, s -> 0);
+                assertNotNull(slab, "Deferred slab must read staged pending payload for chunk (" + i + ",5)");
+                LcaRegionReader.RawChunkFrameWithDirectMeta decoded = slab.decodeToDirectMeta();
+                LcaRegionReader.RawChunkFrameWithDirectMeta sync =
+                        storage.readRawChunkFrameWithDirectMeta(i, 5, s -> 0);
+                assertNotNull(decoded);
+                assertNotNull(sync);
+                org.junit.jupiter.api.Assertions.assertArrayEquals(
+                        sync.frame().chunkFrame(), decoded.frame().chunkFrame());
+                assertNotNull(decoded.directMeta());
+                assertEquals(1000L + i, decoded.directMeta().lastUpdateTick());
+            }
+
+            // Flush to disk, then overwrite chunk (0,5) with a newer staged payload and verify RYOW
+            storage.flush();
+            LinkedHashMap<String, Object> updated = build24SectionNonUniformChunkNbt(0, 5);
+            updated.put("LastUpdate", 9999L);
+            updated.put("isLightOn", (byte) 1);
+            updated.put("starlight.light_version", 9);
+            storage.writeChunkNbtBytes(0, 5, Nbt.writeNamedRoot("", updated));
+
+            LcaRegionReader.DeferredChunkSlab overwrittenSlab = storage.readDeferredChunkSlab(0, 5, s -> 0);
+            assertNotNull(overwrittenSlab, "Deferred slab must return updated staged payload");
+            LcaRegionReader.RawChunkFrameWithDirectMeta overwrittenDecoded = overwrittenSlab.decodeToDirectMeta();
+            assertNotNull(overwrittenDecoded.directMeta());
+            assertEquals(9999L, overwrittenDecoded.directMeta().lastUpdateTick());
         }
     }
 
@@ -1964,7 +1923,7 @@ class LcaRegionFileStorageTest {
         }
         root.put("sections", new Nbt.NbtList(Nbt.TAG_COMPOUND, sections));
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(regionDir)) {
             writer.setDirectFlatBitPack(true);
             writer.writeChunkNbtBytes(2, 5, Nbt.writeNamedRoot("", root));
             writer.flush();
@@ -1978,7 +1937,7 @@ class LcaRegionFileStorageTest {
         };
 
         LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir)) {
             LcaRegionReader.DeferredChunkSlab slab = reader.readDeferredChunkSlab(2, 5, lookup);
             assertNotNull(slab);
             LcaRegionReader.RawChunkFrameWithDirectMeta decoded = slab.decodeToDirectMeta();
@@ -2036,7 +1995,7 @@ class LcaRegionFileStorageTest {
             return 10;
         };
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             storage.setDirectFlatBitPack(true);
             storage.writeChunkNbtBytes(1, 2, Nbt.writeNamedRoot("", root));
 
@@ -2075,7 +2034,7 @@ class LcaRegionFileStorageTest {
 
         long sizeBeforeClose;
         try (LcaRegionFileStorage storage = new LcaRegionFileStorage(
-                regionDir, 0, -4, 24, 4325, false, false, false, 16, 0.25)) {
+                regionDir, 0, -4, 24, 4325, false, false, 16, 0.25)) {
             storage.configureBufferedIo(false, 1, 4096, false, 4);
             // Write 16 chunks, then remove 8 of them so free-slab fragmentation exceeds 25%
             for (int c = 0; c < 16; c++) {
@@ -2112,7 +2071,7 @@ class LcaRegionFileStorageTest {
                 0x0A, 0x00, 0x00, 0x00 // empty TAG_Compound
         };
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             assertTrue(storage.isForceSyncOnClose(), "Standalone default must force-sync on close");
             storage.setForceSyncOnClose(false);
             assertFalse(storage.isForceSyncOnClose());
@@ -2151,7 +2110,7 @@ class LcaRegionFileStorageTest {
 
         // Reopen after forceSyncOnClose=false close and verify chunk persisted cleanly
         LcaRegionReader.invalidateFileCache(lcaFile);
-        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir)) {
             LcaRegionReader.RawChunkFrameWithDirectMeta pair =
                     reopened.readRawChunkFrameWithDirectMeta(3, 4, lookup);
             assertNotNull(pair);
@@ -2210,7 +2169,7 @@ class LcaRegionFileStorageTest {
                 0x0A, 0x00, 0x00, 0x00 // empty TAG_Compound
         };
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             int written = storage.writeFreshChunkDirect(
                     5,
                     -3,
@@ -2230,7 +2189,7 @@ class LcaRegionFileStorageTest {
             storage.flush();
         }
 
-        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir)) {
             byte[] nbtBytes = reopened.readChunkNbtBytes(5, -3);
             assertNotNull(nbtBytes, "Fresh direct chunk must decode cleanly via readChunkNbtBytes");
             Map<String, Object> root = Nbt.readRootCompound(nbtBytes);
@@ -2271,14 +2230,14 @@ class LcaRegionFileStorageTest {
     }
 
     @Test
-    @DisplayName("writeFreshChunkDirectModeA splices Mode A, GPU FlatBitPack, and hot SimpleBitStorage zero-reencode with full round-trip parity")
-    void writeFreshChunkDirectModeAPassthroughRoundTripParity(@TempDir Path tempDir) throws Exception {
+    @DisplayName("writeFreshChunkDirect splices Mode A, GPU FlatBitPack, and hot SimpleBitStorage zero-reencode with full round-trip parity")
+    void writeFreshChunkDirectPassthroughRoundTripParity(@TempDir Path tempDir) throws Exception {
         Path regionDir = tempDir.resolve("fresh_modea_passthrough");
         Files.createDirectories(regionDir);
 
         int sectionCount = 24;
         String[][] blockPalettes = new String[sectionCount][];
-        LcaModeABlockSection[] preModeA = new LcaModeABlockSection[sectionCount];
+        LcaBlockSection[] preEncodedSec = new LcaBlockSection[sectionCount];
         byte[][] preFlatBytes = new byte[sectionCount][];
         int[] preFlatBits = new int[sectionCount];
         long[][] blockData = new long[sectionCount][];
@@ -2292,19 +2251,19 @@ class LcaRegionFileStorageTest {
         biomePalettes[0] = new String[] {"minecraft:plains"};
         skyLight[0] = LcaRegionFileStorage.allZeroLight2048();
 
-        // Section 1 (y=-3): pre-encoded LcaModeABlockSection (Delta-Roaring Mode A passthrough)
+        // Section 1 (y=-3): pre-encoded LcaBlockSection (Delta-Roaring Mode A passthrough)
         int[] s1Voxels = new int[4096];
         for (int i = 0; i < 4096; i++) {
             s1Voxels[i] = (i % 17 == 0) ? 2 : 1;
         }
-        LcaModeABlockSection s1ModeA = LcaModeABlockSection.encodeFromRuntimeVoxels(s1Voxels);
+        LcaBlockSection s1ModeA = LcaBlockSection.encodeFromRuntimeVoxels(s1Voxels);
         assertNotNull(s1ModeA);
         String[] s1Pal = new String[s1ModeA.paletteLength()];
         for (int p = 0; p < s1Pal.length; p++) {
             s1Pal[p] = s1ModeA.paletteRuntimeId(p) == 1 ? "minecraft:deepslate" : "minecraft:diamond_ore";
         }
         blockPalettes[1] = s1Pal;
-        preModeA[1] = s1ModeA;
+        preEncodedSec[1] = s1ModeA;
         biomePalettes[1] = new String[] {"minecraft:plains"};
 
         // Section 2 (y=-2): pre-encoded GPU 4-bit FlatBitPack (mode 10) with 10-state palette (exact 1:1 copy)
@@ -2365,12 +2324,12 @@ class LcaRegionFileStorageTest {
                 0x0A, 0x00, 0x00, 0x00
         };
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             int[] dictIds = storage.preRegisterBlockStates(7, -9, new String[] {"minecraft:air", "minecraft:stone", "minecraft:deepslate"});
             assertEquals(3, dictIds.length);
             assertTrue(dictIds[0] >= 0 && dictIds[1] > dictIds[0] && dictIds[2] > dictIds[1]);
 
-            int written = storage.writeFreshChunkDirectModeA(
+            int written = storage.writeFreshChunkDirect(
                     7,
                     -9,
                     4671,
@@ -2378,7 +2337,7 @@ class LcaRegionFileStorageTest {
                     1234L,
                     "minecraft:full",
                     blockPalettes,
-                    preModeA,
+                    preEncodedSec,
                     preFlatBytes,
                     preFlatBits,
                     blockData,
@@ -2392,7 +2351,7 @@ class LcaRegionFileStorageTest {
             storage.flush();
         }
 
-        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir)) {
             byte[] nbtBytes = reopened.readChunkNbtBytes(7, -9);
             assertNotNull(nbtBytes, "Mode A passthrough chunk must decode cleanly via readChunkNbtBytes");
             Map<String, Object> root = Nbt.readRootCompound(nbtBytes);
@@ -2452,7 +2411,7 @@ class LcaRegionFileStorageTest {
     }
 
     @Test
-    void writeFreshChunkDirectModeAWithDmaWorldgenDictionaryAndLegacyFallback(@TempDir Path tempDir) throws Exception {
+    void writeFreshChunkDirectWithDmaWorldgenDictionaryAndLegacyFallback(@TempDir Path tempDir) throws Exception {
         Path freshDir = tempDir.resolve("region-dma-dict-fresh");
         Files.createDirectories(freshDir);
 
@@ -2470,7 +2429,7 @@ class LcaRegionFileStorageTest {
 
         int sectionCount = 24;
         String[][] blockPalettes = new String[sectionCount][];
-        LcaModeABlockSection[] preModeA = new LcaModeABlockSection[sectionCount];
+        LcaBlockSection[] preEncodedSec = new LcaBlockSection[sectionCount];
         byte[][] preFlatBytes = new byte[sectionCount][];
         int[] preFlatBits = new int[sectionCount];
         int[][] preResolvedDictIds = new int[sectionCount][];
@@ -2539,17 +2498,17 @@ class LcaRegionFileStorageTest {
         }
 
         // 1) Fresh region: worldgen dictionary auto-binds with 1:1 direct match
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(freshDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(freshDir)) {
             storage.setWorldgenBlockDictionary(wgDict);
-            int written = storage.writeFreshChunkDirectModeA(
+            int written = storage.writeFreshChunkDirect(
                     2, 3, 4671, 100L, 10L, "minecraft:full",
-                    blockPalettes, preModeA, preFlatBytes, preFlatBits,
+                    blockPalettes, preEncodedSec, preFlatBytes, preFlatBits,
                     preResolvedDictIds, preOctreeMasks, hasPreOctreeMask,
                     blockData, biomePalettes, biomeData, skyLight, blockLight, new byte[0]);
             assertTrue(written > 0);
             storage.flush();
         }
-        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(freshDir, false)) {
+        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(freshDir)) {
             byte[] nbtBytes = reopened.readChunkNbtBytes(2, 3);
             assertNotNull(nbtBytes);
             Map<String, Object> root = Nbt.readRootCompound(nbtBytes);
@@ -2577,19 +2536,19 @@ class LcaRegionFileStorageTest {
         // 2) Legacy mismatched region: obsidian pre-registered at ID 1 before wgDict is set -> fail-closed fallback
         Path legacyDir = tempDir.resolve("region-dma-dict-legacy");
         Files.createDirectories(legacyDir);
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(legacyDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(legacyDir)) {
             int[] legacyIds = storage.preRegisterBlockStates(0, 0, new String[] {"minecraft:air", "minecraft:obsidian"});
             assertEquals(1, legacyIds[1]);
             storage.setWorldgenBlockDictionary(wgDict);
-            int written = storage.writeFreshChunkDirectModeA(
+            int written = storage.writeFreshChunkDirect(
                     0, 0, 4671, 100L, 10L, "minecraft:full",
-                    blockPalettes, preModeA, preFlatBytes, preFlatBits,
+                    blockPalettes, preEncodedSec, preFlatBytes, preFlatBits,
                     preResolvedDictIds, preOctreeMasks, hasPreOctreeMask,
                     blockData, biomePalettes, biomeData, skyLight, blockLight, new byte[0]);
             assertTrue(written > 0);
             storage.flush();
         }
-        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(legacyDir, false)) {
+        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(legacyDir)) {
             byte[] nbtBytes = reopened.readChunkNbtBytes(0, 0);
             assertNotNull(nbtBytes);
             Map<String, Object> root = Nbt.readRootCompound(nbtBytes);
@@ -2618,13 +2577,12 @@ class LcaRegionFileStorageTest {
                 -4,
                 24,
                 4671,
-                0,
                 false,
                 false,
                 4,
                 LcaRegionFileStorage.DEFAULT_COMPACT_FRAGMENTATION_THRESHOLD)) {
             java.lang.reflect.Method regionLockMethod =
-                    LcaRegionFileStorage.class.getDeclaredMethod("regionLock", long.class);
+                    LcaRegionFileStorage.class.getDeclaredMethod("regionReadWriteLock", long.class);
             regionLockMethod.setAccessible(true);
 
             java.util.Set<Object> distinctLocks =
@@ -2635,7 +2593,10 @@ class LcaRegionFileStorageTest {
                     Object lockA = regionLockMethod.invoke(storage, key);
                     Object lockB = regionLockMethod.invoke(storage, key);
                     assertNotNull(lockA);
-                    assertSame(lockA, lockB, "regionLock must deterministically map a key to the same monitor");
+                    assertTrue(
+                            lockA instanceof java.util.concurrent.locks.StampedLock,
+                            "regionReadWriteLock must return StampedLock stripes");
+                    assertSame(lockA, lockB, "regionReadWriteLock must deterministically map a key to the same stripe");
                     distinctLocks.add(lockA);
                 }
             }
@@ -2673,7 +2634,7 @@ class LcaRegionFileStorageTest {
             storage.flush();
         }
 
-        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage reopened = new LcaRegionFileStorage(regionDir)) {
             for (int i = 0; i < 24; i++) {
                 int chunkX = i * 32 + 1;
                 int chunkZ = (i % 5) * 32 + 2;
@@ -2691,7 +2652,7 @@ class LcaRegionFileStorageTest {
         Path regionDir = tempDir.resolve("region-presence-bitset");
         Files.createDirectories(regionDir);
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             // Fresh empty directory is seeded at open so uncreated regions fail-fast as ABSENT without I/O
             assertEquals(
                     LcaRegionFileStorage.PresenceState.ABSENT,
@@ -2718,7 +2679,7 @@ class LcaRegionFileStorageTest {
         }
 
         // Reopen on fresh storage: cold before any disk read, populated after header/read access
-        try (LcaRegionFileStorage cold = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage cold = new LcaRegionFileStorage(regionDir)) {
             LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.0.lca"));
             assertEquals(
                     LcaRegionFileStorage.PresenceState.UNKNOWN_COLD_REGION,

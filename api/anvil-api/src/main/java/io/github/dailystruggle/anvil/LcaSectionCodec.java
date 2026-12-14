@@ -88,6 +88,10 @@ final class LcaSectionCodec {
      * on hot random chunk reads.
      */
     static final int[][][] CURVE_BITS_TO_PACKED_LOC = new int[4][13][];
+    /** Precomputed 4-plane SWAR Reflected Binary Gray-code bit tables (`b0=p0, b8=p1, b16=p2, b24=p3`). */
+    static final int[] LIGHT_NIBBLE_GRAY_SWAR = new int[16];
+    static final int[] LIGHT_LOW_GRAY_SWAR = new int[256];
+    static final int[] LIGHT_HIGH_GRAY_SWAR = new int[256];
 
     /**
      * Per-worker thread-local scratch arena (`anvil-api-ADR-003` Section 5.5) avoiding heap
@@ -112,6 +116,7 @@ final class LcaSectionCodec {
         final byte[] skyLightNibbles = new byte[SECTION_VOXELS];
         final byte[] blkLightNibbles = new byte[SECTION_VOXELS];
         int[] grayCurve;
+        long[] lightPlaneWords;
         final int[] biomeCells = new int[BIOME_CELLS];
         int[] biome4096Cells;
         int[] biome4096PaletteDictIds;
@@ -219,6 +224,13 @@ final class LcaSectionCodec {
             return grayCurve;
         }
 
+        long[] ensureLightPlaneWords() {
+            if (lightPlaneWords == null) {
+                lightPlaneWords = new long[256];
+            }
+            return lightPlaneWords;
+        }
+
         void ensureIntraHashBuffers() {
             if (intraHash3 == null) {
                 intraHash3 = new int[2048];
@@ -297,7 +309,7 @@ final class LcaSectionCodec {
     static void clearThreadLocalScratch() {
         SCRATCH.remove();
         LcaV3Codec.clearThreadLocalScratch();
-        LcaModeABlockSection.clearThreadLocalScratch();
+        LcaBlockSection.clearThreadLocalScratch();
         LcaSectionBacking.clearThreadLocalScratch();
     }
 
@@ -404,1345 +416,23 @@ final class LcaSectionCodec {
                 CURVE_BITS_TO_PACKED_LOC[c][bits] = arr;
             }
         }
+        for (int l = 0; l < 16; l++) {
+            int g = l ^ (l >>> 1);
+            LIGHT_NIBBLE_GRAY_SWAR[l] = (g & 1)
+                    | (((g >>> 1) & 1) << 8)
+                    | (((g >>> 2) & 1) << 16)
+                    | (((g >>> 3) & 1) << 24);
+        }
+        for (int b = 0; b < 256; b++) {
+            LIGHT_LOW_GRAY_SWAR[b] = LIGHT_NIBBLE_GRAY_SWAR[b & 0x0F];
+            LIGHT_HIGH_GRAY_SWAR[b] = LIGHT_NIBBLE_GRAY_SWAR[b >>> 4];
+        }
     }
 
     private LcaSectionCodec() {}
-    /** Magic 16-bit prefix at `compStart` for `.lca` v2 Atomic Dictionary frames (`"LD"` = `0x4C44`). */
-    static final int LCA_DICT_FRAME_MAGIC = 0x4C44;
-
-    /** Fixed 384-byte (`3 * 128B`) packed 4-bit Canonical Huffman header at `dictPatternArena[0..384)`. */
-    static final int DICT_HUFF_HEADER_BYTES = 384;
-
-    /** Maximum Layer 2 cross-chunk byte pattern arena capacity (`16 KiB`). */
-    static final int MAX_DICT_ARENA_BYTES = 16384;
-
-    /** Default free payload capacity (`832 B`) inside the `1,024 B` root dictionary segment at `0x2040` with `SEC-DED`. */
-    static final int ROOT_DICT_FREE_SLACK_BYTES = 832;
-
-    /** Bounded dictionary training cap (`4 KiB`) and chunk budget for live single-pass `Mode B` (`lcd2Level <= 2`, `anvil-api-ADR-005`). */
-    static final int DICT_FAST_TRAIN_CAP_BYTES = 4096;
-    static final int DICT_FAST_TRAIN_MAX_CHUNKS = 8;
 
     static final byte[] EMPTY_BYTES = new byte[0];
     static final int[] EMPTY_INTS = new int[0];
-
-    /**
-     * Mutable per-archive continuous atomic dictionary state (`anvil-api-ADR-003` Section 3.1).
-     * Holds the forward-indexed `arena[0..usedBytes)` (starting with the 384-byte region Canonical
-     * Huffman codebook followed by monotonically appended cross-chunk byte patterns) and a transient
-     * two-hit candidate ring for discovering recurring patterns across chunk writes without
-     * invalidating or re-encoding previously written chunks.
-     */
-    static final class AtomicDictState {
-        static final int HASH4_BITS = 14;
-        static final int HASH4_SIZE = 1 << HASH4_BITS;
-        static final int HASH4_MASK = HASH4_SIZE - 1;
-        static final int CAND_RING_SIZE = 32768;
-        static final int CAND_RING_MASK = CAND_RING_SIZE - 1;
-        static final int INITIAL_DICT_ARENA_BYTES = 4096;
-
-        byte[] arena = new byte[INITIAL_DICT_ARENA_BYTES];
-        int usedBytes = 0;
-        int currentFreeSlackEnd = ROOT_DICT_FREE_SLACK_BYTES;
-        boolean huffmanInitialized = false;
-        int fastTrainedChunks = 0;
-        final int[] litLen = new int[256];
-        final int[] litCode = new int[256];
-        final int[] cmdLen = new int[256];
-        final int[] cmdCode = new int[256];
-        final int[] offLen = new int[256];
-        final int[] offCode = new int[256];
-
-        final int[] dictHash4 = new int[HASH4_SIZE];
-        int[] dictPrev = new int[INITIAL_DICT_ARENA_BYTES];
-
-        final byte[] candRing = new byte[CAND_RING_SIZE];
-        int candCursor = 0;
-        final int[] candHash4 = new int[HASH4_SIZE];
-        final byte[] candHits = new byte[HASH4_SIZE];
-
-        AtomicDictState() {
-            Arrays.fill(dictHash4, -1);
-            Arrays.fill(candHash4, -1);
-        }
-
-        private void ensureArenaCapacity(int minCapacity) {
-            int capped = Math.min(MAX_DICT_ARENA_BYTES, minCapacity);
-            if (this.arena.length < capped) {
-                int nextCap = this.arena.length;
-                while (nextCap < capped) {
-                    nextCap <<= 1;
-                }
-                nextCap = Math.min(MAX_DICT_ARENA_BYTES, nextCap);
-                this.arena = Arrays.copyOf(this.arena, nextCap);
-            }
-            if (this.dictPrev.length < this.arena.length) {
-                this.dictPrev = Arrays.copyOf(this.dictPrev, this.arena.length);
-            }
-        }
-
-        void loadFromExistingArena(byte[] existing) {
-            Arrays.fill(dictHash4, -1);
-            if (existing == null || existing.length == 0) {
-                this.usedBytes = 0;
-                this.huffmanInitialized = false;
-                return;
-            }
-            int copyLen = Math.min(existing.length, MAX_DICT_ARENA_BYTES);
-            ensureArenaCapacity(copyLen);
-            System.arraycopy(existing, 0, this.arena, 0, copyLen);
-            this.usedBytes = copyLen;
-            if (copyLen >= DICT_HUFF_HEADER_BYTES) {
-                unpackNibblesToLens(this.arena, 0, this.litLen);
-                buildCanonicalCodesFromLens(this.litLen, this.litCode);
-                unpackNibblesToLens(this.arena, 128, this.cmdLen);
-                buildCanonicalCodesFromLens(this.cmdLen, this.cmdCode);
-                unpackNibblesToLens(this.arena, 256, this.offLen);
-                buildCanonicalCodesFromLens(this.offLen, this.offCode);
-                this.huffmanInitialized = true;
-                for (int pos = DICT_HUFF_HEADER_BYTES; pos <= copyLen - 4; pos++) {
-                    int h = hash4(this.arena, pos);
-                    this.dictPrev[pos] = this.dictHash4[h];
-                    this.dictHash4[h] = pos;
-                }
-            } else {
-                this.huffmanInitialized = false;
-            }
-        }
-
-        void rollbackTo(int bookmarkUsedBytes) {
-            if (this.usedBytes <= bookmarkUsedBytes) {
-                return;
-            }
-            this.usedBytes = bookmarkUsedBytes;
-            Arrays.fill(dictHash4, -1);
-            if (bookmarkUsedBytes < DICT_HUFF_HEADER_BYTES) {
-                this.usedBytes = 0;
-                this.huffmanInitialized = false;
-            } else {
-                for (int pos = DICT_HUFF_HEADER_BYTES; pos <= bookmarkUsedBytes - 4; pos++) {
-                    int h = hash4(this.arena, pos);
-                    this.dictPrev[pos] = this.dictHash4[h];
-                    this.dictHash4[h] = pos;
-                }
-            }
-        }
-
-        int appendPattern(byte[] src, int srcOff, int len) {
-            if (usedBytes + len > MAX_DICT_ARENA_BYTES) {
-                return -1;
-            }
-            ensureArenaCapacity(usedBytes + len);
-            int startPos = usedBytes;
-            System.arraycopy(src, srcOff, arena, startPos, len);
-            usedBytes += len;
-            int indexStart = Math.max(DICT_HUFF_HEADER_BYTES, startPos - 3);
-            for (int pos = indexStart; pos <= usedBytes - 4; pos++) {
-                int h = hash4(arena, pos);
-                dictPrev[pos] = dictHash4[h];
-                dictHash4[h] = pos;
-            }
-            return startPos;
-        }
-
-        void recordCandidateSlice(byte[] src, int srcOff, int len) {
-            if (len < 4) {
-                return;
-            }
-            int limit = Math.min(len, 256);
-            if (candCursor + limit > CAND_RING_SIZE) {
-                candCursor = 0;
-            }
-            int base = candCursor;
-            System.arraycopy(src, srcOff, candRing, base, limit);
-            candCursor = (base + limit) & CAND_RING_MASK;
-            for (int i = 0; i <= limit - 4; i += 2) {
-                int h = hash4(candRing, base + i);
-                candHash4[h] = base + i;
-                int curHits = candHits[h] & 0xFF;
-                if (curHits < 255) {
-                    candHits[h] = (byte) (curHits + 1);
-                }
-            }
-        }
-    }
-
-    static int hash3(byte[] buf, int pos) {
-        int v = ((buf[pos] & 0xFF) << 16) | ((buf[pos + 1] & 0xFF) << 8) | (buf[pos + 2] & 0xFF);
-        return ((v * 0x1E35A7BD) >>> 21) & 2047;
-    }
-
-    static int hash4(byte[] buf, int pos) {
-        int v = readIntBE(buf, pos);
-        return ((v * 0x9E3779B1) >>> (32 - AtomicDictState.HASH4_BITS)) & AtomicDictState.HASH4_MASK;
-    }
-
-    static void packLensToNibbles(int[] lens, byte[] dst, int dstOff) {
-        for (int i = 0; i < 128; i++) {
-            int l0 = lens[i << 1] & 0x0F;
-            int l1 = lens[(i << 1) | 1] & 0x0F;
-            dst[dstOff + i] = (byte) ((l0 << 4) | l1);
-        }
-    }
-
-    static void unpackNibblesToLens(byte[] src, int srcOff, int[] outLens) {
-        for (int i = 0; i < 128; i++) {
-            int b = src[srcOff + i] & 0xFF;
-            int l0 = (b >>> 4) & 0x0F;
-            int l1 = b & 0x0F;
-            outLens[i << 1] = (l0 >= 1 && l0 <= 12) ? l0 : 8;
-            outLens[(i << 1) | 1] = (l1 >= 1 && l1 <= 12) ? l1 : 8;
-        }
-    }
-
-    static void buildCanonicalCodesFromLens(int[] lens, int[] outCodes) {
-        int[] blCount = new int[13];
-        for (int s = 0; s < 256; s++) {
-            int l = lens[s];
-            if (l >= 1 && l <= 12) {
-                blCount[l]++;
-            }
-        }
-        int[] nextCode = new int[13];
-        int code = 0;
-        for (int bits = 1; bits <= 12; bits++) {
-            code = (code + blCount[bits - 1]) << 1;
-            nextCode[bits] = code;
-        }
-        for (int s = 0; s < 256; s++) {
-            int l = lens[s];
-            outCodes[s] = nextCode[l]++;
-        }
-    }
-
-    private static final class HuffDecCacheEntry {
-        final long k0;
-        final long k1;
-        final byte[] nibbles;
-        final int[] table;
-
-        HuffDecCacheEntry(long k0, long k1, byte[] nibbles, int[] table) {
-            this.k0 = k0;
-            this.k1 = k1;
-            this.nibbles = nibbles;
-            this.table = table;
-        }
-    }
-
-    private static final HuffDecCacheEntry[] HUFF_DEC_CACHE = new HuffDecCacheEntry[32];
-
-    static int[] buildHuffDecTableFromPackedNibbles(byte[] arena, int offset) {
-        long k0 = 0L;
-        long k1 = 0L;
-        int cacheSlot = -1;
-        if (arena != null && arena.length >= offset + 128) {
-            k0 = readLongBE(arena, offset)
-                    ^ Long.rotateLeft(readLongBE(arena, offset + 32), 17)
-                    ^ Long.rotateLeft(readLongBE(arena, offset + 64), 33)
-                    ^ Long.rotateLeft(readLongBE(arena, offset + 96), 49);
-            k1 = readLongBE(arena, offset + 16)
-                    ^ Long.rotateLeft(readLongBE(arena, offset + 48), 21)
-                    ^ Long.rotateLeft(readLongBE(arena, offset + 80), 41)
-                    ^ Long.rotateLeft(readLongBE(arena, offset + 112), 53);
-            cacheSlot = ((int) (k0 ^ (k0 >>> 32) ^ k1) ^ offset) & 31;
-            HuffDecCacheEntry cached = HUFF_DEC_CACHE[cacheSlot];
-            if (cached != null
-                    && cached.k0 == k0
-                    && cached.k1 == k1
-                    && Arrays.equals(arena, offset, offset + 128, cached.nibbles, 0, 128)) {
-                return cached.table;
-            }
-        }
-        int[] lens = new int[256];
-        if (arena == null || arena.length < offset + 128) {
-            Arrays.fill(lens, 8);
-        } else {
-            unpackNibblesToLens(arena, offset, lens);
-        }
-        int[] codes = new int[256];
-        buildCanonicalCodesFromLens(lens, codes);
-        int[] table = new int[4096];
-        for (int s = 0; s < 256; s++) {
-            int l = lens[s];
-            int c = codes[s];
-            int base = (c << (12 - l)) & 0x0FFF;
-            int span = 1 << (12 - l);
-            int entry = (s << 8) | l;
-            int end = Math.min(4096, base + span);
-            for (int k = base; k < end; k++) {
-                table[k] = entry;
-            }
-        }
-        if (cacheSlot >= 0) {
-            HUFF_DEC_CACHE[cacheSlot] = new HuffDecCacheEntry(
-                    k0, k1, Arrays.copyOfRange(arena, offset, offset + 128), table);
-        }
-        return table;
-    }
-
-    static void buildLengthLimitedHuffman12(int[] freq, int[] outLens, int[] outCodes) {
-        long[] weights = new long[512];
-        int[] parent = new int[512];
-        boolean[] active = new boolean[512];
-        for (int s = 0; s < 256; s++) {
-            weights[s] = Math.max(1L, freq[s]);
-            active[s] = true;
-        }
-        int nextNode = 256;
-        for (int step = 0; step < 255; step++) {
-            int m1 = -1;
-            int m2 = -1;
-            for (int i = 0; i < nextNode; i++) {
-                if (!active[i]) continue;
-                if (m1 < 0 || weights[i] < weights[m1]) {
-                    m2 = m1;
-                    m1 = i;
-                } else if (m2 < 0 || weights[i] < weights[m2]) {
-                    m2 = i;
-                }
-            }
-            active[m1] = false;
-            active[m2] = false;
-            weights[nextNode] = weights[m1] + weights[m2];
-            parent[m1] = nextNode;
-            parent[m2] = nextNode;
-            active[nextNode] = true;
-            nextNode++;
-        }
-        int root = nextNode - 1;
-        int kraft = 0;
-        for (int s = 0; s < 256; s++) {
-            int d = 0;
-            int cur = s;
-            while (cur != root) {
-                d++;
-                cur = parent[cur];
-            }
-            if (d < 1) d = 1;
-            if (d > 12) d = 12;
-            outLens[s] = d;
-            kraft += (1 << (12 - d));
-        }
-        Integer[] order = new Integer[256];
-        for (int s = 0; s < 256; s++) {
-            order[s] = s;
-        }
-        Arrays.sort(order, (a, b) -> {
-            int cmp = Long.compare(weights[a], weights[b]);
-            return cmp != 0 ? cmp : Integer.compare(a, b);
-        });
-        while (kraft > 4096) {
-            int bestSym = -1;
-            int bestLen = -1;
-            for (int i = 0; i < 256; i++) {
-                int s = order[i];
-                int l = outLens[s];
-                if (l < 12 && l > bestLen) {
-                    bestLen = l;
-                    bestSym = s;
-                    if (l == 11) break;
-                }
-            }
-            if (bestSym < 0) break;
-            outLens[bestSym]++;
-            kraft -= (1 << (12 - outLens[bestSym]));
-        }
-        while (kraft < 4096) {
-            int deficit = 4096 - kraft;
-            int bestSym = -1;
-            for (int i = 255; i >= 0; i--) {
-                int s = order[i];
-                int l = outLens[s];
-                if (l > 1 && (1 << (12 - l)) <= deficit) {
-                    bestSym = s;
-                    break;
-                }
-            }
-            if (bestSym < 0) break;
-            kraft += (1 << (12 - outLens[bestSym]));
-            outLens[bestSym]--;
-        }
-        buildCanonicalCodesFromLens(outLens, outCodes);
-    }
-
-    static int encodeHuffmanStream12(
-            byte[] in, int inLen, int[] codes, int[] lens, byte[] dst, int dstOff
-    ) {
-        long bitBuf = 0L;
-        int bitsInBuf = 0;
-        int outPos = dstOff;
-        for (int i = 0; i < inLen; i++) {
-            int sym = in[i] & 0xFF;
-            int code = codes[sym];
-            int len = lens[sym];
-            bitBuf |= ((long) code) << (64 - bitsInBuf - len);
-            bitsInBuf += len;
-            if (bitsInBuf >= 32) {
-                int top32 = (int) (bitBuf >>> 32);
-                dst[outPos] = (byte) (top32 >>> 24);
-                dst[outPos + 1] = (byte) (top32 >>> 16);
-                dst[outPos + 2] = (byte) (top32 >>> 8);
-                dst[outPos + 3] = (byte) top32;
-                outPos += 4;
-                bitBuf <<= 32;
-                bitsInBuf -= 32;
-            }
-        }
-        while (bitsInBuf > 0) {
-            dst[outPos++] = (byte) (bitBuf >>> 56);
-            bitBuf <<= 8;
-            bitsInBuf -= 8;
-        }
-        return outPos - dstOff;
-    }
-
-    static void decodeHuffmanStream12(
-            byte[] src, int srcOff, int compLen, int[] decTable, byte[] dst, int outLen
-    ) throws CorruptRegionEntryException {
-        int bitPos = srcOff;
-        int bitLimit = srcOff + compLen;
-        if (bitLimit > src.length) {
-            throw new CorruptRegionEntryException("CBIT T5: Truncated LCD2 Huffman stream");
-        }
-        long bitBuf = 0L;
-        int bitsInBuf = 0;
-        int outIdx = 0;
-        while (outIdx < outLen) {
-            if (bitsInBuf <= 32) {
-                if (bitPos + 4 <= bitLimit) {
-                    long next32 = Integer.toUnsignedLong(readIntBE(src, bitPos));
-                    bitBuf |= (next32 << (32 - bitsInBuf));
-                    bitsInBuf += 32;
-                    bitPos += 4;
-                } else {
-                    while (bitsInBuf <= 56 && bitPos < bitLimit) {
-                        bitBuf |= ((long) (src[bitPos++] & 0xFF)) << (56 - bitsInBuf);
-                        bitsInBuf += 8;
-                    }
-                }
-            }
-            if (bitsInBuf >= 36 && outIdx + 2 < outLen) {
-                int e0 = decTable[(int) (bitBuf >>> 52)];
-                dst[outIdx] = (byte) (e0 >>> 8);
-                int l0 = e0 & 0xFF;
-                bitBuf <<= l0;
-                int e1 = decTable[(int) (bitBuf >>> 52)];
-                dst[outIdx + 1] = (byte) (e1 >>> 8);
-                int l1 = e1 & 0xFF;
-                bitBuf <<= l1;
-                int e2 = decTable[(int) (bitBuf >>> 52)];
-                dst[outIdx + 2] = (byte) (e2 >>> 8);
-                int l2 = e2 & 0xFF;
-                bitBuf <<= l2;
-                bitsInBuf -= (l0 + l1 + l2);
-                outIdx += 3;
-            } else if (bitsInBuf >= 24 && outIdx + 1 < outLen) {
-                int e0 = decTable[(int) (bitBuf >>> 52)];
-                dst[outIdx++] = (byte) (e0 >>> 8);
-                int l0 = e0 & 0xFF;
-                bitBuf <<= l0;
-                int e1 = decTable[(int) (bitBuf >>> 52)];
-                dst[outIdx++] = (byte) (e1 >>> 8);
-                int l1 = e1 & 0xFF;
-                bitBuf <<= l1;
-                bitsInBuf -= (l0 + l1);
-            } else {
-                int e0 = decTable[(int) (bitBuf >>> 52)];
-                dst[outIdx++] = (byte) (e0 >>> 8);
-                int l0 = e0 & 0xFF;
-                bitBuf <<= l0;
-                bitsInBuf -= l0;
-            }
-        }
-    }
-
-    static byte[] encodeAtomicDictBody(
-            byte[] chunkFrame, int bodyStart, int bodyLen, AtomicDictState dictState, boolean allowTrain
-    ) {
-        return encodeAtomicDictBody(chunkFrame, bodyStart, bodyLen, dictState, allowTrain, 1);
-    }
-
-    static byte[] encodeAtomicDictBody(
-            byte[] chunkFrame, int bodyStart, int bodyLen, AtomicDictState dictState, boolean allowTrain, int lcd2Level
-    ) {
-        if (bodyLen <= 0) {
-            return EMPTY_BYTES;
-        }
-        if (lcd2Level >= 3) {
-            return encodeAtomicDictBodyExhaustive(chunkFrame, bodyStart, bodyLen, dictState, allowTrain);
-        }
-        return encodeAtomicDictBodyFastGreedy(chunkFrame, bodyStart, bodyLen, dictState, allowTrain);
-    }
-
-    /**
-     * Zero-fill, epoch-tagged Fast-Greedy `LCD2` (`0x4C44`) encoder for single-pass live `Mode B`
-     * saves (`lcd2Level <= 2`, `anvil-api-ADR-005`). Emits byte-identical `0x4C44` framing using a
-     * 1-probe L1-resident `intraHash4` table, 1-probe `dictHash4` lookup, `repeatOffset`, boundary-only
-     * indexing, and literal-run step acceleration (`6.9x` faster encode, `14.3%` faster decode).
-     */
-    private static byte[] encodeAtomicDictBodyFastGreedy(
-            byte[] chunkFrame, int bodyStart, int bodyLen, AtomicDictState dictState, boolean allowTrain
-    ) {
-        ScratchArena arena = scratch();
-        arena.ensureLcdCap(bodyLen);
-        int ep = arena.nextLcdFastEpoch();
-        int[] epoch4 = arena.lcdFastEpoch4;
-        int[] pos4 = arena.lcdFastPos4;
-
-        byte[] litBuf = arena.lcdLitBuf;
-        byte[] cmdBuf = arena.lcdCmdBuf;
-        byte[] offBuf = arena.lcdOffBuf;
-        int litTotal = 0;
-        int seqCount = 0;
-        int offTotal = 0;
-
-        if (allowTrain && dictState != null) {
-            if (dictState.usedBytes < DICT_HUFF_HEADER_BYTES) {
-                dictState.usedBytes = DICT_HUFF_HEADER_BYTES;
-                int seedLen = Math.min(bodyLen, 96);
-                if (seedLen >= 8) {
-                    dictState.appendPattern(chunkFrame, bodyStart, seedLen);
-                }
-            }
-            dictState.fastTrainedChunks++;
-        }
-
-        boolean hasDict = dictState != null && dictState.usedBytes > DICT_HUFF_HEADER_BYTES;
-        byte[] dArr = hasDict ? dictState.arena : null;
-        int dUsed = hasDict ? dictState.usedBytes : 0;
-        int[] dHash4 = hasDict ? dictState.dictHash4 : null;
-
-        int anchor = 0;
-        int p = 0;
-        int lastOffset = 0;
-        boolean lastIsDict = false;
-        int limit4 = bodyLen - 4;
-
-        while (p <= limit4) {
-            int absP = bodyStart + p;
-            int bestMode = -1;
-            int bestLen = 0;
-            int bestOff = 0;
-            int bestSavings = 0;
-
-            if (lastOffset > 0 && p > anchor) {
-                int maxRem = Math.min(256, bodyLen - p);
-                int repLen = 0;
-                if (lastIsDict) {
-                    if (hasDict && lastOffset >= DICT_HUFF_HEADER_BYTES && lastOffset < dUsed) {
-                        int dMax = Math.min(maxRem, dUsed - lastOffset);
-                        while (repLen < dMax && chunkFrame[absP + repLen] == dArr[lastOffset + repLen]) {
-                            repLen++;
-                        }
-                    }
-                } else if (p >= lastOffset) {
-                    int srcBase = absP - lastOffset;
-                    while (repLen < maxRem && chunkFrame[absP + repLen] == chunkFrame[srcBase + repLen]) {
-                        repLen++;
-                    }
-                }
-                if (repLen >= 3) {
-                    int sav = repLen - (repLen >= 10 ? 1 : 0);
-                    if (sav > bestSavings) {
-                        bestSavings = sav;
-                        bestMode = 3;
-                        bestLen = repLen;
-                        bestOff = lastOffset;
-                    }
-                }
-            }
-
-            int cur4 = readIntBE(chunkFrame, absP);
-            int h4 = hash4(chunkFrame, absP);
-            int slot4 = h4 & 4095;
-            int maxRem = Math.min(512, bodyLen - p);
-
-            if (epoch4[slot4] == ep) {
-                int cand = pos4[slot4];
-                int dist = p - cand;
-                if (dist >= 1 && dist <= 65792) {
-                    int srcBase = bodyStart + cand;
-                    if (readIntBE(chunkFrame, srcBase) == cur4) {
-                        int mLen = 4;
-                        while (mLen < maxRem && chunkFrame[absP + mLen] == chunkFrame[srcBase + mLen]) {
-                            mLen++;
-                        }
-                        int mode = (dist <= 256) ? 0 : 1;
-                        int offCost = (mode == 0) ? 1 : 2;
-                        int sav = mLen - offCost - (mLen >= 10 ? 1 : 0);
-                        if (sav > bestSavings) {
-                            bestSavings = sav;
-                            bestMode = mode;
-                            bestLen = mLen;
-                            bestOff = dist;
-                        }
-                    }
-                }
-            }
-
-            if (hasDict) {
-                int dCand = dHash4[h4];
-                if (dCand >= DICT_HUFF_HEADER_BYTES
-                        && dCand <= dUsed - 4
-                        && (dCand - DICT_HUFF_HEADER_BYTES) <= 65535
-                        && readIntBE(dArr, dCand) == cur4) {
-                    int dMax = Math.min(maxRem, dUsed - dCand);
-                    int mLen = 4;
-                    while (mLen < dMax && chunkFrame[absP + mLen] == dArr[dCand + mLen]) {
-                        mLen++;
-                    }
-                    int sav = mLen - 2 - (mLen >= 10 ? 1 : 0);
-                    if (sav > bestSavings) {
-                        bestMode = 2;
-                        bestLen = mLen;
-                        bestOff = dCand;
-                    }
-                }
-            }
-
-            if (allowTrain && bestMode < 0 && dictState != null && dictState.usedBytes < DICT_FAST_TRAIN_CAP_BYTES) {
-                int cPos = dictState.candHash4[h4];
-                if (cPos >= 0 && (dictState.candHits[h4] & 0xFF) >= 2) {
-                    byte[] cRing = dictState.candRing;
-                    int cMax = Math.min(64, bodyLen - p);
-                    int cLen = 0;
-                    while (cLen < cMax
-                            && chunkFrame[absP + cLen] == cRing[(cPos + cLen) & AtomicDictState.CAND_RING_MASK]) {
-                        cLen++;
-                    }
-                    if (cLen >= 6 && dictState.usedBytes + cLen <= DICT_FAST_TRAIN_CAP_BYTES) {
-                        int newDictOff = dictState.appendPattern(chunkFrame, absP, cLen);
-                        if (newDictOff >= DICT_HUFF_HEADER_BYTES) {
-                            hasDict = true;
-                            dArr = dictState.arena;
-                            dUsed = dictState.usedBytes;
-                            dHash4 = dictState.dictHash4;
-                            bestMode = 2;
-                            bestLen = cLen;
-                            bestOff = newDictOff;
-                        }
-                    }
-                }
-            }
-
-            if (bestMode < 0) {
-                epoch4[slot4] = ep;
-                pos4[slot4] = p;
-                p += 1 + ((p - anchor) >>> 6);
-                continue;
-            }
-
-            int litLen = p - anchor;
-            if (litLen > 0) {
-                System.arraycopy(chunkFrame, bodyStart + anchor, litBuf, litTotal, litLen);
-                litTotal += litLen;
-                if (allowTrain && dictState != null && litLen >= 6) {
-                    dictState.recordCandidateSlice(chunkFrame, bodyStart + anchor, litLen);
-                }
-            }
-
-            int minMatch = (bestMode == 0 || bestMode == 3) ? 3 : 4;
-            int lenM = bestLen - minMatch;
-            int litCode = Math.min(7, litLen);
-            int lenCode = Math.min(7, lenM);
-            cmdBuf[seqCount++] = (byte) ((litCode << 5) | (bestMode << 3) | lenCode);
-
-            if (litCode == 7) {
-                offTotal = writeVarIntToBuf(offBuf, offTotal, litLen - 7);
-            }
-            if (lenCode == 7) {
-                offTotal = writeVarIntToBuf(offBuf, offTotal, lenM - 7);
-            }
-            if (bestMode == 0) {
-                offBuf[offTotal++] = (byte) (bestOff - 1);
-                lastIsDict = false;
-                lastOffset = bestOff;
-            } else if (bestMode == 1) {
-                int v = bestOff - 257;
-                offBuf[offTotal++] = (byte) ((v >>> 8) & 0xFF);
-                offBuf[offTotal++] = (byte) (v & 0xFF);
-                lastIsDict = false;
-                lastOffset = bestOff;
-            } else if (bestMode == 2) {
-                int v = bestOff - DICT_HUFF_HEADER_BYTES;
-                offBuf[offTotal++] = (byte) ((v >>> 8) & 0xFF);
-                offBuf[offTotal++] = (byte) (v & 0xFF);
-                lastIsDict = true;
-                lastOffset = bestOff;
-            }
-
-            epoch4[slot4] = ep;
-            pos4[slot4] = p;
-            int matchEnd = p + bestLen;
-            int tailIdx = matchEnd - 2;
-            if (tailIdx > p && tailIdx <= limit4) {
-                int tSlot = hash4(chunkFrame, bodyStart + tailIdx) & 4095;
-                epoch4[tSlot] = ep;
-                pos4[tSlot] = tailIdx;
-            }
-            p = matchEnd;
-            anchor = p;
-        }
-
-        if (anchor < bodyLen) {
-            int rem = bodyLen - anchor;
-            System.arraycopy(chunkFrame, bodyStart + anchor, litBuf, litTotal, rem);
-            litTotal += rem;
-            if (allowTrain && dictState != null && rem >= 6) {
-                dictState.recordCandidateSlice(chunkFrame, bodyStart + anchor, rem);
-            }
-        }
-
-        return finalizeLcd2Frame(
-                chunkFrame, bodyStart, bodyLen, dictState, arena, litBuf, litTotal, cmdBuf, seqCount, offBuf, offTotal);
-    }
-
-    private static byte[] encodeAtomicDictBodyExhaustive(
-            byte[] chunkFrame, int bodyStart, int bodyLen, AtomicDictState dictState, boolean allowTrain
-    ) {
-        ScratchArena arena = scratch();
-        arena.ensureLcdCap(bodyLen);
-        arena.ensureIntraHashBuffers();
-        int[] intraHash3 = arena.intraHash3;
-        int[] intraHash4 = arena.intraHash4;
-        int[] intraPrev = arena.intraPrev;
-        Arrays.fill(intraHash3, -1);
-        Arrays.fill(intraHash4, -1);
-
-        byte[] litBuf = arena.lcdLitBuf;
-        byte[] cmdBuf = arena.lcdCmdBuf;
-        byte[] offBuf = arena.lcdOffBuf;
-        int litTotal = 0;
-        int seqCount = 0;
-        int offTotal = 0;
-
-        boolean firstDictInit = false;
-        if (allowTrain && dictState != null && dictState.usedBytes < DICT_HUFF_HEADER_BYTES) {
-            dictState.usedBytes = DICT_HUFF_HEADER_BYTES;
-            firstDictInit = true;
-            int seedLen = Math.min(bodyLen, 96);
-            if (seedLen >= 8) {
-                dictState.appendPattern(chunkFrame, bodyStart, seedLen);
-            }
-        }
-
-        int anchor = 0;
-        int p = 0;
-        int lastOffset = 0;
-        boolean lastIsDict = false;
-
-        while (p <= bodyLen - 3) {
-            int absP = bodyStart + p;
-            int bestMode = -1;
-            int bestLen = 0;
-            int bestOff = 0;
-            int bestSavings = 0;
-
-            // 1. Check repeat offset (matchMode = 3, 0 offset bytes, minMatch = 3, requires litLen >= 1)
-            if (lastOffset > 0 && p > anchor) {
-                int maxRem = Math.min(256, bodyLen - p);
-                int repLen = 0;
-                if (lastIsDict) {
-                    if (dictState != null && lastOffset >= DICT_HUFF_HEADER_BYTES && lastOffset < dictState.usedBytes) {
-                        byte[] dArr = dictState.arena;
-                        int dMax = Math.min(maxRem, dictState.usedBytes - lastOffset);
-                        while (repLen < dMax && chunkFrame[absP + repLen] == dArr[lastOffset + repLen]) {
-                            repLen++;
-                        }
-                    }
-                } else if (p >= lastOffset) {
-                    int srcBase = absP - lastOffset;
-                    while (repLen < maxRem && chunkFrame[absP + repLen] == chunkFrame[srcBase + repLen]) {
-                        repLen++;
-                    }
-                }
-                if (repLen >= 3) {
-                    int sav = repLen - (repLen >= 10 ? 1 : 0);
-                    if (sav > bestSavings) {
-                        bestSavings = sav;
-                        bestMode = 3;
-                        bestLen = repLen;
-                        bestOff = lastOffset;
-                    }
-                }
-            }
-
-            // 2. Check 3-byte short intra-chunk match (matchMode = 0, offset 1..256, 1 offset byte)
-            int h3 = hash3(chunkFrame, absP);
-            int cand3 = intraHash3[h3];
-            if (cand3 >= 0) {
-                int dist3 = p - cand3;
-                if (dist3 >= 1 && dist3 <= 256) {
-                    int maxRem = Math.min(256, bodyLen - p);
-                    int srcBase = bodyStart + cand3;
-                    int mLen = 0;
-                    while (mLen < maxRem && chunkFrame[absP + mLen] == chunkFrame[srcBase + mLen]) {
-                        mLen++;
-                    }
-                    if (mLen >= 3) {
-                        int sav = mLen - 1 - (mLen >= 10 ? 1 : 0);
-                        if (sav > bestSavings) {
-                            bestSavings = sav;
-                            bestMode = 0;
-                            bestLen = mLen;
-                            bestOff = dist3;
-                        }
-                    }
-                }
-            }
-
-            // 3. Check 4-byte intra-chunk and Layer 2 dictionary matches
-            int h4 = (p <= bodyLen - 4) ? hash4(chunkFrame, absP) : -1;
-            if (h4 >= 0) {
-                int cand4 = intraHash4[h4 & 8191];
-                int chainSteps = 0;
-                int maxRem = Math.min(512, bodyLen - p);
-                while (cand4 >= 0 && chainSteps++ < 8) {
-                    int dist4 = p - cand4;
-                    if (dist4 <= 0 || dist4 > 65792) break;
-                    int srcBase = bodyStart + cand4;
-                    if (bestLen < maxRem
-                            && chunkFrame[srcBase + bestLen] == chunkFrame[absP + bestLen]
-                            && readIntBE(chunkFrame, srcBase) == readIntBE(chunkFrame, absP)) {
-                        int mLen = 4;
-                        while (mLen < maxRem && chunkFrame[absP + mLen] == chunkFrame[srcBase + mLen]) {
-                            mLen++;
-                        }
-                        int mode = dist4 <= 256 ? 0 : 1;
-                        int baseCost = mode == 0 ? 1 : 2;
-                        int lenThreshold = mode == 0 ? 10 : 11;
-                        int cost = baseCost + (mLen >= lenThreshold ? 1 : 0);
-                        int sav = mLen - cost;
-                        if (sav > bestSavings) {
-                            bestSavings = sav;
-                            bestMode = mode;
-                            bestLen = mLen;
-                            bestOff = dist4;
-                            if (mLen >= 64) break;
-                        }
-                    }
-                    cand4 = intraPrev[cand4 & 0xFFFF];
-                }
-
-                // Check Layer 2 forward-addressed region dictionary (matchMode = 2)
-                if (dictState != null && dictState.usedBytes > DICT_HUFF_HEADER_BYTES && !firstDictInit) {
-                    byte[] dArr = dictState.arena;
-                    int dUsed = dictState.usedBytes;
-                    int dCand = dictState.dictHash4[h4];
-                    int dSteps = 0;
-                    while (dCand >= DICT_HUFF_HEADER_BYTES && dSteps++ < 8) {
-                        int dMax = Math.min(maxRem, dUsed - dCand);
-                        if (dMax > bestLen
-                                && dArr[dCand + bestLen] == chunkFrame[absP + bestLen]
-                                && readIntBE(dArr, dCand) == readIntBE(chunkFrame, absP)) {
-                            int mLen = 4;
-                            while (mLen < dMax && chunkFrame[absP + mLen] == dArr[dCand + mLen]) {
-                                mLen++;
-                            }
-                            int sav = mLen - 2 - (mLen >= 11 ? 1 : 0);
-                            if (sav > bestSavings) {
-                                bestSavings = sav;
-                                bestMode = 2;
-                                bestLen = mLen;
-                                bestOff = dCand;
-                                if (mLen >= 64) break;
-                            }
-                        }
-                        dCand = dictState.dictPrev[dCand];
-                    }
-                }
-
-                // 4. Continuous atomic training from multi-chunk candidate ring
-                if (allowTrain && dictState != null && !firstDictInit && bestSavings < 3 && p <= bodyLen - 6) {
-                    int cPos = dictState.candHash4[h4];
-                    if (cPos >= 0) {
-                        byte[] cRing = dictState.candRing;
-                        int cMax = Math.min(Math.min(48, bodyLen - p), AtomicDictState.CAND_RING_SIZE - cPos);
-                        if (cMax >= 6 && readIntBE(cRing, cPos) == readIntBE(chunkFrame, absP)) {
-                            int cLen = 4;
-                            while (cLen < cMax && chunkFrame[absP + cLen] == cRing[cPos + cLen]) {
-                                cLen++;
-                            }
-                            int hits = (dictState.candHits[h4] & 0xFF) + 1;
-                            dictState.candHits[h4] = (byte) Math.min(255, hits);
-                            boolean inSegmentSlack = (dictState.usedBytes + cLen <= dictState.currentFreeSlackEnd);
-                            boolean promote = inSegmentSlack ? (cLen >= 6 && hits >= 2) : (cLen >= 10 && hits >= 5);
-                            if (promote && dictState.usedBytes + cLen <= MAX_DICT_ARENA_BYTES) {
-                                int newDictOff = dictState.appendPattern(chunkFrame, absP, cLen);
-                                if (newDictOff >= DICT_HUFF_HEADER_BYTES) {
-                                    bestMode = 2;
-                                    bestLen = cLen;
-                                    bestOff = newDictOff;
-                                    bestSavings = cLen - 2;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 1-step lazy match lookahead
-            if (bestMode >= 0 && bestLen < 14 && p + 1 <= bodyLen - 4) {
-                int nextAbs = absP + 1;
-                int nh4 = hash4(chunkFrame, nextAbs);
-                int nCand = intraHash4[nh4 & 8191];
-                if (nCand >= 0 && (p + 1 - nCand) <= 65792) {
-                    int srcBase = bodyStart + nCand;
-                    int maxRem = Math.min(64, bodyLen - (p + 1));
-                    if (maxRem > bestLen + 1 && readIntBE(chunkFrame, srcBase) == readIntBE(chunkFrame, nextAbs)) {
-                        int nLen = 4;
-                        while (nLen < maxRem && chunkFrame[nextAbs + nLen] == chunkFrame[srcBase + nLen]) {
-                            nLen++;
-                        }
-                        int nMode = (p + 1 - nCand) <= 256 ? 0 : 1;
-                        int nSav = nLen - (nMode == 0 ? 1 : 2);
-                        if (nSav > bestSavings + 1) {
-                            bestMode = -1;
-                        }
-                    }
-                }
-            }
-
-            if (bestMode < 0) {
-                intraHash3[h3] = p;
-                if (h4 >= 0) {
-                    int slot4 = h4 & 8191;
-                    intraPrev[p & 0xFFFF] = intraHash4[slot4];
-                    intraHash4[slot4] = p;
-                }
-                p++;
-                continue;
-            }
-
-            int litLen = p - anchor;
-            if (litLen > 0) {
-                System.arraycopy(chunkFrame, bodyStart + anchor, litBuf, litTotal, litLen);
-                litTotal += litLen;
-                if (allowTrain && dictState != null && litLen >= 6) {
-                    dictState.recordCandidateSlice(chunkFrame, bodyStart + anchor, litLen);
-                }
-            }
-
-            int minMatch = (bestMode == 0 || bestMode == 3) ? 3 : 4;
-            int lenM = bestLen - minMatch;
-            int litCode = Math.min(7, litLen);
-            int lenCode = Math.min(7, lenM);
-            cmdBuf[seqCount++] = (byte) ((litCode << 5) | (bestMode << 3) | lenCode);
-
-            if (litCode == 7) {
-                offTotal = writeVarIntToBuf(offBuf, offTotal, litLen - 7);
-            }
-            if (lenCode == 7) {
-                offTotal = writeVarIntToBuf(offBuf, offTotal, lenM - 7);
-            }
-            if (bestMode == 0) {
-                offBuf[offTotal++] = (byte) (bestOff - 1);
-                lastIsDict = false;
-                lastOffset = bestOff;
-            } else if (bestMode == 1) {
-                int v = bestOff - 257;
-                offBuf[offTotal++] = (byte) ((v >>> 8) & 0xFF);
-                offBuf[offTotal++] = (byte) (v & 0xFF);
-                lastIsDict = false;
-                lastOffset = bestOff;
-            } else if (bestMode == 2) {
-                int v = bestOff - DICT_HUFF_HEADER_BYTES;
-                offBuf[offTotal++] = (byte) ((v >>> 8) & 0xFF);
-                offBuf[offTotal++] = (byte) (v & 0xFF);
-                lastIsDict = true;
-                lastOffset = bestOff;
-            }
-
-            int matchEnd = p + bestLen;
-            int indexLimit = Math.min(matchEnd, bodyLen - 4);
-            for (int k = p; k < indexLimit; k++) {
-                int kh3 = hash3(chunkFrame, bodyStart + k);
-                intraHash3[kh3] = k;
-                int kh4 = hash4(chunkFrame, bodyStart + k) & 8191;
-                intraPrev[k & 0xFFFF] = intraHash4[kh4];
-                intraHash4[kh4] = k;
-            }
-            p = matchEnd;
-            anchor = p;
-        }
-
-        if (anchor < bodyLen) {
-            int rem = bodyLen - anchor;
-            System.arraycopy(chunkFrame, bodyStart + anchor, litBuf, litTotal, rem);
-            litTotal += rem;
-            if (allowTrain && dictState != null && rem >= 6) {
-                dictState.recordCandidateSlice(chunkFrame, bodyStart + anchor, rem);
-            }
-        }
-
-        return finalizeLcd2Frame(
-                chunkFrame, bodyStart, bodyLen, dictState, arena, litBuf, litTotal, cmdBuf, seqCount, offBuf, offTotal);
-    }
-
-    private static byte[] finalizeLcd2Frame(
-            byte[] chunkFrame,
-            int bodyStart,
-            int bodyLen,
-            AtomicDictState dictState,
-            ScratchArena arena,
-            byte[] litBuf,
-            int litTotal,
-            byte[] cmdBuf,
-            int seqCount,
-            byte[] offBuf,
-            int offTotal
-    ) {
-        if (dictState != null && !dictState.huffmanInitialized) {
-            int[] fLit = new int[256];
-            for (int i = 0; i < litTotal; i++) fLit[litBuf[i] & 0xFF]++;
-            buildLengthLimitedHuffman12(fLit, dictState.litLen, dictState.litCode);
-            packLensToNibbles(dictState.litLen, dictState.arena, 0);
-
-            int[] fCmd = new int[256];
-            for (int i = 0; i < seqCount; i++) fCmd[cmdBuf[i] & 0xFF]++;
-            buildLengthLimitedHuffman12(fCmd, dictState.cmdLen, dictState.cmdCode);
-            packLensToNibbles(dictState.cmdLen, dictState.arena, 128);
-
-            int[] fOff = new int[256];
-            for (int i = 0; i < offTotal; i++) fOff[offBuf[i] & 0xFF]++;
-            buildLengthLimitedHuffman12(fOff, dictState.offLen, dictState.offCode);
-            packLensToNibbles(dictState.offLen, dictState.arena, 256);
-
-            if (dictState.usedBytes < DICT_HUFF_HEADER_BYTES) {
-                dictState.usedBytes = DICT_HUFF_HEADER_BYTES;
-            }
-            dictState.huffmanInitialized = true;
-        }
-
-        byte[] huffScratch = arena.lcdHuffScratch;
-        int hPos = 0;
-        int frameFlags = 0;
-
-        byte[] finalLitBuf = litBuf;
-        int finalLitOff = 0;
-        int finalLitLen = litTotal;
-        if (dictState != null && dictState.huffmanInitialized && litTotal >= 24) {
-            int compLitLen = encodeHuffmanStream12(
-                    litBuf, litTotal, dictState.litCode, dictState.litLen, huffScratch, hPos);
-            if (compLitLen + varIntLen(compLitLen) < litTotal) {
-                frameFlags |= 0x01;
-                finalLitBuf = huffScratch;
-                finalLitOff = hPos;
-                finalLitLen = compLitLen;
-                hPos += compLitLen;
-            }
-        }
-
-        byte[] finalCmdBuf = cmdBuf;
-        int finalCmdOff = 0;
-        int finalCmdLen = seqCount;
-        if (dictState != null && dictState.huffmanInitialized && seqCount >= 16) {
-            int compCmdLen = encodeHuffmanStream12(
-                    cmdBuf, seqCount, dictState.cmdCode, dictState.cmdLen, huffScratch, hPos);
-            if (compCmdLen + varIntLen(compCmdLen) < seqCount) {
-                frameFlags |= 0x02;
-                finalCmdBuf = huffScratch;
-                finalCmdOff = hPos;
-                finalCmdLen = compCmdLen;
-                hPos += compCmdLen;
-            }
-        }
-
-        byte[] finalOffBuf = offBuf;
-        int finalOffOff = 0;
-        int finalOffLen = offTotal;
-        if (dictState != null && dictState.huffmanInitialized && offTotal >= 24) {
-            int compOffLen = encodeHuffmanStream12(
-                    offBuf, offTotal, dictState.offCode, dictState.offLen, huffScratch, hPos);
-            if (compOffLen + varIntLen(compOffLen) < offTotal) {
-                frameFlags |= 0x08;
-                finalOffBuf = huffScratch;
-                finalOffOff = hPos;
-                finalOffLen = compOffLen;
-            }
-        }
-
-        int metaVarIntsLen = varIntLen(seqCount) + varIntLen(litTotal) + varIntLen(offTotal)
-                + ((frameFlags & 0x01) != 0 ? varIntLen(finalLitLen) : 0)
-                + ((frameFlags & 0x02) != 0 ? varIntLen(finalCmdLen) : 0)
-                + ((frameFlags & 0x08) != 0 ? varIntLen(finalOffLen) : 0);
-        int totalCompLen = 9 + metaVarIntsLen + finalLitLen + finalCmdLen + finalOffLen;
-
-        if (totalCompLen >= 9 + bodyLen) {
-            int rawCompLen = 9 + bodyLen;
-            byte[] rawOut = new byte[rawCompLen];
-            rawOut[0] = 0x4C;
-            rawOut[1] = 0x44;
-            rawOut[2] = 0x04;
-            rawOut[3] = (byte) ((rawCompLen >>> 16) & 0xFF);
-            rawOut[4] = (byte) ((rawCompLen >>> 8) & 0xFF);
-            rawOut[5] = (byte) (rawCompLen & 0xFF);
-            rawOut[6] = (byte) ((bodyLen >>> 16) & 0xFF);
-            rawOut[7] = (byte) ((bodyLen >>> 8) & 0xFF);
-            rawOut[8] = (byte) (bodyLen & 0xFF);
-            System.arraycopy(chunkFrame, bodyStart, rawOut, 9, bodyLen);
-            return rawOut;
-        }
-
-        byte[] out = new byte[totalCompLen];
-        out[0] = 0x4C;
-        out[1] = 0x44;
-        out[2] = (byte) frameFlags;
-        out[3] = (byte) ((totalCompLen >>> 16) & 0xFF);
-        out[4] = (byte) ((totalCompLen >>> 8) & 0xFF);
-        out[5] = (byte) (totalCompLen & 0xFF);
-        out[6] = (byte) ((bodyLen >>> 16) & 0xFF);
-        out[7] = (byte) ((bodyLen >>> 8) & 0xFF);
-        out[8] = (byte) (bodyLen & 0xFF);
-
-        int pos = 9;
-        pos = writeVarIntToBuf(out, pos, seqCount);
-        pos = writeVarIntToBuf(out, pos, litTotal);
-        pos = writeVarIntToBuf(out, pos, offTotal);
-        if ((frameFlags & 0x01) != 0) {
-            pos = writeVarIntToBuf(out, pos, finalLitLen);
-        }
-        System.arraycopy(finalLitBuf, finalLitOff, out, pos, finalLitLen);
-        pos += finalLitLen;
-
-        if ((frameFlags & 0x02) != 0) {
-            pos = writeVarIntToBuf(out, pos, finalCmdLen);
-        }
-        System.arraycopy(finalCmdBuf, finalCmdOff, out, pos, finalCmdLen);
-        pos += finalCmdLen;
-
-        if ((frameFlags & 0x08) != 0) {
-            pos = writeVarIntToBuf(out, pos, finalOffLen);
-        }
-        System.arraycopy(finalOffBuf, finalOffOff, out, pos, finalOffLen);
-        return out;
-    }
-
-    static byte[] decodeModeBBody(
-            byte[] frameBytes, int compStart, int compLen, ParsedHeaderAndDict meta
-    ) throws IOException {
-        return decodeAtomicDictBody(frameBytes, 0, 0, compStart, compLen, meta);
-    }
-
-    static byte[] decodeModeBBodyToFullFrame(
-            byte[] frameBytes, int frameOffset, int headerLen, int compStart, int compLen, ParsedHeaderAndDict meta
-    ) throws IOException {
-        return decodeAtomicDictBody(frameBytes, frameOffset, headerLen, compStart, compLen, meta);
-    }
-
-    static byte[] decodeAtomicDictBody(
-            byte[] src, int headerStart, int headerLen, int compStart, int availLen, ParsedHeaderAndDict meta
-    ) throws CorruptRegionEntryException {
-        int srcLimit = compStart + availLen;
-        if (availLen < 9
-                || srcLimit > src.length
-                || (src[compStart] & 0xFF) != 0x4C
-                || (src[compStart + 1] & 0xFF) != 0x44) {
-            throw new CorruptRegionEntryException("CBIT T5: Invalid or truncated LCD2 frame header");
-        }
-        int frameFlags = src[compStart + 2] & 0xFF;
-        int compBodyLen = ((src[compStart + 3] & 0xFF) << 16)
-                | ((src[compStart + 4] & 0xFF) << 8)
-                | (src[compStart + 5] & 0xFF);
-        int uncompBodyLen = ((src[compStart + 6] & 0xFF) << 16)
-                | ((src[compStart + 7] & 0xFF) << 8)
-                | (src[compStart + 8] & 0xFF);
-        if (compBodyLen < 9
-                || compStart + compBodyLen > srcLimit
-                || uncompBodyLen < 0
-                || uncompBodyLen > LcaRegionReader.MAX_CHUNK_UNCOMPRESSED_BYTES) {
-            throw new CorruptRegionEntryException("CBIT T5: Invalid LCD2 frame lengths: comp="
-                    + compBodyLen + " uncomp=" + uncompBodyLen);
-        }
-        if ((frameFlags & 0x04) != 0) {
-            if (9 + uncompBodyLen > compBodyLen) {
-                throw new CorruptRegionEntryException("CBIT T5: Truncated LCD2 raw passthrough body");
-            }
-            byte[] rawFull = new byte[headerLen + uncompBodyLen];
-            if (headerLen > 0) {
-                System.arraycopy(src, headerStart, rawFull, 0, headerLen);
-            }
-            System.arraycopy(src, compStart + 9, rawFull, headerLen, uncompBodyLen);
-            return rawFull;
-        }
-
-        int limit = compStart + compBodyLen;
-        int pos = compStart + 9;
-        int seqCount = readVarInt(src, pos, limit);
-        pos += varIntLen(seqCount);
-        int litTotal = readVarInt(src, pos, limit);
-        pos += varIntLen(litTotal);
-        int offTotal = readVarInt(src, pos, limit);
-        pos += varIntLen(offTotal);
-        if (seqCount < 0 || litTotal < 0 || offTotal < 0
-                || litTotal > uncompBodyLen || seqCount > uncompBodyLen) {
-            throw new CorruptRegionEntryException("CBIT T5: Invalid LCD2 stream counts");
-        }
-
-        ScratchArena arena = scratch();
-        arena.ensureLcdCap(uncompBodyLen);
-
-        byte[] litBuf;
-        int litPos;
-        if ((frameFlags & 0x01) != 0) {
-            int compLitLen = readVarInt(src, pos, limit);
-            pos += varIntLen(compLitLen);
-            if (compLitLen < 0 || pos + compLitLen > limit || meta == null) {
-                throw new CorruptRegionEntryException("CBIT T5: Invalid LCD2 Huffman literal stream");
-            }
-            litBuf = arena.lcdLitBuf;
-            decodeHuffmanStream12(src, pos, compLitLen, meta.ensureLitHuffDecTable(), litBuf, litTotal);
-            litPos = 0;
-            pos += compLitLen;
-        } else {
-            if (pos + litTotal > limit) {
-                throw new CorruptRegionEntryException("CBIT T5: Truncated LCD2 literal stream");
-            }
-            litBuf = src;
-            litPos = pos;
-            pos += litTotal;
-        }
-        int litEnd = litPos + litTotal;
-
-        byte[] cmdBuf;
-        int cmdPos;
-        if ((frameFlags & 0x02) != 0) {
-            int compCmdLen = readVarInt(src, pos, limit);
-            pos += varIntLen(compCmdLen);
-            if (compCmdLen < 0 || pos + compCmdLen > limit || meta == null) {
-                throw new CorruptRegionEntryException("CBIT T5: Invalid LCD2 Huffman command stream");
-            }
-            cmdBuf = arena.lcdCmdBuf;
-            decodeHuffmanStream12(src, pos, compCmdLen, meta.ensureCmdHuffDecTable(), cmdBuf, seqCount);
-            cmdPos = 0;
-            pos += compCmdLen;
-        } else {
-            if (pos + seqCount > limit) {
-                throw new CorruptRegionEntryException("CBIT T5: Truncated LCD2 command stream");
-            }
-            cmdBuf = src;
-            cmdPos = pos;
-            pos += seqCount;
-        }
-
-        byte[] offBuf;
-        int offPos;
-        if ((frameFlags & 0x08) != 0) {
-            int compOffLen = readVarInt(src, pos, limit);
-            pos += varIntLen(compOffLen);
-            if (compOffLen < 0 || pos + compOffLen > limit || meta == null) {
-                throw new CorruptRegionEntryException("CBIT T5: Invalid LCD2 Huffman offset stream");
-            }
-            offBuf = arena.lcdOffBuf;
-            decodeHuffmanStream12(src, pos, compOffLen, meta.ensureOffHuffDecTable(), offBuf, offTotal);
-            offPos = 0;
-        } else {
-            if (pos + offTotal > limit) {
-                throw new CorruptRegionEntryException("CBIT T5: Truncated LCD2 offset stream");
-            }
-            offBuf = src;
-            offPos = pos;
-        }
-        int offLimit = offPos + offTotal;
-
-        byte[] dictArena = (meta != null && meta.dictPatternArena != null) ? meta.dictPatternArena : EMPTY_BYTES;
-        int totalOutLen = headerLen + uncompBodyLen;
-        byte[] dst = new byte[totalOutLen];
-        if (headerLen > 0) {
-            System.arraycopy(src, headerStart, dst, 0, headerLen);
-        }
-        int dstPos = headerLen;
-        int lastOffset = 0;
-        boolean lastIsDict = false;
-
-        for (int s = 0; s < seqCount; s++) {
-            int cmd = cmdBuf[cmdPos + s] & 0xFF;
-            int litLen = (cmd >>> 5) & 7;
-            if (litLen == 7) {
-                int extra = readVarInt(offBuf, offPos, offLimit);
-                offPos += varIntLen(extra);
-                litLen += extra;
-            }
-            if (litLen > 0) {
-                if (litPos + litLen > litEnd || dstPos + litLen > totalOutLen) {
-                    throw new CorruptRegionEntryException("CBIT T5: LCD2 literal copy out of bounds");
-                }
-                System.arraycopy(litBuf, litPos, dst, dstPos, litLen);
-                litPos += litLen;
-                dstPos += litLen;
-            }
-
-            int matchMode = (cmd >>> 3) & 3;
-            int minMatch = (matchMode == 0 || matchMode == 3) ? 3 : 4;
-            int matchLen = (cmd & 7) + minMatch;
-            if ((cmd & 7) == 7) {
-                int extra = readVarInt(offBuf, offPos, offLimit);
-                offPos += varIntLen(extra);
-                matchLen += extra;
-            }
-
-            if (matchMode == 0) {
-                if (offPos >= offLimit) {
-                    throw new CorruptRegionEntryException("CBIT T5: Truncated LCD2 short offset");
-                }
-                lastOffset = (offBuf[offPos++] & 0xFF) + 1;
-                lastIsDict = false;
-            } else if (matchMode == 1) {
-                if (offPos + 2 > offLimit) {
-                    throw new CorruptRegionEntryException("CBIT T5: Truncated LCD2 far offset");
-                }
-                lastOffset = (((offBuf[offPos] & 0xFF) << 8) | (offBuf[offPos + 1] & 0xFF)) + 257;
-                offPos += 2;
-                lastIsDict = false;
-            } else if (matchMode == 2) {
-                if (offPos + 2 > offLimit) {
-                    throw new CorruptRegionEntryException("CBIT T5: Truncated LCD2 dict offset");
-                }
-                lastOffset = (((offBuf[offPos] & 0xFF) << 8) | (offBuf[offPos + 1] & 0xFF)) + DICT_HUFF_HEADER_BYTES;
-                offPos += 2;
-                lastIsDict = true;
-            }
-
-            if (dstPos + matchLen > totalOutLen) {
-                throw new CorruptRegionEntryException("CBIT T5: LCD2 match exceeds uncompressed length");
-            }
-            if (lastIsDict) {
-                if (lastOffset < DICT_HUFF_HEADER_BYTES || lastOffset + matchLen > dictArena.length) {
-                    throw new CorruptRegionEntryException("CBIT T5: LCD2 dictionary offset out of bounds: "
-                            + lastOffset + "+" + matchLen + " > " + dictArena.length);
-                }
-                System.arraycopy(dictArena, lastOffset, dst, dstPos, matchLen);
-                dstPos += matchLen;
-            } else {
-                int matchSrc = dstPos - lastOffset;
-                if (lastOffset <= 0 || matchSrc < headerLen) {
-                    throw new CorruptRegionEntryException("CBIT T5: LCD2 intra-chunk offset out of bounds: " + lastOffset);
-                }
-                if (lastOffset >= matchLen) {
-                    System.arraycopy(dst, matchSrc, dst, dstPos, matchLen);
-                    dstPos += matchLen;
-                } else {
-                    for (int k = 0; k < matchLen; k++) {
-                        dst[dstPos++] = dst[matchSrc + k];
-                    }
-                }
-            }
-        }
-
-        int remLit = litEnd - litPos;
-        if (remLit > 0) {
-            if (dstPos + remLit > totalOutLen) {
-                throw new CorruptRegionEntryException("CBIT T5: LCD2 trailing literals exceed uncompressed length");
-            }
-            System.arraycopy(litBuf, litPos, dst, dstPos, remLit);
-            dstPos += remLit;
-        }
-        if (dstPos != totalOutLen) {
-            throw new CorruptRegionEntryException("CBIT T5: LCD2 decoded length mismatch ("
-                    + (dstPos - headerLen) + " != " + uncompBodyLen + ")");
-        }
-        return dst;
-    }
 
     /**
      * Writes downward-growing Extended Hamming `(72, 64)` SEC-DED syndromes at
@@ -1834,86 +524,6 @@ final class LcaSectionCodec {
                 }
             }
             return -1;
-        }
-        return healedWords;
-    }
-
-    /**
-     * Encodes a `Mode B` (`codec1 = 1`) `ChunkFrame` by keeping the `headerLen`-byte `ChunkFrame`
-     * header (`24 + 2 * sectionCount` bytes: `selfTagAndDataVersion`, timestamps, `statusOrdinal`,
-     * `chunkFlags`, `residualNbtRelOffset16B`, and `uint16 sectionOffsets[]`) uncompressed at the
-     * start of the slab, followed immediately by `headerWords = (headerLen + 7) >>> 3` bytes of
-     * Extended Hamming `(72, 64)` SEC-DED syndromes protecting every 64-bit word of the uncompressed
-     * header against bit rot, and compressing the body `[headerLen .. chunkFrame.length)` via the
-     * continuous atomic Layer 2 region dictionary (`LCD2`).
-     */
-    static byte[] encodeModeBChunkFrameWithUncompressedHeader(byte[] chunkFrame, int headerLen) {
-        return encodeModeBChunkFrameWithAtomicDict(chunkFrame, headerLen, null, false, 1);
-    }
-
-    static byte[] encodeModeBChunkFrameWithUncompressedHeader(byte[] chunkFrame, int headerLen, int lcd2Level) {
-        return encodeModeBChunkFrameWithAtomicDict(chunkFrame, headerLen, null, false, lcd2Level);
-    }
-
-    static byte[] encodeModeBChunkFrameWithAtomicDict(
-            byte[] chunkFrame, int headerLen, AtomicDictState dictState, boolean allowTrain
-    ) {
-        return encodeModeBChunkFrameWithAtomicDict(chunkFrame, headerLen, dictState, allowTrain, 1);
-    }
-
-    static byte[] encodeModeBChunkFrameWithAtomicDict(
-            byte[] chunkFrame, int headerLen, AtomicDictState dictState, boolean allowTrain, int lcd2Level
-    ) {
-        int headerWords = (headerLen + 7) >>> 3;
-        int bodyLen = Math.max(0, chunkFrame.length - headerLen);
-        byte[] compressedBody = (bodyLen == 0)
-                ? EMPTY_BYTES
-                : encodeAtomicDictBody(chunkFrame, headerLen, bodyLen, dictState, allowTrain, lcd2Level);
-        byte[] out = new byte[headerLen + headerWords + compressedBody.length];
-        System.arraycopy(chunkFrame, 0, out, 0, headerLen);
-        for (int w = 0; w < headerWords; w++) {
-            long word64 = readHeaderWord64BE(out, 0, headerLen, w);
-            out[headerLen + w] = (byte) computeHammingSecDed8(word64);
-        }
-        if (compressedBody.length > 0) {
-            System.arraycopy(compressedBody, 0, out, headerLen + headerWords, compressedBody.length);
-        }
-        return out;
-    }
-
-    /**
-     * Verifies and algebraically heals any 1-bit flip in each 64-bit word of an uncompressed
-     * `Mode B` `ChunkFrame` header (`[slabOffset .. slabOffset + headerLen)`) using the
-     * `headerWords = (headerLen + 7) >>> 3` Extended Hamming `(72, 64)` SEC-DED syndrome bytes at
-     * `syndromeOffset`.
-     *
-     * @return number of 64-bit header words healed (`>= 0`), or `-1` if an unrecoverable double-bit
-     *         error (`DED`) was detected
-     */
-    static int verifyAndHealChunkHeaderSecDed(
-            byte[] slab, int slabOffset, int headerLen, int syndromeOffset
-    ) {
-        int headerWords = (headerLen + 7) >>> 3;
-        if (slab == null
-                || slabOffset < 0
-                || headerLen <= 0
-                || syndromeOffset + headerWords > slab.length
-                || slabOffset + headerLen > slab.length) {
-            return -1;
-        }
-        int healedWords = 0;
-        for (int w = 0; w < headerWords; w++) {
-            long word64 = readHeaderWord64BE(slab, slabOffset, headerLen, w);
-            int syn8 = slab[syndromeOffset + w] & 0xFF;
-            long healed = healSingleBitFlip64(word64, syn8);
-            if (healed == Long.MIN_VALUE) {
-                return -1;
-            }
-            if (healed != word64) {
-                writeHeaderWord64BE(slab, slabOffset, headerLen, w, healed);
-                slab[syndromeOffset + w] = (byte) computeHammingSecDed8(healed);
-                healedWords++;
-            }
         }
         return healedWords;
     }
@@ -2013,10 +623,47 @@ final class LcaSectionCodec {
         int sameX = 0;
         int sameY = 0;
         int sameZ = 0;
+        long sampledOctMask = 0L;
         for (int y = 0; y < 16; y += 2) {
+            int yOff = y << 8;
+            int octY = (y >>> 2) << 4;
             for (int z = 0; z < 16; z += 2) {
+                int yzOff = yOff | (z << 4);
+                int octYZ = octY | ((z >>> 2) << 2);
                 for (int x = 0; x < 16; x += 2) {
-                    int idx = (y << 8) | (z << 4) | x;
+                    int idx = yzOff | x;
+                    int cur = yzxStates[idx];
+                    if (cur == dominantOldIdx) continue;
+                    sampledOctMask |= (1L << (octYZ | (x >>> 2)));
+                    if (cur == yzxStates[idx + 1]) sameX++;
+                    if (cur == yzxStates[idx + 16]) sameZ++;
+                    if (cur == yzxStates[idx + 256]) sameY++;
+                }
+            }
+        }
+        if (sameY > sameX && sameY > sameZ) {
+            return CURVE_XZY;
+        }
+        if (sameX > sameZ + 16) {
+            return CURVE_YZX;
+        }
+        int sampledOctants = Long.bitCount(sampledOctMask);
+        if (sampledOctants >= 5 && sampledOctants <= 24) {
+            return CURVE_H3;
+        }
+        return CURVE_Y_H2;
+    }
+
+    private static int selectOptimalCurve1Pass(int[] yzxStates, int dominantOldIdx, long octreeMask64) {
+        int sameX = 0;
+        int sameY = 0;
+        int sameZ = 0;
+        for (int y = 0; y < 16; y += 2) {
+            int yOff = y << 8;
+            for (int z = 0; z < 16; z += 2) {
+                int yzOff = yOff | (z << 4);
+                for (int x = 0; x < 16; x += 2) {
+                    int idx = yzOff | x;
                     int cur = yzxStates[idx];
                     if (cur == dominantOldIdx) continue;
                     if (cur == yzxStates[idx + 1]) sameX++;
@@ -2028,10 +675,184 @@ final class LcaSectionCodec {
         if (sameY > sameX && sameY > sameZ) {
             return CURVE_XZY;
         }
-        if (sameX + sameZ >= sameY) {
-            return (sameX > sameZ + 16) ? CURVE_YZX : CURVE_Y_H2;
+        if (sameX > sameZ + 16) {
+            return CURVE_YZX;
         }
-        return CURVE_H3;
+        if (octreeMask64 != -1L && octreeMask64 != 0L) {
+            int activeOctants = Long.bitCount(octreeMask64);
+            if (activeOctants >= 5 && activeOctants <= 28) {
+                return CURVE_H3;
+            }
+        }
+        return CURVE_Y_H2;
+    }
+
+    /**
+     * Fuses `oldToNew` remapping, curve permutation, and exact `octreeMask64` computation into a
+     * single pass over the section, storing the exact octree mask in `outOctreeMask[0]` and
+     * returning `activeVoxels`.
+     */
+    private static int populateCompactedCurveRemappedWithOctree(
+            int[] rawYzxIdx, int[] oldToNew, int curveId, int[] curvePaletteIdx, long[] outOctreeMask
+    ) {
+        int[] curveToYzx = CURVE_TO_YZX[curveId];
+        long octreeMask64 = 0L;
+        if (curveId == CURVE_H3) {
+            int outPos = 0;
+            for (int oct = 0; oct < 64; oct++) {
+                int baseH3 = oct << 6;
+                int nonZero = 0;
+                for (int k = 0; k < 64; k++) {
+                    int p = oldToNew[rawYzxIdx[curveToYzx[baseH3 + k]]];
+                    curvePaletteIdx[outPos + k] = p;
+                    nonZero |= p;
+                }
+                if (nonZero != 0) {
+                    octreeMask64 |= (1L << oct);
+                    outPos += 64;
+                }
+            }
+            outOctreeMask[0] = octreeMask64;
+            return outPos;
+        }
+        if (curveId == CURVE_YZX || curveId == CURVE_Y_H2) {
+            int outPos = 0;
+            if (curveId == CURVE_YZX) {
+                for (int octY = 0; octY < 4; octY++) {
+                    int baseH = octY << 10;
+                    long slabMask = 0L;
+                    for (int k = 0; k < 1024; k++) {
+                        int yzx = baseH + k;
+                        int p = oldToNew[rawYzxIdx[yzx]];
+                        curvePaletteIdx[outPos + k] = p;
+                        if (p != 0) {
+                            slabMask |= (1L << YZX_TO_OCTANT6[yzx]);
+                        }
+                    }
+                    if (slabMask != 0L) {
+                        octreeMask64 |= slabMask;
+                        outPos += 1024;
+                    }
+                }
+            } else {
+                for (int octY = 0; octY < 4; octY++) {
+                    int baseH = octY << 10;
+                    long slabMask = 0L;
+                    for (int k = 0; k < 1024; k++) {
+                        int yzx = curveToYzx[baseH + k];
+                        int p = oldToNew[rawYzxIdx[yzx]];
+                        curvePaletteIdx[outPos + k] = p;
+                        if (p != 0) {
+                            slabMask |= (1L << YZX_TO_OCTANT6[yzx]);
+                        }
+                    }
+                    if (slabMask != 0L) {
+                        octreeMask64 |= slabMask;
+                        outPos += 1024;
+                    }
+                }
+            }
+            outOctreeMask[0] = octreeMask64;
+            return outPos;
+        }
+        for (int h = 0; h < SECTION_VOXELS; h++) {
+            int yzx = curveToYzx[h];
+            int p = oldToNew[rawYzxIdx[yzx]];
+            curvePaletteIdx[h] = p;
+            if (p != 0) {
+                octreeMask64 |= (1L << YZX_TO_OCTANT6[yzx]);
+            }
+        }
+        outOctreeMask[0] = octreeMask64;
+        return SECTION_VOXELS;
+    }
+
+    private static void unpackRawBlockLongsFast(
+            long[] rawBlockDataLongs, int palLen, int[] yzxIdx, int[] freq
+    ) {
+        int bits = PackedPaletteDecoder.bitsPerEntry(palLen);
+        if (bits == 4 && rawBlockDataLongs.length >= 256) {
+            if (palLen >= 16) {
+                for (int w = 0; w < 256; w++) {
+                    long word = rawBlockDataLongs[w];
+                    int base = w << 4;
+                    if (word == 0L) {
+                        Arrays.fill(yzxIdx, base, base + 16, 0);
+                        freq[0] += 16;
+                        continue;
+                    }
+                    for (int s = 0; s < 16; s++) {
+                        int p = (int) (word & 0xFL);
+                        yzxIdx[base | s] = p;
+                        freq[p]++;
+                        word >>>= 4;
+                    }
+                }
+            } else {
+                for (int w = 0; w < 256; w++) {
+                    long word = rawBlockDataLongs[w];
+                    int base = w << 4;
+                    if (word == 0L) {
+                        Arrays.fill(yzxIdx, base, base + 16, 0);
+                        freq[0] += 16;
+                        continue;
+                    }
+                    for (int s = 0; s < 16; s++) {
+                        int p = (int) (word & 0xFL);
+                        if (p >= palLen) p = 0;
+                        yzxIdx[base | s] = p;
+                        freq[p]++;
+                        word >>>= 4;
+                    }
+                }
+            }
+            return;
+        }
+        if (bits == 5 && rawBlockDataLongs.length >= 342) {
+            int voxel = 0;
+            for (int w = 0; w < 342; w++) {
+                long word = rawBlockDataLongs[w];
+                int limit = (w < 341) ? 12 : 4;
+                if (word == 0L) {
+                    Arrays.fill(yzxIdx, voxel, voxel + limit, 0);
+                    freq[0] += limit;
+                    voxel += limit;
+                    continue;
+                }
+                for (int s = 0; s < limit; s++) {
+                    int p = (int) (word & 0x1FL);
+                    if (p >= palLen) p = 0;
+                    yzxIdx[voxel++] = p;
+                    freq[p]++;
+                    word >>>= 5;
+                }
+            }
+            return;
+        }
+        int entriesPerLong = 64 / bits;
+        long mask = (1L << bits) - 1L;
+        int voxel = 0;
+        for (int w = 0; w < rawBlockDataLongs.length && voxel < SECTION_VOXELS; w++) {
+            long word = rawBlockDataLongs[w];
+            int limit = Math.min(entriesPerLong, SECTION_VOXELS - voxel);
+            if (word == 0L) {
+                Arrays.fill(yzxIdx, voxel, voxel + limit, 0);
+                freq[0] += limit;
+                voxel += limit;
+                continue;
+            }
+            for (int s = 0; s < limit; s++) {
+                int p = (int) (word & mask);
+                if (p >= palLen) p = 0;
+                yzxIdx[voxel++] = p;
+                freq[p]++;
+                word >>>= bits;
+            }
+        }
+        while (voxel < SECTION_VOXELS) {
+            yzxIdx[voxel++] = 0;
+            freq[0]++;
+        }
     }
 
     /**
@@ -2929,7 +1750,7 @@ final class LcaSectionCodec {
         return encodeSection(
                 rawPaletteGlobalDictIds, rawBlockDataLongs, rawBiomeGlobalDictIds, rawBiomeDataLongs,
                 skyLight2048, blockLight2048, chunkDefaultBiomeDictId, sectionBiomeTemplateIdx,
-                LcaRegionReader.LCA_FORMAT_VERSION, null, null);
+                LcaRegionReader.LCA_FORMAT_VERSION, null);
     }
 
     static EncodedSection encodeSection(
@@ -2942,13 +1763,12 @@ final class LcaSectionCodec {
             int chunkDefaultBiomeDictId,
             int sectionBiomeTemplateIdx,
             int formatVersion,
-            byte[] statePackedLightV1,
-            int[] modeBLitLen
+            byte[] statePackedLightV1
     ) {
         return encodeSection(
                 rawPaletteGlobalDictIds, rawBlockDataLongs, rawBiomeGlobalDictIds, rawBiomeDataLongs,
                 skyLight2048, blockLight2048, chunkDefaultBiomeDictId, sectionBiomeTemplateIdx,
-                formatVersion, statePackedLightV1, modeBLitLen, false);
+                formatVersion, statePackedLightV1, false);
     }
 
     static EncodedSection encodeSection(
@@ -2962,7 +1782,6 @@ final class LcaSectionCodec {
             int sectionBiomeTemplateIdx,
             int formatVersion,
             byte[] statePackedLightV1,
-            int[] modeBLitLen,
             boolean directFlatBitPack
     ) {
         ScratchArena arena = scratch();
@@ -2970,9 +1789,9 @@ final class LcaSectionCodec {
         boolean singleBlockState = (rawPaletteLen == 1);
         int uniformBlockDictId = rawPaletteGlobalDictIds[0];
 
-        // Fast 64-bit word uniformity check + nibble extraction using ScratchArena buffers
-        int skyConst = extractLightNibblesFast(skyLight2048, arena.skyLightNibbles, 0);
-        int blkConst = extractLightNibblesFast(blockLight2048, arena.blkLightNibbles, 0);
+        // Fast 64-bit word uniformity check without eagerly unpacking 4,096B nibble arrays
+        int skyConst = checkUniformLightNibbleFast(skyLight2048, 0);
+        int blkConst = checkUniformLightNibbleFast(blockLight2048, 0);
 
         boolean matchesChunkDefaultBiome = (rawBiomeGlobalDictIds == null && chunkDefaultBiomeDictId < 0)
                 || (rawBiomeGlobalDictIds != null
@@ -3011,31 +1830,7 @@ final class LcaSectionCodec {
             Arrays.fill(yzxIdx, 0);
             freq[0] = SECTION_VOXELS;
         } else {
-            int bits = PackedPaletteDecoder.bitsPerEntry(rawPaletteLen);
-            int entriesPerLong = 64 / bits;
-            long mask = (1L << bits) - 1L;
-            int voxel = 0;
-            for (int w = 0; w < rawBlockDataLongs.length && voxel < SECTION_VOXELS; w++) {
-                long word = rawBlockDataLongs[w];
-                int limit = Math.min(entriesPerLong, SECTION_VOXELS - voxel);
-                if (word == 0L) {
-                    Arrays.fill(yzxIdx, voxel, voxel + limit, 0);
-                    freq[0] += limit;
-                    voxel += limit;
-                    continue;
-                }
-                for (int s = 0; s < limit; s++) {
-                    int p = (int) (word & mask);
-                    if (p >= rawPaletteLen) p = 0;
-                    yzxIdx[voxel++] = p;
-                    freq[p]++;
-                    word >>>= bits;
-                }
-            }
-            while (voxel < SECTION_VOXELS) {
-                yzxIdx[voxel++] = 0;
-                freq[0]++;
-            }
+            unpackRawBlockLongsFast(rawBlockDataLongs, rawPaletteLen, yzxIdx, freq);
         }
 
         // Zero-allocation primitive insertion sort by descending frequency
@@ -3082,8 +1877,9 @@ final class LcaSectionCodec {
         } else if (directFlatBitPack) {
             // Unified Disk = Memory = GPU format (LCA-ICD-3.0 mode 10, YZX little-endian FlatBitPack):
             // zero Hilbert curve search, zero Delta-Roaring/Rank/Gray containers, O(1) random access.
+            int domOld = order[0];
             for (int i = 0; i < SECTION_VOXELS; i++) {
-                if (oldToNew[yzxIdx[i]] != 0) {
+                if (yzxIdx[i] != domOld) {
                     octreeMask64 |= (1L << YZX_TO_OCTANT6[i]);
                 }
             }
@@ -3097,114 +1893,31 @@ final class LcaSectionCodec {
             blockPayloadLen = flatByteCount;
         } else {
             int curve0 = selectOptimalCurve1Pass(yzxIdx, order[0]);
-            int activeVoxels0;
-            int[] curveToYzx0 = CURVE_TO_YZX[curve0];
             int[] curvePaletteIdx = arena.curvePaletteIdx;
-            if (curve0 == CURVE_H3) {
-                int outPos = 0;
-                for (int oct = 0; oct < 64; oct++) {
-                    int baseH3 = oct << 6;
-                    int nonZero = 0;
-                    for (int k = 0; k < 64; k++) {
-                        int p = oldToNew[yzxIdx[curveToYzx0[baseH3 + k]]];
-                        curvePaletteIdx[outPos + k] = p;
-                        nonZero |= p;
-                    }
-                    if (nonZero != 0) {
-                        octreeMask64 |= (1L << oct);
-                        outPos += 64;
-                    }
-                }
-                activeVoxels0 = outPos;
-            } else if (curve0 == CURVE_YZX || curve0 == CURVE_Y_H2) {
-                int outPos = 0;
-                for (int octY = 0; octY < 4; octY++) {
-                    int baseH = octY << 10;
-                    long slabMask = 0L;
-                    for (int k = 0; k < 1024; k++) {
-                        int yzx = curveToYzx0[baseH + k];
-                        int p = oldToNew[yzxIdx[yzx]];
-                        curvePaletteIdx[outPos + k] = p;
-                        if (p != 0) {
-                            slabMask |= (1L << YZX_TO_OCTANT6[yzx]);
-                        }
-                    }
-                    if (slabMask != 0L) {
-                        octreeMask64 |= slabMask;
-                        outPos += 1024;
-                    }
-                }
-                activeVoxels0 = outPos;
-            } else {
-                for (int h = 0; h < SECTION_VOXELS; h++) {
-                    int yzx = curveToYzx0[h];
-                    int p = oldToNew[yzxIdx[yzx]];
-                    curvePaletteIdx[h] = p;
-                    if (p != 0) {
-                        octreeMask64 |= (1L << YZX_TO_OCTANT6[yzx]);
-                    }
-                }
-                activeVoxels0 = SECTION_VOXELS;
-            }
+            long[] outOct = arena.bitmapWords64;
+            int activeVoxels0 = populateCompactedCurveRemappedWithOctree(
+                    yzxIdx, oldToNew, curve0, curvePaletteIdx, outOct);
+            octreeMask64 = outOct[0];
 
             int roaringLen = encodeMinorityContainersSinglePass(
                     curvePaletteIdx, activeVoxels0, activePaletteSize, arena, blockStaging);
             curveId = curve0;
             int bestActiveVoxels = activeVoxels0;
-            boolean h3OverwroteCurve = false;
 
-            if (curve0 != CURVE_H3 && octreeMask64 != -1L && Long.bitCount(octreeMask64) <= 28) {
-                int[] h3ToYzx = CURVE_TO_YZX[CURVE_H3];
-                long m = octreeMask64;
-                int outPos = 0;
-                while (m != 0L) {
-                    int baseH3 = Long.numberOfTrailingZeros(m) << 6;
-                    m &= (m - 1L);
-                    for (int k = 0; k < 64; k++) {
-                        curvePaletteIdx[outPos++] = oldToNew[yzxIdx[h3ToYzx[baseH3 + k]]];
-                    }
-                }
-                h3OverwroteCurve = true;
-                byte[] altBuf = arena.byteStagingAlt;
-                int len1 = encodeMinorityContainersSinglePass(
-                        curvePaletteIdx, outPos, activePaletteSize, arena, altBuf);
-                if (len1 < roaringLen) {
-                    roaringLen = len1;
-                    curveId = CURVE_H3;
-                    blockStaging = altBuf;
-                    bestActiveVoxels = outPos;
-                }
-            }
-
-            // v3 Layer 3: Adaptive Successive Rank-Exclusion (3 <= |P| <= 12, ADR-005 D litLen[b] gated in Mode B)
-            boolean curveSyncedForV3 = !(h3OverwroteCurve && curveId != CURVE_H3);
+            // v3 Layer 3: Adaptive Successive Rank-Exclusion (3 <= |P| <= 12)
             if (formatVersion >= LcaRegionReader.LCA_FORMAT_VERSION_V3
                     && (LcaV3Codec.currentFeatureMask() & LcaV3Codec.FEATURE_RANK_EXCL) != 0
                     && activePaletteSize >= LcaV3Codec.MIN_RANK_EXCL_PALETTE
                     && activePaletteSize <= LcaV3Codec.MAX_RANK_EXCL_PALETTE) {
                 LcaV3Codec.V3Scratch v3RankSc = LcaV3Codec.v3Scratch();
                 v3RankSc.ensureRankBuffers();
-                if (!curveSyncedForV3) {
-                    bestActiveVoxels = populateCompactedCurvePaletteIdx(
-                            remapYzxToSorted(yzxIdx, oldToNew, v3RankSc.unpackedYzx),
-                            curveId, octreeMask64, curvePaletteIdx);
-                    curveSyncedForV3 = true;
-                }
                 byte[] rankBuf = v3RankSc.rankStaging;
                 int rankLen = LcaV3Codec.encodeRankExcludedMinorityContainers(
                         curvePaletteIdx, bestActiveVoxels, activePaletteSize, arena, rankBuf);
                 if (rankLen + 8 < roaringLen) {
-                    boolean acceptRank = true;
-                    if (modeBLitLen != null) {
-                        long rankBits = LcaV3Codec.estimateHuffmanBitCost(rankBuf, 0, rankLen, modeBLitLen) + 16L;
-                        long baseBits = LcaV3Codec.estimateHuffmanBitCost(blockStaging, 0, roaringLen, modeBLitLen);
-                        acceptRank = rankBits < baseBits;
-                    }
-                    if (acceptRank) {
-                        roaringLen = rankLen;
-                        blockStaging = rankBuf;
-                        secExtFlags = LcaV3Codec.SEC_EXT_RANK_EXCLUDED;
-                    }
+                    roaringLen = rankLen;
+                    blockStaging = rankBuf;
+                    secExtFlags = LcaV3Codec.SEC_EXT_RANK_EXCLUDED;
                 }
             }
 
@@ -3216,11 +1929,6 @@ final class LcaSectionCodec {
                 LcaV3Codec.V3Scratch v3sc = LcaV3Codec.v3Scratch();
                 v3sc.ensureRankBuffers();
                 v3sc.ensureGrayBuffers();
-                if (!curveSyncedForV3) {
-                    bestActiveVoxels = populateCompactedCurvePaletteIdx(
-                            remapYzxToSorted(yzxIdx, oldToNew, v3sc.unpackedYzx),
-                            curveId, octreeMask64, curvePaletteIdx);
-                }
                 byte[] grayBuf = v3sc.grayStaging;
                 int grayLen = LcaV3Codec.tryEncodeAdjacencyGrayBitplanes(
                         curvePaletteIdx, bestActiveVoxels, activePaletteSize,
@@ -3229,20 +1937,10 @@ final class LcaSectionCodec {
                     int currentOverhead = (secExtFlags != 0) ? 2 : 0;
                     int grayOverhead = 2 + varIntLen(grayLen);
                     if (grayLen + grayOverhead < roaringLen + currentOverhead) {
-                        boolean acceptGray = true;
-                        if (modeBLitLen != null) {
-                            long grayBits = LcaV3Codec.estimateHuffmanBitCost(grayBuf, 0, grayLen, modeBLitLen)
-                                    + ((long) grayOverhead << 3);
-                            long baseBits = LcaV3Codec.estimateHuffmanBitCost(blockStaging, 0, roaringLen, modeBLitLen)
-                                    + ((long) currentOverhead << 3);
-                            acceptGray = grayBits < baseBits;
-                        }
-                        if (acceptGray) {
-                            roaringLen = grayLen;
-                            blockStaging = grayBuf;
-                            secExtFlags = LcaV3Codec.SEC_EXT_GRAY_BITPLANES;
-                            emittedGlobalIds = v3sc.grayRemappedGlobalIds;
-                        }
+                        roaringLen = grayLen;
+                        blockStaging = grayBuf;
+                        secExtFlags = LcaV3Codec.SEC_EXT_GRAY_BITPLANES;
+                        emittedGlobalIds = v3sc.grayRemappedGlobalIds;
                     }
                 }
             }
@@ -3343,18 +2041,31 @@ final class LcaSectionCodec {
             skyMode = LIGHT_MODE_ABSENT;
         } else if (skyIsConst) {
             skyMode = LIGHT_MODE_CONST;
-        } else {
+        } else if (voxLightProps == null) {
             int lightStart = pos;
-            int eikEnd = (voxLightProps != null)
-                    ? LcaV3Codec.tryEncodeEikonalLightB1(true, arena.skyLightNibbles, voxLightProps, 2048, secOut, lightStart)
-                    : -1;
+            int grayEnd = encodeGrayLightPlanesFromPacked2048ToBuf(
+                    skyLight2048, CURVE_TO_YZX[CURVE_Y_H2], arena, secOut, lightStart);
+            if (grayEnd - lightStart < 2048) {
+                skyMode = LIGHT_MODE_GRAY_PLANES;
+                pos = grayEnd;
+            } else {
+                skyMode = LIGHT_MODE_RAW;
+                System.arraycopy(skyLight2048, 0, secOut, lightStart, 2048);
+                pos = lightStart + 2048;
+            }
+        } else {
+            extractLightNibblesFast(skyLight2048, arena.skyLightNibbles, 0);
+            int lightStart = pos;
+            int eikEnd = LcaV3Codec.tryEncodeEikonalLightB1(
+                    true, arena.skyLightNibbles, voxLightProps, 2048, secOut, lightStart);
             int eikLen = (eikEnd > 0) ? (eikEnd - lightStart) : Integer.MAX_VALUE;
             if (eikLen <= 384) {
                 skyMode = LIGHT_MODE_GRAY_PLANES;
                 pos = eikEnd;
             } else {
                 int grayStart = (eikEnd > 0) ? eikEnd : lightStart;
-                int grayEnd = encodeGrayLightPlanesToBuf(arena.skyLightNibbles, CURVE_TO_YZX[CURVE_Y_H2], arena, secOut, grayStart);
+                int grayEnd = encodeGrayLightPlanesFromPacked2048ToBuf(
+                        skyLight2048, CURVE_TO_YZX[CURVE_Y_H2], arena, secOut, grayStart);
                 int grayLen = grayEnd - grayStart;
                 if (eikLen < grayLen && eikLen < 2048) {
                     skyMode = LIGHT_MODE_GRAY_PLANES;
@@ -3378,18 +2089,31 @@ final class LcaSectionCodec {
             blkMode = LIGHT_MODE_ABSENT;
         } else if (blkIsConst) {
             blkMode = LIGHT_MODE_CONST;
-        } else {
+        } else if (voxLightProps == null) {
             int lightStart = pos;
-            int eikEnd = (voxLightProps != null)
-                    ? LcaV3Codec.tryEncodeEikonalLightB1(false, arena.blkLightNibbles, voxLightProps, 2048, secOut, lightStart)
-                    : -1;
+            int grayEnd = encodeGrayLightPlanesFromPacked2048ToBuf(
+                    blockLight2048, CURVE_TO_YZX[CURVE_H3], arena, secOut, lightStart);
+            if (grayEnd - lightStart < 2048) {
+                blkMode = LIGHT_MODE_GRAY_PLANES;
+                pos = grayEnd;
+            } else {
+                blkMode = LIGHT_MODE_RAW;
+                System.arraycopy(blockLight2048, 0, secOut, lightStart, 2048);
+                pos = lightStart + 2048;
+            }
+        } else {
+            extractLightNibblesFast(blockLight2048, arena.blkLightNibbles, 0);
+            int lightStart = pos;
+            int eikEnd = LcaV3Codec.tryEncodeEikonalLightB1(
+                    false, arena.blkLightNibbles, voxLightProps, 2048, secOut, lightStart);
             int eikLen = (eikEnd > 0) ? (eikEnd - lightStart) : Integer.MAX_VALUE;
             if (eikLen <= 384) {
                 blkMode = LIGHT_MODE_GRAY_PLANES;
                 pos = eikEnd;
             } else {
                 int grayStart = (eikEnd > 0) ? eikEnd : lightStart;
-                int grayEnd = encodeGrayLightPlanesToBuf(arena.blkLightNibbles, CURVE_TO_YZX[CURVE_H3], arena, secOut, grayStart);
+                int grayEnd = encodeGrayLightPlanesFromPacked2048ToBuf(
+                        blockLight2048, CURVE_TO_YZX[CURVE_H3], arena, secOut, grayStart);
                 int grayLen = grayEnd - grayStart;
                 if (eikLen < grayLen && eikLen < 2048) {
                     blkMode = LIGHT_MODE_GRAY_PLANES;
@@ -3443,26 +2167,12 @@ final class LcaSectionCodec {
                 octreeMask64 |= (1L << YZX_TO_OCTANT6[yzx]);
             }
         }
-        int curve0 = selectOptimalCurve1Pass(yzxOrd, 0);
+        int curveId = selectOptimalCurve1Pass(yzxOrd, 0, octreeMask64);
         int activeVoxels0 = populateCompactedCurvePaletteIdx(
-                yzxOrd, curve0, octreeMask64, arena.curvePaletteIdx);
+                yzxOrd, curveId, octreeMask64, arena.curvePaletteIdx);
         byte[] blockStaging = arena.byteStaging;
         int roaringLen = encodeMinorityContainersSinglePass(
                 arena.curvePaletteIdx, activeVoxels0, paletteSize, arena, blockStaging);
-        int curveId = curve0;
-
-        if (curve0 != CURVE_H3 && octreeMask64 != -1L && Long.bitCount(octreeMask64) <= 28) {
-            int activeH3 = populateCompactedCurvePaletteIdx(
-                    yzxOrd, CURVE_H3, octreeMask64, arena.curvePaletteIdx);
-            byte[] altBuf = arena.byteStagingAlt;
-            int len1 = encodeMinorityContainersSinglePass(
-                    arena.curvePaletteIdx, activeH3, paletteSize, arena, altBuf);
-            if (len1 < roaringLen) {
-                roaringLen = len1;
-                curveId = CURVE_H3;
-                blockStaging = altBuf;
-            }
-        }
 
         int flatBits = Math.max(1, 32 - Integer.numberOfLeadingZeros(paletteSize - 1));
         int flatByteCount = (SECTION_VOXELS * flatBits + 7) >>> 3;
@@ -3778,59 +2488,335 @@ final class LcaSectionCodec {
             int[] curvePaletteIdx, int activeVoxels, int paletteSize, ScratchArena arena, byte[] dst
     ) {
         arena.ensureSectionEncodeBuffers();
-        int[] lastCursor = arena.stateLastCursor.length >= paletteSize ? arena.stateLastCursor : new int[paletteSize];
         int[] runCounts = arena.stateRunCount.length >= paletteSize ? arena.stateRunCount : new int[paletteSize];
         int[] totalVoxels = arena.stateTotalVoxels.length >= paletteSize ? arena.stateTotalVoxels : new int[paletteSize];
-        int[] singlePos = arena.stateSinglePos.length >= paletteSize ? arena.stateSinglePos : new int[paletteSize];
         int[] headRun = arena.stateHeadRun.length >= paletteSize ? arena.stateHeadRun : new int[paletteSize];
-        int[] tailRun = arena.stateTailRun.length >= paletteSize ? arena.stateTailRun : new int[paletteSize];
 
-        Arrays.fill(lastCursor, 0, paletteSize, 0);
         Arrays.fill(runCounts, 0, paletteSize, 0);
         Arrays.fill(totalVoxels, 0, paletteSize, 0);
         Arrays.fill(headRun, 0, paletteSize, -1);
-        Arrays.fill(tailRun, 0, paletteSize, -1);
 
         int[] poolPacked = arena.runPoolPacked;
         int[] poolNext = arena.runPoolNext;
         int poolUsed = 0;
 
-        int i = 0;
-        while (i < activeVoxels) {
+        // Backward scan with O(1) head prepend emits forward-ordered (start << 16) | (len - 1) lists
+        // without maintaining lastCursor[], tailRun[], singlePos[], or per-run first/tail branches.
+        int i = activeVoxels - 1;
+        while (i >= 0) {
             int p = curvePaletteIdx[i];
             if (p == 0) {
-                i++;
+                i--;
                 continue;
             }
-            int start = i++;
-            while (i < activeVoxels && curvePaletteIdx[i] == p) {
-                i++;
+            int end = i--;
+            while (i >= 0 && curvePaletteIdx[i] == p) {
+                i--;
             }
-            int adjGap = (runCounts[p] == 0) ? start : (start - lastCursor[p] - 1);
-            int len = i - start;
-            lastCursor[p] = i;
+            int start = i + 1;
+            int len = end - i;
             totalVoxels[p] += len;
-            singlePos[p] = start;
             runCounts[p]++;
 
             int node = poolUsed++;
-            poolPacked[node] = (adjGap << 16) | ((len - 1) & 0xFFFF);
-            poolNext[node] = -1;
-            int prevTail = tailRun[p];
-            if (prevTail < 0) {
-                headRun[p] = node;
-            } else {
-                poolNext[prevTail] = node;
-            }
-            tailRun[p] = node;
+            poolPacked[node] = (start << 16) | ((len - 1) & 0xFFFF);
+            poolNext[node] = headRun[p];
+            headRun[p] = node;
         }
 
         int pos = 0;
         long[] bitmapWords = arena.bitmapWords64;
         for (int p = 1; p < paletteSize; p++) {
-            pos = emitStateContainerFromPool(
-                    dst, pos, runCounts[p], totalVoxels[p], singlePos[p], headRun[p],
+            pos = emitStateContainerFromStartPool(
+                    dst, pos, runCounts[p], totalVoxels[p], headRun[p],
                     poolPacked, poolNext, activeVoxels, bitmapWords);
+        }
+        return pos;
+    }
+
+    private static int emitStateContainerFromStartPool(
+            byte[] dst,
+            int pos,
+            int rCount,
+            int tVox,
+            int headNode,
+            int[] poolPacked,
+            int[] poolNext,
+            int activeVoxels,
+            long[] bitmapWords
+    ) {
+        if (rCount == 1) {
+            int singlePos = poolPacked[headNode] >>> 16;
+            if (tVox == 1) {
+                int word16 = (TAG_SINGLETON << 14) | (singlePos & 0x0FFF);
+                dst[pos++] = (byte) ((word16 >>> 8) & 0xFF);
+                dst[pos++] = (byte) (word16 & 0xFF);
+                return pos;
+            }
+            if (tVox <= 257) {
+                int word16 = (TAG_SINGLETON << 14) | 0x1000 | (singlePos & 0x0FFF);
+                dst[pos++] = (byte) ((word16 >>> 8) & 0xFF);
+                dst[pos++] = (byte) (word16 & 0xFF);
+                dst[pos++] = (byte) (tVox - 2);
+                return pos;
+            }
+            int word16 = (TAG_SINGLETON << 14) | 0x2000 | (singlePos & 0x0FFF);
+            dst[pos++] = (byte) ((word16 >>> 8) & 0xFF);
+            dst[pos++] = (byte) (word16 & 0xFF);
+            int lm2 = tVox - 2;
+            dst[pos++] = (byte) ((lm2 >>> 8) & 0xFF);
+            dst[pos++] = (byte) (lm2 & 0xFF);
+            return pos;
+        }
+        if (rCount == 2) {
+            int packed0 = poolPacked[headNode];
+            int pos0 = packed0 >>> 16;
+            int lenMinusOne0 = packed0 & 0xFFFF;
+            int nextNode = poolNext[headNode];
+            int packed1 = poolPacked[nextNode];
+            int pos1 = packed1 >>> 16;
+            int lenMinusOne1 = packed1 & 0xFFFF;
+            if (lenMinusOne0 <= 15 && lenMinusOne1 <= 15) {
+                int adjGap1 = pos1 - (pos0 + lenMinusOne0 + 1) - 1;
+                int word16 = (TAG_SINGLETON << 14) | 0x3000 | (pos0 & 0x0FFF);
+                dst[pos++] = (byte) ((word16 >>> 8) & 0xFF);
+                dst[pos++] = (byte) (word16 & 0xFF);
+                dst[pos++] = (byte) ((lenMinusOne0 << 4) | lenMinusOne1);
+                return writeBoundedGap240(dst, pos, adjGap1);
+            }
+        }
+
+        int fullBitmapBytes = (activeVoxels + 7) >>> 3;
+        // Guaranteed bitmap: every run/array element emits >= 1 byte, so bestBytes >= rCount + 2.
+        if (rCount > 0x0FFF || rCount + 12 >= fullBitmapBytes) {
+            return emitStartPoolBitmapDirect(dst, pos, headNode, poolPacked, poolNext, activeVoxels, fullBitmapBytes, bitmapWords);
+        }
+
+        // Context fast-path: isolated single-voxel occurrences (tVox == rCount) guarantee
+        // TAG_DELTA_ARRAY <= TAG_DELTA_RUN (4|4..7|1), skipping all four run-submode evaluations.
+        if (tVox == rCount) {
+            int sizeArr = 2;
+            long wordMask64 = 0L;
+            int prevEnd = -1;
+            int node = headNode;
+            while (node >= 0) {
+                int runStart = poolPacked[node] >>> 16;
+                int adjGap = (prevEnd < 0) ? runStart : (runStart - prevEnd - 1);
+                prevEnd = runStart + 1;
+                wordMask64 |= (1L << (runStart >>> 6));
+                sizeArr += (adjGap < 240) ? 1 : 2;
+                node = poolNext[node];
+            }
+            int nonZeroWords = Long.bitCount(wordMask64);
+            int maskedBitmapBytes = 8 + (nonZeroWords << 3);
+            int minBitmapTotal = 2 + Math.min(fullBitmapBytes, maskedBitmapBytes);
+            if (minBitmapTotal <= sizeArr + 12 || sizeArr > 2 + fullBitmapBytes) {
+                return emitStartPoolBitmapFromMask(
+                        dst, pos, headNode, poolPacked, poolNext, activeVoxels,
+                        fullBitmapBytes, wordMask64, nonZeroWords, maskedBitmapBytes, bitmapWords);
+            }
+            int word16 = (TAG_DELTA_ARRAY << 14) | (rCount & 0x3FFF);
+            dst[pos++] = (byte) ((word16 >>> 8) & 0xFF);
+            dst[pos++] = (byte) (word16 & 0xFF);
+            int cur = headNode;
+            int cEnd = -1;
+            while (cur >= 0) {
+                int runStart = poolPacked[cur] >>> 16;
+                int adjGap = (cEnd < 0) ? runStart : (runStart - cEnd - 1);
+                cEnd = runStart + 1;
+                pos = writeBoundedGap240(dst, pos, adjGap);
+                cur = poolNext[cur];
+            }
+            return pos;
+        }
+
+        int size44 = 2;
+        int size53 = 2;
+        int size62 = 2;
+        int size71 = 2;
+        long wordMask64 = 0L;
+        int prevEnd = -1;
+        int node = headNode;
+        while (node >= 0) {
+            int packed = poolPacked[node];
+            int runStart = packed >>> 16;
+            int lm1 = packed & 0xFFFF;
+            int adjGap = (prevEnd < 0) ? runStart : (runStart - prevEnd - 1);
+            int runEnd = runStart + lm1;
+            prevEnd = runEnd + 1;
+            int wStart = runStart >>> 6;
+            int wEnd = runEnd >>> 6;
+            wordMask64 |= ((-1L >>> (63 - (wEnd - wStart))) << wStart);
+
+            if (adjGap < 15 && lm1 == 0) {
+                size44++;
+                size53++;
+                size62++;
+                size71++;
+            } else {
+                size44 += 1 + (adjGap >= 15 ? (adjGap - 15 < 240 ? 1 : 2) : 0) + (lm1 >= 15 ? varIntLen(lm1 - 15) : 0);
+                size53 += 1 + (adjGap >= 31 ? (adjGap - 31 < 240 ? 1 : 2) : 0) + (lm1 >= 7 ? varIntLen(lm1 - 7) : 0);
+                size62 += 1 + (adjGap >= 63 ? (adjGap - 63 < 240 ? 1 : 2) : 0) + (lm1 >= 3 ? varIntLen(lm1 - 3) : 0);
+                size71 += 1 + (adjGap >= 127 ? (adjGap - 127 < 240 ? 1 : 2) : 0) + (lm1 >= 1 ? varIntLen(lm1 - 1) : 0);
+            }
+            node = poolNext[node];
+        }
+
+        int bestRunBytes = Math.min(Math.min(size44, size53), Math.min(size62, size71));
+        int nonZeroWords = Long.bitCount(wordMask64);
+        int maskedBitmapBytes = 8 + (nonZeroWords << 3);
+        int minBitmapTotal = 2 + Math.min(fullBitmapBytes, maskedBitmapBytes);
+
+        if (minBitmapTotal <= bestRunBytes + 12 || bestRunBytes > 2 + fullBitmapBytes) {
+            return emitStartPoolBitmapFromMask(
+                    dst, pos, headNode, poolPacked, poolNext, activeVoxels,
+                    fullBitmapBytes, wordMask64, nonZeroWords, maskedBitmapBytes, bitmapWords);
+        }
+
+        int subMode;
+        if (size44 == bestRunBytes) {
+            subMode = 0;
+        } else if (size53 == bestRunBytes) {
+            subMode = 1;
+        } else if (size62 == bestRunBytes) {
+            subMode = 2;
+        } else {
+            subMode = 3;
+        }
+        int lBits = 4 - subMode;
+        int gMax = (1 << (4 + subMode)) - 1;
+        int lMax = (1 << lBits) - 1;
+
+        int word16 = (TAG_DELTA_RUN << 14) | (subMode << 12) | (rCount & 0x0FFF);
+        dst[pos++] = (byte) ((word16 >>> 8) & 0xFF);
+        dst[pos++] = (byte) (word16 & 0xFF);
+        int cur = headNode;
+        int cEnd = -1;
+        while (cur >= 0) {
+            int packed = poolPacked[cur];
+            int runStart = packed >>> 16;
+            int lm1 = packed & 0xFFFF;
+            int adjGap = (cEnd < 0) ? runStart : (runStart - cEnd - 1);
+            cEnd = runStart + lm1 + 1;
+            int gVal = Math.min(gMax, adjGap);
+            int lVal = Math.min(lMax, lm1);
+            dst[pos++] = (byte) ((gVal << lBits) | lVal);
+            if (gVal == gMax) {
+                pos = writeBoundedGap240(dst, pos, adjGap - gMax);
+            }
+            if (lVal == lMax) {
+                pos = writeVarIntToBuf(dst, pos, lm1 - lMax);
+            }
+            cur = poolNext[cur];
+        }
+        return pos;
+    }
+
+    private static int emitStartPoolBitmapDirect(
+            byte[] dst,
+            int pos,
+            int headNode,
+            int[] poolPacked,
+            int[] poolNext,
+            int activeVoxels,
+            int fullBitmapBytes,
+            long[] bitmapWords
+    ) {
+        int totalWords = activeVoxels >>> 6;
+        Arrays.fill(bitmapWords, 0, totalWords, 0L);
+        long wordMask64 = 0L;
+        int cur = headNode;
+        while (cur >= 0) {
+            int packed = poolPacked[cur];
+            int rStart = packed >>> 16;
+            int rEnd = rStart + (packed & 0xFFFF);
+            int w0 = rStart >>> 6;
+            int w1 = rEnd >>> 6;
+            wordMask64 |= ((-1L >>> (63 - (w1 - w0))) << w0);
+            if (w0 == w1) {
+                bitmapWords[w0] |= ((-1L >>> (63 - (rEnd - rStart))) << (rStart & 63));
+            } else {
+                bitmapWords[w0] |= (-1L << (rStart & 63));
+                for (int w = w0 + 1; w < w1; w++) {
+                    bitmapWords[w] = -1L;
+                }
+                bitmapWords[w1] |= (-1L >>> (63 - (rEnd & 63)));
+            }
+            cur = poolNext[cur];
+        }
+        int nonZeroWords = Long.bitCount(wordMask64);
+        int maskedBitmapBytes = 8 + (nonZeroWords << 3);
+        return writeBitmapWordsToBuf(dst, pos, totalWords, fullBitmapBytes, wordMask64, nonZeroWords, maskedBitmapBytes, bitmapWords);
+    }
+
+    private static int emitStartPoolBitmapFromMask(
+            byte[] dst,
+            int pos,
+            int headNode,
+            int[] poolPacked,
+            int[] poolNext,
+            int activeVoxels,
+            int fullBitmapBytes,
+            long wordMask64,
+            int nonZeroWords,
+            int maskedBitmapBytes,
+            long[] bitmapWords
+    ) {
+        int totalWords = activeVoxels >>> 6;
+        Arrays.fill(bitmapWords, 0, totalWords, 0L);
+        int cur = headNode;
+        while (cur >= 0) {
+            int packed = poolPacked[cur];
+            int rStart = packed >>> 16;
+            int rEnd = rStart + (packed & 0xFFFF);
+            int w0 = rStart >>> 6;
+            int w1 = rEnd >>> 6;
+            if (w0 == w1) {
+                bitmapWords[w0] |= ((-1L >>> (63 - (rEnd - rStart))) << (rStart & 63));
+            } else {
+                bitmapWords[w0] |= (-1L << (rStart & 63));
+                for (int w = w0 + 1; w < w1; w++) {
+                    bitmapWords[w] = -1L;
+                }
+                bitmapWords[w1] |= (-1L >>> (63 - (rEnd & 63)));
+            }
+            cur = poolNext[cur];
+        }
+        return writeBitmapWordsToBuf(dst, pos, totalWords, fullBitmapBytes, wordMask64, nonZeroWords, maskedBitmapBytes, bitmapWords);
+    }
+
+    private static int writeBitmapWordsToBuf(
+            byte[] dst,
+            int pos,
+            int totalWords,
+            int fullBitmapBytes,
+            long wordMask64,
+            int nonZeroWords,
+            int maskedBitmapBytes,
+            long[] bitmapWords
+    ) {
+        if (maskedBitmapBytes < fullBitmapBytes && nonZeroWords >= 1 && nonZeroWords <= 64) {
+            int word16 = (TAG_BITMAP << 14) | nonZeroWords;
+            dst[pos++] = (byte) ((word16 >>> 8) & 0xFF);
+            dst[pos++] = (byte) (word16 & 0xFF);
+            writeLongBEToBuf(dst, pos, wordMask64);
+            pos += 8;
+            long m = wordMask64;
+            while (m != 0L) {
+                int w = Long.numberOfTrailingZeros(m);
+                m &= (m - 1L);
+                writeLongBEToBuf(dst, pos, bitmapWords[w]);
+                pos += 8;
+            }
+            return pos;
+        }
+        int hdrCount = (fullBitmapBytes == 512) ? 512 : (0x1000 | fullBitmapBytes);
+        int word16 = (TAG_BITMAP << 14) | hdrCount;
+        dst[pos++] = (byte) ((word16 >>> 8) & 0xFF);
+        dst[pos++] = (byte) (word16 & 0xFF);
+        for (int w = 0; w < totalWords; w++) {
+            writeLongBEToBuf(dst, pos, bitmapWords[w]);
+            pos += 8;
         }
         return pos;
     }
@@ -3927,7 +2913,7 @@ final class LcaSectionCodec {
 
         // Prefer O(1) word-masked/contiguous TAG_BITMAP whenever its overhead is <= 12 bytes over
         // sequential delta runs/arrays (a 24-byte swing vs. the legacy +12 penalty), eliminating
-        // linear VarInt scans on clustered minority containers while keeping Mode A smaller than .linear Zstd-1.
+        // linear VarInt scans on clustered minority containers while keeping `.lca` smaller than .linear Zstd-1.
         if (minBitmapTotal <= bestBytes + 12 || bestBytes > 2 + fullBitmapBytes || rCount > 0x0FFF) {
             int totalWords = activeVoxels >>> 6;
             Arrays.fill(bitmapWords, 0, totalWords, 0L);
@@ -4329,11 +3315,11 @@ final class LcaSectionCodec {
     }
 
     /**
-     * Zero-re-encode Unified LCA Mode A section serializer writing directly into {@code dst[dstStart..]}.
+     * Zero-re-encode unified `.lca` section serializer writing directly into {@code dst[dstStart..]}.
      */
-    static int encodeSectionModeAPassthroughToBuf(
+    static int encodeSectionPassthroughToBuf(
             int[] blockDictIds,
-            LcaModeABlockSection preEncodedModeA,
+            LcaBlockSection preEncoded,
             byte[] preEncodedFlatBytes,
             int preEncodedFlatBits,
             boolean hasPrecomputedOctreeMask,
@@ -4393,18 +3379,18 @@ final class LcaSectionCodec {
             blockEncodingMode = BLOCK_MODE_UNIFORM;
             pos = writeVarIntToBuf(dst, pos, 1);
             pos = writeVarIntToBuf(dst, pos, uniformBlockDictId);
-        } else if (preEncodedModeA != null && preEncodedModeA.paletteLength() == palLen) {
-            curveId = preEncodedModeA.curveId();
-            blockEncodingMode = preEncodedModeA.blockMode();
+        } else if (preEncoded != null && preEncoded.paletteLength() == palLen) {
+            curveId = preEncoded.curveId();
+            blockEncodingMode = preEncoded.blockMode();
             if (blockEncodingMode == BLOCK_MODE_DELTA_ROARING || blockEncodingMode == BLOCK_MODE_FLAT_BITPACK) {
-                writeLongBEToBuf(dst, pos, preEncodedModeA.octreeMask64());
+                writeLongBEToBuf(dst, pos, preEncoded.octreeMask64());
                 pos += 8;
             }
             pos = writeVarIntToBuf(dst, pos, palLen);
             for (int i = 0; i < palLen; i++) {
                 pos = writeVarIntToBuf(dst, pos, blockDictIds[i]);
             }
-            byte[] rawPayload = preEncodedModeA.blockPayloadRaw();
+            byte[] rawPayload = preEncoded.blockPayloadRaw();
             System.arraycopy(rawPayload, 0, dst, pos, rawPayload.length);
             pos += rawPayload.length;
         } else {
@@ -4472,39 +3458,7 @@ final class LcaSectionCodec {
                         }
                     }
                 } else {
-                    int storageBits = PackedPaletteDecoder.bitsPerEntry(palLen);
-                    if (storageBits == 4 && rawBlockDataLongs.length >= 256) {
-                        for (int w = 0; w < 256; w++) {
-                            long word = rawBlockDataLongs[w];
-                            int base = w << 4;
-                            for (int s = 0; s < 16; s++) {
-                                int p = (int) (word & 0xFL);
-                                if (p >= palLen) p = 0;
-                                yzxIdx[base | s] = p;
-                                freqs[p]++;
-                                word >>>= 4;
-                            }
-                        }
-                    } else {
-                        int entriesPerLong = 64 / storageBits;
-                        long srcMask = (1L << storageBits) - 1L;
-                        int voxel = 0;
-                        for (int w = 0; w < rawBlockDataLongs.length && voxel < SECTION_VOXELS; w++) {
-                            long word = rawBlockDataLongs[w];
-                            int limit = Math.min(entriesPerLong, SECTION_VOXELS - voxel);
-                            for (int s = 0; s < limit; s++) {
-                                int p = (int) (word & srcMask);
-                                if (p >= palLen) p = 0;
-                                yzxIdx[voxel++] = p;
-                                freqs[p]++;
-                                word >>>= storageBits;
-                            }
-                        }
-                        while (voxel < SECTION_VOXELS) {
-                            yzxIdx[voxel++] = 0;
-                            freqs[0]++;
-                        }
-                    }
+                    unpackRawBlockLongsFast(rawBlockDataLongs, palLen, yzxIdx, freqs);
                 }
 
                 int[] order = arena.paletteOrder.length >= palLen ? arena.paletteOrder : new int[palLen];
@@ -4543,33 +3497,15 @@ final class LcaSectionCodec {
                         sortedDictIds[i] = blockDictIds[old];
                         oldToNew[old] = i;
                     }
-                    long octreeMask64 = 0L;
-                    for (int v = 0; v < SECTION_VOXELS; v++) {
-                        int ord = oldToNew[yzxIdx[v]];
-                        yzxIdx[v] = ord;
-                        if (ord != 0) {
-                            octreeMask64 |= (1L << YZX_TO_OCTANT6[v]);
-                        }
-                    }
-                    int curve0 = selectOptimalCurve1Pass(yzxIdx, 0);
-                    int activeVoxels0 = populateCompactedCurvePaletteIdx(
-                            yzxIdx, curve0, octreeMask64, arena.curvePaletteIdx);
+                    int dominantOld = order[0];
+                    curveId = selectOptimalCurve1Pass(yzxIdx, dominantOld);
+                    long[] outOct = arena.bitmapWords64;
+                    int activeVoxels0 = populateCompactedCurveRemappedWithOctree(
+                            yzxIdx, oldToNew, curveId, arena.curvePaletteIdx, outOct);
+                    long octreeMask64 = outOct[0];
                     byte[] blockStaging = arena.byteStaging;
                     int roaringLen = encodeMinorityContainersSinglePass(
                             arena.curvePaletteIdx, activeVoxels0, activePalLen, arena, blockStaging);
-                    curveId = curve0;
-                    if (curve0 != CURVE_H3 && octreeMask64 != -1L && Long.bitCount(octreeMask64) <= 28) {
-                        int activeH3 = populateCompactedCurvePaletteIdx(
-                                yzxIdx, CURVE_H3, octreeMask64, arena.curvePaletteIdx);
-                        byte[] altBuf = arena.byteStagingAlt;
-                        int len1 = encodeMinorityContainersSinglePass(
-                                arena.curvePaletteIdx, activeH3, activePalLen, arena, altBuf);
-                        if (len1 < roaringLen) {
-                            roaringLen = len1;
-                            curveId = CURVE_H3;
-                            blockStaging = altBuf;
-                        }
-                    }
 
                     int flatBits = Math.max(1, 32 - Integer.numberOfLeadingZeros(activePalLen - 1));
                     int flatByteCount = (SECTION_VOXELS * flatBits + 7) >>> 3;
@@ -4596,11 +3532,7 @@ final class LcaSectionCodec {
                         for (int i = 0; i < activePalLen; i++) {
                             pos = writeVarIntToBuf(dst, pos, sortedDictIds[i]);
                         }
-                        int[] identity = oldToNew.length >= activePalLen ? oldToNew : new int[activePalLen];
-                        for (int i = 0; i < activePalLen; i++) {
-                            identity[i] = i;
-                        }
-                        encodeFlatBitPackYzx(yzxIdx, identity, flatBits, flatByteCount, blockStaging);
+                        encodeFlatBitPackYzx(yzxIdx, oldToNew, flatBits, flatByteCount, blockStaging);
                         System.arraycopy(blockStaging, 0, dst, pos, flatByteCount);
                         pos += flatByteCount;
                     }
@@ -4641,8 +3573,7 @@ final class LcaSectionCodec {
         } else if (skyIsConst) {
             skyMode = LIGHT_MODE_CONST;
         } else {
-            extractLightNibblesFast(skyLight2048, arena.skyLightNibbles, 0);
-            int grayEnd = encodeGrayLightPlanesToBuf(arena.skyLightNibbles, CURVE_TO_YZX[CURVE_Y_H2], arena, dst, pos);
+            int grayEnd = encodeGrayLightPlanesFromPacked2048ToBuf(skyLight2048, CURVE_TO_YZX[CURVE_Y_H2], arena, dst, pos);
             if (grayEnd - pos < 2048) {
                 skyMode = LIGHT_MODE_GRAY_PLANES;
                 pos = grayEnd;
@@ -4659,8 +3590,7 @@ final class LcaSectionCodec {
         } else if (blkIsConst) {
             blkMode = LIGHT_MODE_CONST;
         } else {
-            extractLightNibblesFast(blockLight2048, arena.blkLightNibbles, 0);
-            int grayEnd = encodeGrayLightPlanesToBuf(arena.blkLightNibbles, CURVE_TO_YZX[CURVE_H3], arena, dst, pos);
+            int grayEnd = encodeGrayLightPlanesFromPacked2048ToBuf(blockLight2048, CURVE_TO_YZX[CURVE_H3], arena, dst, pos);
             if (grayEnd - pos < 2048) {
                 blkMode = LIGHT_MODE_GRAY_PLANES;
                 pos = grayEnd;
@@ -4677,7 +3607,7 @@ final class LcaSectionCodec {
 
     /**
      * Accumulates small chunk/section framing bytes in a scratch {@code byte[]} while recording
-     * zero-copy external {@link ByteBuffer} slices (e.g. off-heap Mode A block payloads), emitting
+     * zero-copy external {@link ByteBuffer} slices (e.g. off-heap `.lca` block payloads), emitting
      * an ordered {@link ByteBuffer}[] for vectored {@code FileChannel.write(ByteBuffer[])}
      * (`anvil-api-ADR-007`).
      */
@@ -4828,15 +3758,15 @@ final class LcaSectionCodec {
     }
 
     /**
-     * Encodes a single Mode A section into {@code builder}, emitting clean off-heap
-     * {@link LcaModeABlockSection.DirectModeASectionRef} voxel payloads as zero-copy external
+     * Encodes a single `.lca` section into {@code builder}, emitting clean off-heap
+     * {@link LcaBlockSection.DirectSectionRef} voxel payloads as zero-copy external
      * {@link ByteBuffer} slices while keeping all ICD v3 section framing byte-identical to
-     * {@link #encodeSectionModeAPassthroughToBuf} (`anvil-api-ADR-007`).
+     * {@link #encodeSectionPassthroughToBuf} (`anvil-api-ADR-007`).
      */
-    static int encodeSectionModeAGather(
+    static int encodeSectionGather(
             int[] blockDictIds,
-            LcaModeABlockSection.DirectModeASectionRef offHeapModeA,
-            LcaModeABlockSection preEncodedModeA,
+            LcaBlockSection.DirectSectionRef offHeapSection,
+            LcaBlockSection preEncoded,
             byte[] preEncodedFlatBytes,
             int preEncodedFlatBits,
             boolean hasPrecomputedOctreeMask,
@@ -4852,16 +3782,16 @@ final class LcaSectionCodec {
             GatherFrameBuilder builder
     ) {
         int palLen = blockDictIds.length;
-        if (offHeapModeA == null || offHeapModeA.paletteLength() != palLen || palLen <= 1) {
-            int extraModeA = preEncodedModeA != null ? preEncodedModeA.payloadByteLength() : 0;
+        if (offHeapSection == null || offHeapSection.paletteLength() != palLen || palLen <= 1) {
+            int extraPreEncoded = preEncoded != null ? preEncoded.payloadByteLength() : 0;
             int biomeExtra = (rawBiomeGlobalDictIds != null && rawBiomeGlobalDictIds.length > 1)
                     ? maxEncodedBiomeBytes(rawBiomeGlobalDictIds, rawBiomeDataLongs)
                     : 64;
             byte[] dst = builder.ensureFramingCap(
-                    builder.framingPos() + 10240 + extraModeA + biomeExtra + (palLen * 5), arena);
-            int res = encodeSectionModeAPassthroughToBuf(
+                    builder.framingPos() + 10240 + extraPreEncoded + biomeExtra + (palLen * 5), arena);
+            int res = encodeSectionPassthroughToBuf(
                     blockDictIds,
-                    preEncodedModeA,
+                    preEncoded,
                     preEncodedFlatBytes,
                     preEncodedFlatBits,
                     hasPrecomputedOctreeMask,
@@ -4896,10 +3826,10 @@ final class LcaSectionCodec {
         byte[] dst = builder.framingBuf();
         int pos = hdrFramingPos + 1;
 
-        int curveId = offHeapModeA.curveId();
-        int blockEncodingMode = offHeapModeA.blockMode();
+        int curveId = offHeapSection.curveId();
+        int blockEncodingMode = offHeapSection.blockMode();
         if (blockEncodingMode == BLOCK_MODE_DELTA_ROARING || blockEncodingMode == BLOCK_MODE_FLAT_BITPACK) {
-            writeLongBEToBuf(dst, pos, offHeapModeA.octreeMask64());
+            writeLongBEToBuf(dst, pos, offHeapSection.octreeMask64());
             pos += 8;
         }
         pos = writeVarIntToBuf(dst, pos, palLen);
@@ -4909,7 +3839,7 @@ final class LcaSectionCodec {
         builder.setFramingPos(pos);
 
         // Zero-copy direct ByteBuffer slice of off-heap voxel payload (0 heap byte[] copies)
-        builder.appendExternalSlice(offHeapModeA.slicePayload());
+        builder.appendExternalSlice(offHeapSection.slicePayload());
 
         pos = builder.framingPos();
         dst = builder.framingBuf();
@@ -4935,8 +3865,7 @@ final class LcaSectionCodec {
         } else if (skyIsConst) {
             skyMode = LIGHT_MODE_CONST;
         } else {
-            extractLightNibblesFast(skyLight2048, arena.skyLightNibbles, 0);
-            int grayEnd = encodeGrayLightPlanesToBuf(arena.skyLightNibbles, CURVE_TO_YZX[CURVE_Y_H2], arena, dst, pos);
+            int grayEnd = encodeGrayLightPlanesFromPacked2048ToBuf(skyLight2048, CURVE_TO_YZX[CURVE_Y_H2], arena, dst, pos);
             if (grayEnd - pos < 2048) {
                 skyMode = LIGHT_MODE_GRAY_PLANES;
                 pos = grayEnd;
@@ -4953,8 +3882,7 @@ final class LcaSectionCodec {
         } else if (blkIsConst) {
             blkMode = LIGHT_MODE_CONST;
         } else {
-            extractLightNibblesFast(blockLight2048, arena.blkLightNibbles, 0);
-            int grayEnd = encodeGrayLightPlanesToBuf(arena.blkLightNibbles, CURVE_TO_YZX[CURVE_H3], arena, dst, pos);
+            int grayEnd = encodeGrayLightPlanesFromPacked2048ToBuf(blockLight2048, CURVE_TO_YZX[CURVE_H3], arena, dst, pos);
             if (grayEnd - pos < 2048) {
                 blkMode = LIGHT_MODE_GRAY_PLANES;
                 pos = grayEnd;
@@ -4970,93 +3898,235 @@ final class LcaSectionCodec {
         return builder.totalByteLen() - startTotal;
     }
 
+    private static int encodeGrayLightPlanesFromPacked2048ToBuf(
+            byte[] packed2048, int[] curveToYzx, ScratchArena arena, byte[] dst, int startPos
+    ) {
+        arena.ensureSectionEncodeBuffers();
+        int[] linearSwar = arena.ensureGrayCurve();
+        for (int i = 0; i < 2048; i++) {
+            int b = packed2048[i] & 0xFF;
+            int base = i << 1;
+            linearSwar[base] = LIGHT_LOW_GRAY_SWAR[b];
+            linearSwar[base | 1] = LIGHT_HIGH_GRAY_SWAR[b];
+        }
+        return packSwarAndEmitGrayLightPlanesToBuf(linearSwar, curveToYzx, arena, dst, startPos);
+    }
+
     private static int encodeGrayLightPlanesToBuf(
             byte[] yzxNibbles, int[] curveToYzx, ScratchArena arena, byte[] dst, int startPos
     ) {
         arena.ensureSectionEncodeBuffers();
-        int[] grayCurve = arena.ensureGrayCurve();
+        int[] linearSwar = arena.ensureGrayCurve();
         for (int i = 0; i < SECTION_VOXELS; i++) {
-            int l = yzxNibbles[curveToYzx[i]] & 0x0F;
-            grayCurve[i] = l ^ (l >>> 1);
+            linearSwar[i] = LIGHT_NIBBLE_GRAY_SWAR[yzxNibbles[i] & 0x0F];
         }
+        return packSwarAndEmitGrayLightPlanesToBuf(linearSwar, curveToYzx, arena, dst, startPos);
+    }
 
+    private static int packSwarAndEmitGrayLightPlanesToBuf(
+            int[] linearSwar, int[] curveToYzx, ScratchArena arena, byte[] dst, int startPos
+    ) {
+        long[] planeWords = arena.ensureLightPlaneWords();
+        long packedOnes = packGrayLightPlaneWords(linearSwar, curveToYzx, planeWords);
         int pos = startPos + 1; // reserve dst[startPos] for packed 1-byte planeModes8 (2 bits x 4 planes)
         int planeModes8 = 0;
         int[] staging = arena.runStaging;
         for (int plane = 0; plane < 4; plane++) {
-            int mask = 1 << plane;
-            int runCount = 0;
-            int ones = 0;
-            int cursor = 0;
-            int i = 0;
-            while (i < SECTION_VOXELS) {
-                if ((grayCurve[i] & mask) == 0) {
-                    i++;
-                    continue;
-                }
-                int start = i++;
-                while (i < SECTION_VOXELS && (grayCurve[i] & mask) != 0) {
-                    i++;
-                }
-                int gap = start - cursor;
-                int len = i - start;
-                ones += len;
-                staging[runCount++] = (gap << 16) | ((len - 1) & 0xFFFF);
-                cursor = i;
-            }
+            int ones = (int) ((packedOnes >>> (plane << 4)) & 0xFFFFL);
+            int pOff = plane << 6;
             int mode;
             if (ones == 0) {
                 mode = 0; // 00 = All-0 (0 B)
             } else if (ones == SECTION_VOXELS) {
                 mode = 1;
                 dst[pos++] = (byte) 0xFF;
-            } else if (runCount == 1) {
-                int packed = staging[0];
-                int start = packed >>> 16;
-                int len = (packed & 0xFFFF) + 1;
-                mode = 1;
-                if (start + len == SECTION_VOXELS) {
-                    dst[pos++] = (byte) (0xE0 | ((start >>> 8) & 0x0F));
-                    dst[pos++] = (byte) (start & 0xFF);
-                } else if (start == 0) {
-                    int end = len - 1;
-                    dst[pos++] = (byte) (0xD0 | ((end >>> 8) & 0x0F));
-                    dst[pos++] = (byte) (end & 0xFF);
-                } else {
-                    dst[pos++] = (byte) (0xC0 | ((start >>> 8) & 0x0F));
-                    dst[pos++] = (byte) (start & 0xFF);
-                    pos = writeVarIntToBuf(dst, pos, len - 1);
-                }
             } else {
-                int hdrBytes = 1 + (runCount >= 31 ? varIntLen(runCount - 31) : 0);
-                int size44 = hdrBytes;
-                int size62 = hdrBytes;
-                for (int r = 0; r < runCount; r++) {
-                    int packed = staging[r];
-                    int rawGap = packed >>> 16;
-                    int adjGap = (r == 0) ? rawGap : (rawGap - 1);
-                    int lm1 = packed & 0xFFFF;
-                    size44 += 1 + (adjGap >= 15 ? varIntLen(adjGap - 15) : 0) + (lm1 >= 15 ? varIntLen(lm1 - 15) : 0);
-                    size62 += 1 + (adjGap >= 63 ? varIntLen(adjGap - 63) : 0) + (lm1 >= 3 ? varIntLen(lm1 - 3) : 0);
-                }
-                int bestLen = Math.min(size44, size62);
-                if (bestLen <= 512) {
+                int runCount = extractGrayPlaneRuns64(planeWords, pOff, staging);
+                if (runCount == 1) {
+                    int packed = staging[0];
+                    int start = packed >>> 16;
+                    int len = (packed & 0xFFFF) + 1;
                     mode = 1;
-                    pos += emitGraySubModeCandidate(staging, runCount, 0, size62 < size44, dst, pos);
-                } else {
-                    mode = 3; // 11 = Raw 512B Bitmap ceiling (Section 5.4)
-                    Arrays.fill(dst, pos, pos + 512, (byte) 0);
-                    for (int h = 0; h < SECTION_VOXELS; h++) {
-                        if ((grayCurve[h] & mask) != 0) {
-                            dst[pos + (h >>> 3)] |= (byte) (1 << (h & 7));
-                        }
+                    if (start + len == SECTION_VOXELS) {
+                        dst[pos++] = (byte) (0xE0 | ((start >>> 8) & 0x0F));
+                        dst[pos++] = (byte) (start & 0xFF);
+                    } else if (start == 0) {
+                        int end = len - 1;
+                        dst[pos++] = (byte) (0xD0 | ((end >>> 8) & 0x0F));
+                        dst[pos++] = (byte) (end & 0xFF);
+                    } else {
+                        dst[pos++] = (byte) (0xC0 | ((start >>> 8) & 0x0F));
+                        dst[pos++] = (byte) (start & 0xFF);
+                        pos = writeVarIntToBuf(dst, pos, len - 1);
                     }
-                    pos += 512;
+                } else {
+                    int hdrBytes = 1 + (runCount >= 31 ? varIntLen(runCount - 31) : 0);
+                    int size44 = hdrBytes;
+                    int size62 = hdrBytes;
+                    for (int r = 0; r < runCount; r++) {
+                        int packed = staging[r];
+                        int rawGap = packed >>> 16;
+                        int adjGap = (r == 0) ? rawGap : (rawGap - 1);
+                        int lm1 = packed & 0xFFFF;
+                        size44 += 1 + (adjGap >= 15 ? varIntLen(adjGap - 15) : 0) + (lm1 >= 15 ? varIntLen(lm1 - 15) : 0);
+                        size62 += 1 + (adjGap >= 63 ? varIntLen(adjGap - 63) : 0) + (lm1 >= 3 ? varIntLen(lm1 - 3) : 0);
+                    }
+                    int bestLen = Math.min(size44, size62);
+                    if (bestLen <= 512) {
+                        mode = 1;
+                        pos += emitGraySubModeCandidate(staging, runCount, 0, size62 < size44, dst, pos);
+                    } else {
+                        mode = 3; // 11 = Raw 512B Bitmap ceiling (Section 5.4)
+                        pos = writeGrayRawBitmap512(planeWords, pOff, dst, pos);
+                    }
                 }
             }
             planeModes8 |= (mode << (plane << 1));
         }
         dst[startPos] = (byte) planeModes8;
+        return pos;
+    }
+
+    private static long packGrayLightPlaneWords(int[] linearSwar, int[] curveToYzx, long[] planeWords) {
+        int ones0 = 0;
+        int ones1 = 0;
+        int ones2 = 0;
+        int ones3 = 0;
+        for (int w = 0; w < 64; w++) {
+            int base = w << 6;
+            long w0 = 0L;
+            long w1 = 0L;
+            long w2 = 0L;
+            long w3 = 0L;
+            for (int g8 = 0; g8 < 8; g8++) {
+                int o = base + (g8 << 3);
+                int acc = linearSwar[curveToYzx[o]]
+                        | (linearSwar[curveToYzx[o + 1]] << 1)
+                        | (linearSwar[curveToYzx[o + 2]] << 2)
+                        | (linearSwar[curveToYzx[o + 3]] << 3)
+                        | (linearSwar[curveToYzx[o + 4]] << 4)
+                        | (linearSwar[curveToYzx[o + 5]] << 5)
+                        | (linearSwar[curveToYzx[o + 6]] << 6)
+                        | (linearSwar[curveToYzx[o + 7]] << 7);
+                int sh = g8 << 3;
+                w0 |= (acc & 0xFFL) << sh;
+                w1 |= ((acc >>> 8) & 0xFFL) << sh;
+                w2 |= ((acc >>> 16) & 0xFFL) << sh;
+                w3 |= ((acc >>> 24) & 0xFFL) << sh;
+            }
+            planeWords[w] = w0;
+            ones0 += Long.bitCount(w0);
+            planeWords[64 + w] = w1;
+            ones1 += Long.bitCount(w1);
+            planeWords[128 + w] = w2;
+            ones2 += Long.bitCount(w2);
+            planeWords[192 + w] = w3;
+            ones3 += Long.bitCount(w3);
+        }
+        return (ones0 & 0xFFFFL)
+                | ((ones1 & 0xFFFFL) << 16)
+                | ((ones2 & 0xFFFFL) << 32)
+                | ((ones3 & 0xFFFFL) << 48);
+    }
+
+    private static int extractGrayPlaneRuns64(long[] planeWords, int pOff, int[] staging) {
+        int runCount = 0;
+        int cursor = 0;
+        int runStart = -1;
+        for (int w = 0; w < 64; w++) {
+            long word = planeWords[pOff + w];
+            int wBase = w << 6;
+            if (runStart < 0) {
+                if (word == 0L) {
+                    continue;
+                }
+                if (word == -1L) {
+                    runStart = wBase;
+                    continue;
+                }
+                int bit = 0;
+                while (bit < 64) {
+                    long rem = word >>> bit;
+                    if (rem == 0L) {
+                        break;
+                    }
+                    int s = bit + Long.numberOfTrailingZeros(rem);
+                    long inv = ~(word >>> s);
+                    if (inv == 0L) {
+                        runStart = wBase + s;
+                        break;
+                    }
+                    int len = Long.numberOfTrailingZeros(inv);
+                    if (s + len >= 64) {
+                        runStart = wBase + s;
+                        break;
+                    }
+                    int absStart = wBase + s;
+                    staging[runCount++] = ((absStart - cursor) << 16) | ((len - 1) & 0xFFFF);
+                    cursor = absStart + len;
+                    bit = s + len;
+                }
+            } else {
+                if (word == -1L) {
+                    continue;
+                }
+                if (word == 0L) {
+                    int len = wBase - runStart;
+                    staging[runCount++] = ((runStart - cursor) << 16) | ((len - 1) & 0xFFFF);
+                    cursor = wBase;
+                    runStart = -1;
+                    continue;
+                }
+                int leadOnes = Long.numberOfTrailingZeros(~word);
+                int absEnd = wBase + leadOnes;
+                int len = absEnd - runStart;
+                staging[runCount++] = ((runStart - cursor) << 16) | ((len - 1) & 0xFFFF);
+                cursor = absEnd;
+                runStart = -1;
+                int bit = leadOnes;
+                while (bit < 64) {
+                    long rem = word >>> bit;
+                    if (rem == 0L) {
+                        break;
+                    }
+                    int s = bit + Long.numberOfTrailingZeros(rem);
+                    long inv = ~(word >>> s);
+                    if (inv == 0L) {
+                        runStart = wBase + s;
+                        break;
+                    }
+                    int rlen = Long.numberOfTrailingZeros(inv);
+                    if (s + rlen >= 64) {
+                        runStart = wBase + s;
+                        break;
+                    }
+                    int absStart = wBase + s;
+                    staging[runCount++] = ((absStart - cursor) << 16) | ((rlen - 1) & 0xFFFF);
+                    cursor = absStart + rlen;
+                    bit = s + rlen;
+                }
+            }
+        }
+        if (runStart >= 0) {
+            int len = SECTION_VOXELS - runStart;
+            staging[runCount++] = ((runStart - cursor) << 16) | ((len - 1) & 0xFFFF);
+        }
+        return runCount;
+    }
+
+    private static int writeGrayRawBitmap512(long[] planeWords, int pOff, byte[] dst, int pos) {
+        for (int w = 0; w < 64; w++) {
+            long word = planeWords[pOff + w];
+            dst[pos] = (byte) word;
+            dst[pos + 1] = (byte) (word >>> 8);
+            dst[pos + 2] = (byte) (word >>> 16);
+            dst[pos + 3] = (byte) (word >>> 24);
+            dst[pos + 4] = (byte) (word >>> 32);
+            dst[pos + 5] = (byte) (word >>> 40);
+            dst[pos + 6] = (byte) (word >>> 48);
+            dst[pos + 7] = (byte) (word >>> 56);
+            pos += 8;
+        }
         return pos;
     }
 
@@ -7183,16 +6253,12 @@ final class LcaSectionCodec {
         final List<List<String>> singletonBasePalettes;
         final List<String> biomes;
         final List<List<String>> singletonBiomePalettes;
-        final byte[] dictPatternArena;
         final String[] baseBlockTable;
         final String[] propTupleTable;
         final int[] stateBaseBlockIds;
         final int[] statePropTupleIds;
         final int[] stateMaterialPacked;
         final int airStateId;
-        private volatile int[] litHuffDecTable;
-        private volatile int[] cmdHuffDecTable;
-        private volatile int[] offHuffDecTable;
         private volatile byte[][] baseBlockNameNbtBytes;
         private volatile byte[][] baseBlockNameNbtBytesModern;
         private volatile byte[][] propTupleNbtBytes;
@@ -7242,8 +6308,7 @@ final class LcaSectionCodec {
                     baseBlockNames,
                     singletonBasePalettes,
                     biomes,
-                    singletonBiomePalettes,
-                    EMPTY_BYTES);
+                    singletonBiomePalettes);
         }
 
         ParsedHeaderAndDict(
@@ -7277,42 +6342,6 @@ final class LcaSectionCodec {
                     singletonBasePalettes,
                     biomes,
                     singletonBiomePalettes,
-                    EMPTY_BYTES);
-        }
-
-        ParsedHeaderAndDict(
-                int formatVersion,
-                int storageKind,
-                int regionX,
-                int regionZ,
-                int minSectionY,
-                int sectionCount,
-                int defaultDataVersion,
-                int flags,
-                long slabPoolBaseOffset,
-                List<String> canonicalStates,
-                List<String> baseBlockNames,
-                List<List<String>> singletonBasePalettes,
-                List<String> biomes,
-                List<List<String>> singletonBiomePalettes,
-                byte[] dictPatternArena
-        ) {
-            this(
-                    formatVersion,
-                    storageKind,
-                    regionX,
-                    regionZ,
-                    minSectionY,
-                    sectionCount,
-                    defaultDataVersion,
-                    flags,
-                    slabPoolBaseOffset,
-                    canonicalStates,
-                    baseBlockNames,
-                    singletonBasePalettes,
-                    biomes,
-                    singletonBiomePalettes,
-                    dictPatternArena,
                     null,
                     null,
                     null,
@@ -7335,7 +6364,6 @@ final class LcaSectionCodec {
                 List<List<String>> singletonBasePalettes,
                 List<String> biomes,
                 List<List<String>> singletonBiomePalettes,
-                byte[] dictPatternArena,
                 String[] baseBlockTable,
                 String[] propTupleTable,
                 int[] stateBaseBlockIds,
@@ -7356,7 +6384,6 @@ final class LcaSectionCodec {
             this.singletonBasePalettes = singletonBasePalettes;
             this.biomes = biomes;
             this.singletonBiomePalettes = singletonBiomePalettes;
-            this.dictPatternArena = dictPatternArena != null ? dictPatternArena : EMPTY_BYTES;
             this.baseBlockTable = baseBlockTable;
             this.propTupleTable = propTupleTable;
             this.stateBaseBlockIds = stateBaseBlockIds;
@@ -7372,33 +6399,6 @@ final class LcaSectionCodec {
                 }
             }
             this.airStateId = foundAir;
-        }
-
-        int[] ensureLitHuffDecTable() {
-            int[] t = this.litHuffDecTable;
-            if (t == null) {
-                t = buildHuffDecTableFromPackedNibbles(this.dictPatternArena, 0);
-                this.litHuffDecTable = t;
-            }
-            return t;
-        }
-
-        int[] ensureCmdHuffDecTable() {
-            int[] t = this.cmdHuffDecTable;
-            if (t == null) {
-                t = buildHuffDecTableFromPackedNibbles(this.dictPatternArena, 128);
-                this.cmdHuffDecTable = t;
-            }
-            return t;
-        }
-
-        int[] ensureOffHuffDecTable() {
-            int[] t = this.offHuffDecTable;
-            if (t == null) {
-                t = buildHuffDecTableFromPackedNibbles(this.dictPatternArena, 256);
-                this.offHuffDecTable = t;
-            }
-            return t;
         }
 
         byte[][] ensureBaseBlockNameNbtBytes(boolean modernKeys) {
@@ -7938,14 +6938,14 @@ final class LcaSectionCodec {
     private static int encodePatchLightChannelToBuf(
             byte[] light2048, int[] curveToYzx, ScratchArena arena, byte[] dst, int pos
     ) {
-        int constNib = extractLightNibblesFast(light2048, arena.skyLightNibbles, 0);
+        int constNib = checkUniformLightNibbleFast(light2048, 0);
         if (constNib >= 0) {
             dst[pos++] = (byte) LIGHT_MODE_CONST;
             dst[pos++] = (byte) (constNib & 0x0F);
             return pos;
         }
         int modeBytePos = pos++;
-        int grayEnd = encodeGrayLightPlanesToBuf(arena.skyLightNibbles, curveToYzx, arena, dst, pos);
+        int grayEnd = encodeGrayLightPlanesFromPacked2048ToBuf(light2048, curveToYzx, arena, dst, pos);
         if (grayEnd - pos < 2048) {
             dst[modeBytePos] = (byte) LIGHT_MODE_GRAY_PLANES;
             return grayEnd;
@@ -11262,11 +10262,11 @@ final class LcaSectionCodec {
     }
 
     /**
-     * Binds a `.lca` Mode A {@code ChunkFrame} directly over an off-heap {@link ByteBuffer} in a
+     * Binds a `.lca` {@code ChunkFrame} directly over an off-heap {@link ByteBuffer} in a
      * single sequential L1-cache-resident pass with zero heap chunk staging copy
      * ({@code anvil-api-ADR-007}). Simultaneously verifies inline {@code CBIT T5/T6/T6b/T7},
      * computes single-pass {@code paletteVoxelCounts}, populates {@code slicesOut[i]} with
-     * zero-copy {@link LcaModeABlockSection.OffHeapModeASlice} views, and resolves
+     * zero-copy {@link LcaBlockSection.OffHeapSectionSlice} views, and resolves
      * {@code effectivePalMapOut[0]} in one pass.
      *
      * <p>Returns {@code null} on non-voxel chunks, patch-tail chunks, legacy v2 local palettes,
@@ -11290,7 +10290,7 @@ final class LcaSectionCodec {
             int[] sectionEntries,
             int[] sectionRelStarts,
             int[] dictIdToRuntimeId,
-            LcaModeABlockSection.OffHeapModeASlice[] slicesOut,
+            LcaBlockSection.OffHeapSectionSlice[] slicesOut,
             int[] nonInlineUniformRuntimeIdsOut,
             int[][] effectivePalMapOut
     ) throws IOException {
@@ -11817,7 +10817,7 @@ final class LcaSectionCodec {
             boolean hasStarlightVersion,
             DirectBiomeData[] biomeBox,
             int[] endPosOut,
-            LcaModeABlockSection.OffHeapModeASlice[] slicesOut,
+            LcaBlockSection.OffHeapSectionSlice[] slicesOut,
             int[] nonInlineUniformRuntimeIdsOut,
             int sectionIndex
     ) throws CorruptRegionEntryException {
@@ -11886,7 +10886,7 @@ final class LcaSectionCodec {
             if (mappedIds == null) {
                 return null;
             }
-            LcaModeABlockSection.OffHeapModeASlice slice = LcaModeABlockSection.validateAndSlicePayloadFromBuffer(
+            LcaBlockSection.OffHeapSectionSlice slice = LcaBlockSection.validateAndSlicePayloadFromBuffer(
                     buf, pos, limit, curveId, blockMode, octreeMask64, mappedIds, endPosOut);
             if (slicesOut != null) {
                 slicesOut[sectionIndex] = slice;

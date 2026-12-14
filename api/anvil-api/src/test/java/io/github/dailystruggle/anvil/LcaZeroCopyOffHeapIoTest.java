@@ -57,7 +57,7 @@ class LcaZeroCopyOffHeapIoTest {
         return name -> table.getOrDefault(name, 0);
     }
 
-    private static LcaModeABlockSection.DirectModeASectionRef buildDirectFlatRef(int[] yzxOrdinals, int paletteLen) {
+    private static LcaBlockSection.DirectSectionRef buildDirectFlatRef(int[] yzxOrdinals, int paletteLen) {
         int flatBits = Math.max(1, 32 - Integer.numberOfLeadingZeros(paletteLen - 1));
         int flatByteCount = (4096 * flatBits + 7) >>> 3;
         byte[] packed = new byte[flatByteCount];
@@ -81,7 +81,7 @@ class LcaZeroCopyOffHeapIoTest {
         direct.position(offset);
         direct.put(packed);
         direct.clear();
-        return new LcaModeABlockSection.DirectModeASectionRef(
+        return new LcaBlockSection.DirectSectionRef(
                 LcaSectionCodec.CURVE_YZX,
                 LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK,
                 flatBits,
@@ -93,17 +93,17 @@ class LcaZeroCopyOffHeapIoTest {
         );
     }
 
-    private static LcaModeABlockSection.DirectModeASectionRef buildDirectDeltaRoaringRef(
+    private static LcaBlockSection.DirectSectionRef buildDirectDeltaRoaringRef(
             int[] yzxOrdinals, int paletteLen
     ) {
-        LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(yzxOrdinals);
+        LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(yzxOrdinals);
         byte[] rawPayload = encoded.blockPayloadRaw();
         ByteBuffer direct = ByteBuffer.allocateDirect(rawPayload.length + 32);
         int offset = 12;
         direct.position(offset);
         direct.put(rawPayload);
         direct.clear();
-        return new LcaModeABlockSection.DirectModeASectionRef(
+        return new LcaBlockSection.DirectSectionRef(
                 encoded.curveId(),
                 encoded.blockMode(),
                 encoded.flatBits(),
@@ -147,12 +147,12 @@ class LcaZeroCopyOffHeapIoTest {
             flatExpected[v] = v & 3;
         }
 
-        LcaModeABlockSection.DirectModeASectionRef roaringRef = buildDirectDeltaRoaringRef(roaringExpected, 3);
-        LcaModeABlockSection.DirectModeASectionRef flatRef = buildDirectFlatRef(flatExpected, 4);
+        LcaBlockSection.DirectSectionRef roaringRef = buildDirectDeltaRoaringRef(roaringExpected, 3);
+        LcaBlockSection.DirectSectionRef flatRef = buildDirectFlatRef(flatExpected, 4);
 
         int sectionCount = 24;
         String[][] blockPalettes = new String[sectionCount][];
-        LcaModeABlockSection.DirectModeASectionRef[] offHeapRefs = new LcaModeABlockSection.DirectModeASectionRef[sectionCount];
+        LcaBlockSection.DirectSectionRef[] offHeapRefs = new LcaBlockSection.DirectSectionRef[sectionCount];
         int[][] preBlockIds = new int[sectionCount][];
         String[][] biomePalettes = new String[sectionCount][];
         int[][] preBiomeIds = new int[sectionCount][];
@@ -189,11 +189,11 @@ class LcaZeroCopyOffHeapIoTest {
         }
 
         AtomicInteger pinReleaseCount = new AtomicInteger(0);
-        try (LcaRegionFileStorage writerStorage = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage writerStorage = new LcaRegionFileStorage(tempDir)) {
             writerStorage.configureBufferedIo(true, 64, 4 * 1024 * 1024, true, 1);
             writerStorage.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
 
-            int written = writerStorage.writeFreshChunkDirectOffHeapModeA(
+            int written = writerStorage.writeFreshChunkDirectOffHeap(
                     3, 5, 4325, 100L, 50L, "minecraft:full",
                     blockPalettes, offHeapRefs, null, null, null, preBlockIds, null, null,
                     blockData, biomePalettes, preBiomeIds, biomeData, skyLight, blkLight, null,
@@ -218,7 +218,7 @@ class LcaZeroCopyOffHeapIoTest {
         assertEquals(1, pinReleaseCount.get(), "close() must not double-release already flushed pins");
 
         // Fresh read-only storage: test direct off-heap read-ahead activation
-        try (LcaRegionFileStorage readerStorage = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage readerStorage = new LcaRegionFileStorage(tempDir)) {
             readerStorage.configureBufferedIo(true, 64, 4 * 1024 * 1024, true, 1);
 
             LcaRegionReader.DirectOffHeapChunkView view = readerStorage.readDirectOffHeapChunkView(3, 5, lookup);
@@ -233,7 +233,7 @@ class LcaZeroCopyOffHeapIoTest {
             assertEquals("minecraft:cherry_grove", view.directMeta().biomeKeys().get(sec3BiomeId));
 
             // Verify section 1 (Delta-Roaring off-heap slice)
-            LcaModeABlockSection.OffHeapModeASlice sec1 = view.trySliceOffHeapModeASection(1);
+            LcaBlockSection.OffHeapSectionSlice sec1 = view.trySliceOffHeapSection(1);
             assertNotNull(sec1, "Section 1 must slice directly off-heap");
             assertTrue(sec1.slabBuf().isDirect(), "Read-ahead slabBuf must be direct off-heap memory");
             assertEquals(3, sec1.paletteRuntimeIds().length);
@@ -242,14 +242,14 @@ class LcaZeroCopyOffHeapIoTest {
             assertEquals(103, sec1.paletteRuntimeIds()[2]);
 
             // Cross-check Delta-Roaring slice against materialized RawChunkFrameSnapshot
-            LcaModeABlockSection matSec1 = view.materializeSnapshot().tryExtractModeABlockSection(1, lookup);
+            LcaBlockSection matSec1 = view.materializeSnapshot().tryExtractBlockSection(1, lookup);
             assertNotNull(matSec1);
             for (int v = 0; v < 4096; v++) {
                 assertEquals(roaringExpected[v], matSec1.queryVoxelOrdinal(v), "Roaring voxel mismatch at " + v);
             }
 
             // Verify section 2 (FlatBitPack off-heap slice)
-            LcaModeABlockSection.OffHeapModeASlice sec2 = view.trySliceOffHeapModeASection(2);
+            LcaBlockSection.OffHeapSectionSlice sec2 = view.trySliceOffHeapSection(2);
             assertNotNull(sec2, "Section 2 must slice directly off-heap");
             assertTrue(sec2.slabBuf().isDirect());
             assertEquals(LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK, sec2.blockMode());
@@ -268,11 +268,11 @@ class LcaZeroCopyOffHeapIoTest {
         for (int v = 0; v < 4096; v++) {
             pattern[v] = (v & 1);
         }
-        LcaModeABlockSection.DirectModeASectionRef ref = buildDirectFlatRef(pattern, 2);
+        LcaBlockSection.DirectSectionRef ref = buildDirectFlatRef(pattern, 2);
 
         String[][] palettes = new String[24][];
         int[][] preIds = new int[24][];
-        LcaModeABlockSection.DirectModeASectionRef[] refs = new LcaModeABlockSection.DirectModeASectionRef[24];
+        LcaBlockSection.DirectSectionRef[] refs = new LcaBlockSection.DirectSectionRef[24];
         int[][] preBiomes = new int[24][];
         palettes[0] = new String[] {"minecraft:air", "minecraft:stone"};
         preIds[0] = new int[] {0, 1};
@@ -283,12 +283,12 @@ class LcaZeroCopyOffHeapIoTest {
         AtomicInteger pin2 = new AtomicInteger(0);
         AtomicInteger pinSync = new AtomicInteger(0);
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir)) {
             storage.configureBufferedIo(true, 64, 4 * 1024 * 1024, true, 1);
             storage.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
 
             // First staged write
-            storage.writeFreshChunkDirectOffHeapModeA(
+            storage.writeFreshChunkDirectOffHeap(
                     0, 0, 4325, 1L, 0L, "minecraft:full",
                     palettes, refs, null, null, null, preIds, null, null,
                     null, null, preBiomes, null, null, null, null,
@@ -297,7 +297,7 @@ class LcaZeroCopyOffHeapIoTest {
             assertEquals(0, pin1.get());
 
             // Overwrite same chunk before flush -> pin1 must release immediately
-            storage.writeFreshChunkDirectOffHeapModeA(
+            storage.writeFreshChunkDirectOffHeap(
                     0, 0, 4325, 2L, 0L, "minecraft:full",
                     palettes, refs, null, null, null, preIds, null, null,
                     null, null, preBiomes, null, null, null, null,
@@ -311,10 +311,10 @@ class LcaZeroCopyOffHeapIoTest {
         assertEquals(1, pin2.get(), "close() must release pending gather pin exactly once");
 
         // Synchronous (unbuffered) write path releases immediately
-        try (LcaRegionFileStorage syncStorage = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage syncStorage = new LcaRegionFileStorage(tempDir)) {
             syncStorage.configureBufferedIo(false, 1, 65536, false, 1);
             syncStorage.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
-            syncStorage.writeFreshChunkDirectOffHeapModeA(
+            syncStorage.writeFreshChunkDirectOffHeap(
                     1, 0, 4325, 3L, 0L, "minecraft:full",
                     palettes, refs, null, null, null, preIds, null, null,
                     null, null, preBiomes, null, null, null, null,
@@ -332,11 +332,11 @@ class LcaZeroCopyOffHeapIoTest {
         for (int v = 0; v < 4096; v++) {
             pattern[v] = (v % 5 == 0) ? 1 : 0;
         }
-        LcaModeABlockSection.DirectModeASectionRef ref = buildDirectDeltaRoaringRef(pattern, 2);
+        LcaBlockSection.DirectSectionRef ref = buildDirectDeltaRoaringRef(pattern, 2);
 
         String[][] palettes = new String[24][];
         int[][] preIds = new int[24][];
-        LcaModeABlockSection.DirectModeASectionRef[] refs = new LcaModeABlockSection.DirectModeASectionRef[24];
+        LcaBlockSection.DirectSectionRef[] refs = new LcaBlockSection.DirectSectionRef[24];
         int[][] preBiomes = new int[24][];
         palettes[0] = new String[] {"minecraft:stone", "minecraft:deepslate"};
         preIds[0] = new int[] {1, 2};
@@ -347,11 +347,11 @@ class LcaZeroCopyOffHeapIoTest {
         Function<String, Integer> lookup = buildRuntimeLookup(rt);
 
         // Seed 16 chunks first
-        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(tempDir)) {
             seed.configureBufferedIo(true, 8, 2 * 1024 * 1024, true, 1);
             seed.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
             for (int i = 0; i < 16; i++) {
-                seed.writeFreshChunkDirectOffHeapModeA(
+                seed.writeFreshChunkDirectOffHeap(
                         i, 0, 4325, i, 0L, "minecraft:full",
                         palettes, refs, null, null, null, preIds, null, null,
                         null, null, preBiomes, null, null, null, null,
@@ -363,7 +363,7 @@ class LcaZeroCopyOffHeapIoTest {
 
         Path regionFile = tempDir.resolve("r.0.0.lca");
         ExecutorService pool = Executors.newFixedThreadPool(4);
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir)) {
             writer.configureBufferedIo(true, 4, 2 * 1024 * 1024, false, 1);
             writer.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
             AtomicInteger totalPinsReleased = new AtomicInteger();
@@ -379,7 +379,7 @@ class LcaZeroCopyOffHeapIoTest {
                                         regionFile, ch, cx, 0, lookup);
                         if (v != null) {
                             v.decode();
-                            assertNotNull(v.trySliceOffHeapModeASection(0));
+                            assertNotNull(v.trySliceOffHeapSection(0));
                             reads++;
                         }
                     }
@@ -389,7 +389,7 @@ class LcaZeroCopyOffHeapIoTest {
 
             List<Future<Integer>> readers = List.of(pool.submit(readerTask), pool.submit(readerTask));
             for (int w = 16; w < 48; w++) {
-                writer.writeFreshChunkDirectOffHeapModeA(
+                writer.writeFreshChunkDirectOffHeap(
                         w & 31, 1, 4325, w, 0L, "minecraft:full",
                         palettes, refs, null, null, null, preIds, null, null,
                         null, null, preBiomes, null, null, null, null,
@@ -424,12 +424,12 @@ class LcaZeroCopyOffHeapIoTest {
             expectedFlatCounts[ord]++;
         }
 
-        LcaModeABlockSection.DirectModeASectionRef drRef = buildDirectDeltaRoaringRef(drVoxels, 3);
-        LcaModeABlockSection.DirectModeASectionRef flatRef = buildDirectFlatRef(flatVoxels, 4);
+        LcaBlockSection.DirectSectionRef drRef = buildDirectDeltaRoaringRef(drVoxels, 3);
+        LcaBlockSection.DirectSectionRef flatRef = buildDirectFlatRef(flatVoxels, 4);
 
         String[][] palettes = new String[24][];
         int[][] preIds = new int[24][];
-        LcaModeABlockSection.DirectModeASectionRef[] refs = new LcaModeABlockSection.DirectModeASectionRef[24];
+        LcaBlockSection.DirectSectionRef[] refs = new LcaBlockSection.DirectSectionRef[24];
         int[][] preBiomes = new int[24][];
 
         palettes[0] = new String[] {"minecraft:stone", "minecraft:deepslate", "minecraft:dirt"};
@@ -444,9 +444,9 @@ class LcaZeroCopyOffHeapIoTest {
         refs[1] = flatRef;
         preBiomes[1] = new int[] {0};
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir)) {
             writer.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
-            writer.writeFreshChunkDirectOffHeapModeA(
+            writer.writeFreshChunkDirectOffHeap(
                     3, 4, 4325, 100L, 0L, "minecraft:full",
                     palettes, refs, null, null, null, preIds, null, null,
                     null, null, preBiomes, null, null, null, null,
@@ -462,7 +462,7 @@ class LcaZeroCopyOffHeapIoTest {
         Function<String, Integer> lookup = buildRuntimeLookup(rt);
 
         long copiesBefore = LcaRegionReader.DirectOffHeapChunkView.totalHeapChunkStagingCopies();
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(tempDir)) {
             LcaRegionReader.DirectOffHeapChunkView view = reader.readDirectOffHeapChunkView(3, 4, lookup);
             assertNotNull(view);
             view.bind();
@@ -473,7 +473,7 @@ class LcaZeroCopyOffHeapIoTest {
                     "DirectOffHeapChunkView#bind must perform 0 heap chunk staging copies"
             );
 
-            LcaModeABlockSection.OffHeapModeASlice drSlice = view.trySliceOffHeapModeASection(0);
+            LcaBlockSection.OffHeapSectionSlice drSlice = view.trySliceOffHeapSection(0);
             assertNotNull(drSlice);
             assertTrue(drSlice.slabBuf().isDirect());
             assertArrayEquals(expectedDrCounts, drSlice.paletteVoxelCounts(),
@@ -481,7 +481,7 @@ class LcaZeroCopyOffHeapIoTest {
             assertEquals(4096, drSlice.paletteVoxelCounts()[0]
                     + drSlice.paletteVoxelCounts()[1] + drSlice.paletteVoxelCounts()[2]);
 
-            LcaModeABlockSection.OffHeapModeASlice flatSlice = view.trySliceOffHeapModeASection(1);
+            LcaBlockSection.OffHeapSectionSlice flatSlice = view.trySliceOffHeapSection(1);
             assertNotNull(flatSlice);
             assertTrue(flatSlice.slabBuf().isDirect());
             assertArrayEquals(expectedFlatCounts, flatSlice.paletteVoxelCounts(),
@@ -496,7 +496,7 @@ class LcaZeroCopyOffHeapIoTest {
         for (int v = 0; v < 4096; v++) {
             voxels[v] = (v < 64) ? 1 : 0; // Only octant 0 active -> octreeMask64 == 1L
         }
-        LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         byte[] raw = encoded.blockPayloadRaw();
         assertEquals(LcaSectionCodec.BLOCK_MODE_DELTA_ROARING, encoded.blockMode());
 
@@ -514,7 +514,7 @@ class LcaZeroCopyOffHeapIoTest {
         int[] palMap = new int[] {0, 1};
         CorruptRegionEntryException ex = assertThrows(
                 CorruptRegionEntryException.class,
-                () -> LcaModeABlockSection.sliceOffHeapFromBufferOrThrow(buf, 0, buf.limit(), palMap),
+                () -> LcaBlockSection.sliceOffHeapFromBufferOrThrow(buf, 0, buf.limit(), palMap),
                 "Corrupted octreeOccupancyMask64 must throw CorruptRegionEntryException inline"
         );
         assertTrue(ex.getMessage().contains("CBIT T6b"), "Expected CBIT T6b fault, got: " + ex.getMessage());
@@ -523,7 +523,7 @@ class LcaZeroCopyOffHeapIoTest {
         buf.putLong(1, encoded.octreeMask64()); // restore valid mask
         assertThrows(
                 CorruptRegionEntryException.class,
-                () -> LcaModeABlockSection.sliceOffHeapFromBufferOrThrow(buf, 0, 1 + 8 + 1 + 2 + 1, palMap),
+                () -> LcaBlockSection.sliceOffHeapFromBufferOrThrow(buf, 0, 1 + 8 + 1 + 2 + 1, palMap),
                 "Truncated Delta-Roaring container must fail closed with CorruptRegionEntryException"
         );
     }
@@ -545,7 +545,7 @@ class LcaZeroCopyOffHeapIoTest {
                     for (int c = start; c < end; c++) {
                         expected |= 1L << LcaSectionCodec.YZX_TO_OCTANT6[curveToYzx[c]];
                     }
-                    long actual = LcaModeABlockSection.octantMaskForRun(
+                    long actual = LcaBlockSection.octantMaskForRun(
                             start, end, curveId, curveToYzx, null, 0, 0);
                     assertEquals(
                             expected,
@@ -581,16 +581,16 @@ class LcaZeroCopyOffHeapIoTest {
         }
         String[][] palettes = new String[24][];
         int[][] preIds = new int[24][];
-        LcaModeABlockSection.DirectModeASectionRef[] refs = new LcaModeABlockSection.DirectModeASectionRef[24];
+        LcaBlockSection.DirectSectionRef[] refs = new LcaBlockSection.DirectSectionRef[24];
         int[][] preBiomes = new int[24][];
         palettes[0] = new String[] {"minecraft:stone", "minecraft:deepslate"};
         preIds[0] = new int[] {1, 2};
         refs[0] = buildDirectDeltaRoaringRef(drVoxels, 2);
         preBiomes[0] = new int[] {0};
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir)) {
             writer.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
-            writer.writeFreshChunkDirectOffHeapModeA(
+            writer.writeFreshChunkDirectOffHeap(
                     5, 6, 4325, 200L, 10L, "minecraft:full",
                     palettes, refs, null, null, null, preIds, null, null,
                     null, null, preBiomes, null, null, null, tail,
@@ -603,7 +603,7 @@ class LcaZeroCopyOffHeapIoTest {
         for (int i = 0; i < PRIORITIZED_BLOCKS.length; i++) {
             rt.put(PRIORITIZED_BLOCKS[i], i);
         }
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(tempDir)) {
             LcaRegionReader.DirectOffHeapChunkView view =
                     reader.readDirectOffHeapChunkView(5, 6, buildRuntimeLookup(rt));
             assertNotNull(view);
@@ -684,16 +684,16 @@ class LcaZeroCopyOffHeapIoTest {
         }
         String[][] palettes = new String[24][];
         int[][] preIds = new int[24][];
-        LcaModeABlockSection.DirectModeASectionRef[] refs = new LcaModeABlockSection.DirectModeASectionRef[24];
+        LcaBlockSection.DirectSectionRef[] refs = new LcaBlockSection.DirectSectionRef[24];
         int[][] preBiomes = new int[24][];
         palettes[0] = new String[] {"minecraft:stone", "minecraft:deepslate"};
         preIds[0] = new int[] {1, 2};
         refs[0] = buildDirectDeltaRoaringRef(drVoxels, 2);
         preBiomes[0] = new int[] {0};
 
-        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage writer = new LcaRegionFileStorage(tempDir)) {
             writer.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
-            writer.writeFreshChunkDirectOffHeapModeA(
+            writer.writeFreshChunkDirectOffHeap(
                     5, 6, 4325, 200L, 10L, "minecraft:full",
                     palettes, refs, null, null, null, preIds, null, null,
                     null, null, preBiomes, null, null, null, tail,
@@ -791,7 +791,7 @@ class LcaZeroCopyOffHeapIoTest {
                     public void addList(java.util.List<Object> l, java.util.List<Object> v) { l.add(v); }
                 };
 
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(tempDir)) {
             LcaRegionReader.DirectOffHeapChunkView view =
                     reader.readDirectOffHeapChunkView(5, 6, buildRuntimeLookup(rt));
             assertNotNull(view);
@@ -840,7 +840,7 @@ class LcaZeroCopyOffHeapIoTest {
         }
         String[][] palettes = new String[24][];
         int[][] preIds = new int[24][];
-        LcaModeABlockSection.DirectModeASectionRef[] refs = new LcaModeABlockSection.DirectModeASectionRef[24];
+        LcaBlockSection.DirectSectionRef[] refs = new LcaBlockSection.DirectSectionRef[24];
         int[][] preBiomes = new int[24][];
         palettes[0] = new String[] {"minecraft:stone", "minecraft:deepslate"};
         preIds[0] = new int[] {1, 2};
@@ -854,9 +854,9 @@ class LcaZeroCopyOffHeapIoTest {
 
         // Write, flush, and keep the SAME LcaRegionFileStorage (with open LcaLiveArchive in regionCache)
         // open to verify subsequent reloads stay on the zero-copy DirectOffHeapChunkView path.
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir)) {
             storage.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
-            storage.writeFreshChunkDirectOffHeapModeA(
+            storage.writeFreshChunkDirectOffHeap(
                     3, 4, 4325, 100L, 5L, "minecraft:full",
                     palettes, refs, null, null, null, preIds, null, null,
                     null, null, preBiomes, null, null, null, null,
@@ -880,7 +880,7 @@ class LcaZeroCopyOffHeapIoTest {
             assertTrue(viewAfterFlush.isBoundDirectlyOffHeap());
             assertEquals(copiesBefore, LcaRegionReader.DirectOffHeapChunkView.totalHeapChunkStagingCopies());
 
-            LcaModeABlockSection.OffHeapModeASlice slice = viewAfterFlush.trySliceOffHeapModeASection(0);
+            LcaBlockSection.OffHeapSectionSlice slice = viewAfterFlush.trySliceOffHeapSection(0);
             assertNotNull(slice);
             assertTrue(slice.slabBuf().isDirect());
             assertEquals(4096 - 456, slice.paletteVoxelCounts()[0]);
@@ -897,7 +897,7 @@ class LcaZeroCopyOffHeapIoTest {
         final java.util.List<String> biomeList = new java.util.ArrayList<>(java.util.Arrays.asList(PRIORITIZED_BIOMES));
         final Object dictLock = new Object();
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir)) {
             storage.configureBufferedIo(true, 64, 4 * 1024 * 1024, true, 1);
             storage.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
 
@@ -934,7 +934,7 @@ class LcaZeroCopyOffHeapIoTest {
                                 preBiomes[s] = new int[] {0};
                             }
                             AtomicInteger pinReleases = new AtomicInteger();
-                            int written = storage.writeFreshChunkDirectOffHeapModeA(
+                            int written = storage.writeFreshChunkDirectOffHeap(
                                     cx, cz, 4325, 100L, 0L, "minecraft:full",
                                     nullBlockPalettes, null, null, null, null, preIds, null, null,
                                     null, null, preBiomes, null, null, null, null,
@@ -959,7 +959,7 @@ class LcaZeroCopyOffHeapIoTest {
     @DisplayName("Out-of-range pre-resolved dict ID with null canonical palette fails closed with IllegalStateException and releases pin")
     void outOfRangePreResolvedDictIdWithoutCanonicalPaletteFailsClosedAndReleasesPin(@TempDir Path tempDir) throws Exception {
         AtomicInteger pinReleases = new AtomicInteger();
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir)) {
             storage.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
             String[][] nullBlockPalettes = new String[24][];
             int[][] preIds = new int[24][];
@@ -967,7 +967,7 @@ class LcaZeroCopyOffHeapIoTest {
             preIds[0] = new int[] {PRIORITIZED_BLOCKS.length + 7};
             preBiomes[0] = new int[] {0};
             IllegalStateException ex = assertThrows(IllegalStateException.class, () ->
-                    storage.writeFreshChunkDirectOffHeapModeA(
+                    storage.writeFreshChunkDirectOffHeap(
                             0, 0, 4325, 100L, 0L, "minecraft:full",
                             nullBlockPalettes, null, null, null, null, preIds, null, null,
                             null, null, preBiomes, null, null, null, null,
@@ -994,11 +994,11 @@ class LcaZeroCopyOffHeapIoTest {
         for (int v = 0; v < 4096; v++) {
             pattern[v] = (v & 3) == 0 ? 1 : 0;
         }
-        LcaModeABlockSection.DirectModeASectionRef ref = buildDirectDeltaRoaringRef(pattern, 2);
+        LcaBlockSection.DirectSectionRef ref = buildDirectDeltaRoaringRef(pattern, 2);
 
         String[][] palettes = new String[24][];
         int[][] preIds = new int[24][];
-        LcaModeABlockSection.DirectModeASectionRef[] refs = new LcaModeABlockSection.DirectModeASectionRef[24];
+        LcaBlockSection.DirectSectionRef[] refs = new LcaBlockSection.DirectSectionRef[24];
         int[][] preBiomes = new int[24][];
         palettes[0] = new String[] {largeDict[0], largeDict[largeDict.length - 1]};
         preIds[0] = new int[] {0, largeDict.length - 1};
@@ -1006,9 +1006,9 @@ class LcaZeroCopyOffHeapIoTest {
         preBiomes[0] = new int[] {0};
 
         // Pass 1: create archive, write initial chunk, and close so Pass 2 reopens in headerOnlyChannelMode
-        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage seed = new LcaRegionFileStorage(tempDir)) {
             seed.configureBufferedIo(true, 16, 4 * 1024 * 1024, false, 1);
-            seed.writeFreshChunkDirectOffHeapModeA(
+            seed.writeFreshChunkDirectOffHeap(
                     0, 0, 4325, 1L, 0L, "minecraft:full",
                     new String[][] {{"minecraft:air"}, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null},
                     null, null, null, null, null, null, null,
@@ -1020,11 +1020,11 @@ class LcaZeroCopyOffHeapIoTest {
 
         // Pass 2: reopen in headerOnlyChannelMode with bufferedWritesEnabled, grow dictionary into continuation
         // segments, overwrite chunks to create fragmentation, and compact while bufferedWritesEnabled is true
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir)) {
             storage.configureBufferedIo(true, 16, 4 * 1024 * 1024, false, 1);
             storage.bindPrioritizedDictionary(largeDict, biomes);
             for (int round = 0; round < 6; round++) {
-                storage.writeFreshChunkDirectOffHeapModeA(
+                storage.writeFreshChunkDirectOffHeap(
                         0, 0, 4325, 10L + round, 0L, "minecraft:full",
                         palettes, refs, null, null, null, preIds, null, null,
                         null, null, preBiomes, null, null, null, null,
@@ -1039,12 +1039,12 @@ class LcaZeroCopyOffHeapIoTest {
         // Pass 3: reopen with BOTH LcaRegionReader (channel) and LcaRegionWriter.openLiveArchive — must not throw CBIT T5
         Path regionFile = tempDir.resolve("r.0.0.lca");
         LcaRegionReader.invalidateFileCache(regionFile);
-        try (LcaRegionFileStorage verify = new LcaRegionFileStorage(tempDir, false)) {
+        try (LcaRegionFileStorage verify = new LcaRegionFileStorage(tempDir)) {
             LcaRegionReader.DirectOffHeapChunkView view = verify.readDirectOffHeapChunkView(
                     0, 0, s -> largeDict[largeDict.length - 1].equals(s) ? 1 : 0);
             assertNotNull(view, "Compacted archive must decode cleanly on reopen");
             view.decode();
-            assertNotNull(view.trySliceOffHeapModeASection(0));
+            assertNotNull(view.trySliceOffHeapSection(0));
         }
         try (LcaRegionWriter.LcaLiveArchive reopened = LcaRegionWriter.openLiveArchive(regionFile)) {
             assertTrue(reopened.dictionarySegmentCount() >= 2,

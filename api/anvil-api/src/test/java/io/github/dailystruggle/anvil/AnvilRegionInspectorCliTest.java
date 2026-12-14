@@ -61,7 +61,7 @@ class AnvilRegionInspectorCliTest {
     @DisplayName("REQ-RTP-S-005: Inspects .mca and transcoded .lca regions with identical voxel counts and biomes")
     void inspectsMcaAndLcaWithIdenticalVoxelCounts(@TempDir Path tmpDir) throws IOException {
         byte[] mcaBytes = buildTreeChunkMca();
-        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, false);
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
 
         Path mcaDir = tmpDir.resolve("world_mca/region");
         Path entitiesDir = tmpDir.resolve("world_mca/entities");

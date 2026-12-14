@@ -49,6 +49,8 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
     public static final String SECTION_PALETTE_FILL_KERNEL_NAME = "gl_cpu_section_palette_fill_chunk";
     public static final String TERRAIN_U8_KERNEL_NAME = "gl_cpu_terrain_u8_chunk";
     public static final String TERRAIN_U8_BEARD_KERNEL_NAME = "gl_cpu_terrain_u8_chunk_beard";
+    public static final int TERRAIN_U8_FLAG_DEFAULT_FLUID_IS_AIR = 1;
+    public static final int TERRAIN_U8_FLAG_USE_AQUIFER = 2;
     public static final String LUT_PERLIN_PADJ = "gl_perlin_padj_all";
     public static final String LUT_PERLIN_ORIGINS = "gl_perlin_origins";
     private static final String DYN_SEED_PARAMS =
@@ -121,7 +123,7 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
         String entryName = validateIdentifier(module.entryFunction().name(), "entryFunction.name");
 
         StringBuilder sb = new StringBuilder(4096);
-        emitPreamble(sb);
+        emitPreamble(sb, true, !useFp32(options));
 
         Map<String, String> lutAliasBySymbol = new HashMap<>();
         Map<String, String> lutSymbolByContentKey = new HashMap<>();
@@ -217,7 +219,7 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
         boolean emitAbi = dynamicSeed.symbolPrefix().isEmpty();
 
         StringBuilder sb = new StringBuilder(8192);
-        emitPreamble(sb, emitAbi);
+        emitPreamble(sb, emitAbi, !useFp32(options));
         if (emitVectorized8) {
             emitAvx2Preamble(sb);
         }
@@ -400,7 +402,7 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
         List<ConceptStmt> effectiveBody = rawBody.subList(0, bodyEnd);
 
         StringBuilder sb = new StringBuilder(8192);
-        emitPreamble(sb, emitAbi);
+        emitPreamble(sb, emitAbi, !useFp32(options));
         emitAvx2Preamble(sb);
         Map<String, String> lutAliasBySymbol = emitDeduplicatedLuts(sb, sharedModule, options, dyn);
         Map<String, ConceptType> lutTypeBySymbol = collectLutTypes(sharedModule, lutAliasBySymbol, dyn);
@@ -630,7 +632,7 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
         }
 
         StringBuilder sb = new StringBuilder(8192);
-        emitPreamble(sb, emitAbi);
+        emitPreamble(sb, emitAbi, !useFp32(options));
         emitAvx2Preamble(sb);
         Map<String, String> lutAliasBySymbol = emitDeduplicatedLuts(sb, module, options, dyn);
         Map<String, ConceptType> lutTypeBySymbol = collectLutTypes(module, lutAliasBySymbol, dyn);
@@ -890,6 +892,13 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
                     .append("        }\n")
                     .append("    }\n")
                     .append("    return total;\n")
+                    .append("}\n\n")
+                    .append("static inline uint8_t gl_cpu_encode_aquifer_density(const float d) {\n")
+                    .append("    const float nd = (d < 0.0f) ? -d : 0.0f;\n")
+                    .append("    int32_t qd = (nd < 1.0f) ? (int32_t)(nd * 64.0f + 0.5f) : (64 + (int32_t)((nd - 1.0f) * 8.0f + 0.5f));\n")
+                    .append("    if (qd < 0) qd = 0;\n")
+                    .append("    if (qd > 127) qd = 127;\n")
+                    .append("    return (uint8_t)(128 + qd);\n")
                     .append("}\n\n");
             sb.append("static int32_t gl_cpu_terrain_u8_chunk_impl(\n");
         } else {
@@ -915,7 +924,9 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
             }
             sb.append("    if (out_voxels == NULL || section_count <= 0 || section_count > 64 || beard_count < 0 || (beard_count > 0 && beard_items8 == NULL)) {\n")
                     .append("        return -1;\n")
-                    .append("    }\n");
+                    .append("    }\n")
+                    .append("    const int32_t fluid_is_air = (default_fluid_is_air & 1) != 0 ? 1 : 0;\n")
+                    .append("    const int32_t use_aquifer = (default_fluid_is_air & 2) != 0 ? 1 : 0;\n");
         } else {
             sb.append("    uint32_t* GL_RESTRICT out_words,\n")
                     .append("    uint16_t* GL_RESTRICT out_meta");
@@ -1080,14 +1091,22 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
                 }
                 sb.append("                        const int solid_mask = _mm256_movemask_ps(_mm256_cmp_ps(v_d, _mm256_setzero_ps(), _CMP_GT_OQ));\n");
                 if (u8Output) {
-                    sb.append("                        const uint8_t bg_code = (by < deep_fluid_y) ? 3u : ((by < sea_level && default_fluid_is_air == 0) ? 2u : 0u);\n")
-                            .append("                        uint8_t* GL_RESTRICT dst8 = sec_voxels + ((size_t)ly << 8) + ((size_t)lz << 4) + (size_t)lx_base;\n")
+                    sb.append("                        uint8_t* GL_RESTRICT dst8 = sec_voxels + ((size_t)ly << 8) + ((size_t)lz << 4) + (size_t)lx_base;\n")
                             .append("                        if (solid_mask == 0xFF) {\n")
                             .append("                            for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = 1u; }\n")
-                            .append("                        } else if (solid_mask == 0) {\n")
-                            .append("                            for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = bg_code; }\n")
+                            .append("                        } else if (use_aquifer != 0 && by >= deep_fluid_y) {\n")
+                            .append("                            GL_ALIGNAS(32) float d8[8];\n")
+                            .append("                            _mm256_store_ps(d8, v_d);\n")
+                            .append("                            for (int32_t bi = 0; bi < 8; ++bi) {\n")
+                            .append("                                dst8[bi] = ((solid_mask >> bi) & 1) ? 1u : gl_cpu_encode_aquifer_density(d8[bi]);\n")
+                            .append("                            }\n")
                             .append("                        } else {\n")
-                            .append("                            for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = ((solid_mask >> bi) & 1) ? 1u : bg_code; }\n")
+                            .append("                            const uint8_t bg_code = (by < deep_fluid_y) ? 3u : ((by < sea_level && fluid_is_air == 0) ? 2u : 0u);\n")
+                            .append("                            if (solid_mask == 0) {\n")
+                            .append("                                for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = bg_code; }\n")
+                            .append("                            } else {\n")
+                            .append("                                for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = ((solid_mask >> bi) & 1) ? 1u : bg_code; }\n")
+                            .append("                            }\n")
                             .append("                        }\n");
                 } else {
                     sb.append("                        const int solid_cnt = gl_popcount32((uint32_t)solid_mask);\n")
@@ -1179,7 +1198,9 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
                         .append("                            code = 1u;\n")
                         .append("                        } else if (by < deep_fluid_y) {\n")
                         .append("                            code = 3u;\n")
-                        .append("                        } else if (by < sea_level && default_fluid_is_air == 0) {\n")
+                        .append("                        } else if (use_aquifer != 0) {\n")
+                        .append("                            code = gl_cpu_encode_aquifer_density(d);\n")
+                        .append("                        } else if (by < sea_level && fluid_is_air == 0) {\n")
                         .append("                            code = 2u;\n")
                         .append("                        } else {\n")
                         .append("                            code = 0u;\n")
@@ -1251,7 +1272,9 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
                         .append("                        code = 1u;\n")
                         .append("                    } else if (by < deep_fluid_y) {\n")
                         .append("                        code = 3u;\n")
-                        .append("                    } else if (by < sea_level && default_fluid_is_air == 0) {\n")
+                        .append("                    } else if (use_aquifer != 0) {\n")
+                        .append("                        code = gl_cpu_encode_aquifer_density(d);\n")
+                        .append("                    } else if (by < sea_level && fluid_is_air == 0) {\n")
                         .append("                        code = 2u;\n")
                         .append("                    } else {\n")
                         .append("                        code = 0u;\n")
@@ -1628,11 +1651,7 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
         return name;
     }
 
-    private static void emitPreamble(StringBuilder sb) {
-        emitPreamble(sb, true);
-    }
-
-    private static void emitPreamble(StringBuilder sb, boolean emitAbiVersion) {
+    private static void emitPreamble(StringBuilder sb, boolean emitAbiVersion, boolean emitFp64) {
         sb.append("/* Auto-generated C11/SIMD module by CpuSimdCBackendEmitter (goldleaf-ADR-029) */\n");
         sb.append("#include <math.h>\n");
         sb.append("#include <stdbool.h>\n");
@@ -1681,6 +1700,79 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
         sb.append("GL_INLINE int64_t gl_i64_ushr(int64_t a, int64_t b) { return (int64_t)((uint64_t)a >> ((uint32_t)b & 63u)); }\n");
         sb.append("GL_INLINE int32_t gl_i32_abs(int32_t a) { return a < 0 ? gl_i32_neg(a) : a; }\n");
         sb.append("GL_INLINE int64_t gl_i64_abs(int64_t a) { return a < 0 ? gl_i64_neg(a) : a; }\n");
+        // Libm-free IEEE-754 exact fmodf/fmod helpers avoid GLIBC_2.38 fmodf/fmod symbol coupling on Linux.
+        sb.append("GL_INLINE float gl_fmodf(float x, float y) {\n");
+        sb.append("    uint32_t ux = 0u, uy = 0u;\n");
+        sb.append("    memcpy(&ux, &x, sizeof(ux));\n");
+        sb.append("    memcpy(&uy, &y, sizeof(uy));\n");
+        sb.append("    int32_t ex = (int32_t)((ux >> 23) & 0xFFu);\n");
+        sb.append("    int32_t ey = (int32_t)((uy >> 23) & 0xFFu);\n");
+        sb.append("    uint32_t sx = ux & 0x80000000u;\n");
+        sb.append("    uint32_t uxi = ux & 0x7FFFFFFFu;\n");
+        sb.append("    uint32_t uyi = uy & 0x7FFFFFFFu;\n");
+        sb.append("    if (uyi == 0u || uyi > 0x7F800000u || uxi >= 0x7F800000u) { return (float)NAN; }\n");
+        sb.append("    if (uxi <= uyi) {\n");
+        sb.append("        if (uxi == uyi) { float r = 0.0f; memcpy(&r, &sx, sizeof(r)); return r; }\n");
+        sb.append("        return x;\n");
+        sb.append("    }\n");
+        sb.append("    uint32_t mx = uxi & 0x007FFFFFu;\n");
+        sb.append("    uint32_t my = uyi & 0x007FFFFFu;\n");
+        sb.append("    if (ex == 0) { while ((mx & 0x00800000u) == 0u) { mx <<= 1; ex--; } ex++; } else { mx |= 0x00800000u; }\n");
+        sb.append("    if (ey == 0) { while ((my & 0x00800000u) == 0u) { my <<= 1; ey--; } ey++; } else { my |= 0x00800000u; }\n");
+        sb.append("    for (; ex > ey; ex--) {\n");
+        sb.append("        if (mx >= my) { mx -= my; if (mx == 0u) { float r = 0.0f; memcpy(&r, &sx, sizeof(r)); return r; } }\n");
+        sb.append("        mx <<= 1;\n");
+        sb.append("    }\n");
+        sb.append("    if (mx >= my) { mx -= my; if (mx == 0u) { float r = 0.0f; memcpy(&r, &sx, sizeof(r)); return r; } }\n");
+        sb.append("    while ((mx & 0x00800000u) == 0u) { mx <<= 1; ex--; }\n");
+        sb.append("    uint32_t out_bits;\n");
+        sb.append("    if (ex > 0) {\n");
+        sb.append("        out_bits = sx | ((uint32_t)ex << 23) | (mx & 0x007FFFFFu);\n");
+        sb.append("    } else {\n");
+        sb.append("        int32_t shift = 1 - ex;\n");
+        sb.append("        out_bits = sx | (shift >= 32 ? 0u : (mx >> (uint32_t)shift));\n");
+        sb.append("    }\n");
+        sb.append("    float res = 0.0f;\n");
+        sb.append("    memcpy(&res, &out_bits, sizeof(res));\n");
+        sb.append("    return res;\n");
+        sb.append("}\n");
+        if (emitFp64) {
+            sb.append("GL_INLINE double gl_fmod(double x, double y) {\n");
+            sb.append("    uint64_t ux = 0ULL, uy = 0ULL;\n");
+            sb.append("    memcpy(&ux, &x, sizeof(ux));\n");
+            sb.append("    memcpy(&uy, &y, sizeof(uy));\n");
+            sb.append("    int32_t ex = (int32_t)((ux >> 52) & 0x7FFu);\n");
+            sb.append("    int32_t ey = (int32_t)((uy >> 52) & 0x7FFu);\n");
+            sb.append("    uint64_t sx = ux & 0x8000000000000000ULL;\n");
+            sb.append("    uint64_t uxi = ux & 0x7FFFFFFFFFFFFFFFULL;\n");
+            sb.append("    uint64_t uyi = uy & 0x7FFFFFFFFFFFFFFFULL;\n");
+            sb.append("    if (uyi == 0ULL || uyi > 0x7FF0000000000000ULL || uxi >= 0x7FF0000000000000ULL) { return (double)NAN; }\n");
+            sb.append("    if (uxi <= uyi) {\n");
+            sb.append("        if (uxi == uyi) { double r = 0.0; memcpy(&r, &sx, sizeof(r)); return r; }\n");
+            sb.append("        return x;\n");
+            sb.append("    }\n");
+            sb.append("    uint64_t mx = uxi & 0x000FFFFFFFFFFFFFULL;\n");
+            sb.append("    uint64_t my = uyi & 0x000FFFFFFFFFFFFFULL;\n");
+            sb.append("    if (ex == 0) { while ((mx & 0x0010000000000000ULL) == 0ULL) { mx <<= 1; ex--; } ex++; } else { mx |= 0x0010000000000000ULL; }\n");
+            sb.append("    if (ey == 0) { while ((my & 0x0010000000000000ULL) == 0ULL) { my <<= 1; ey--; } ey++; } else { my |= 0x0010000000000000ULL; }\n");
+            sb.append("    for (; ex > ey; ex--) {\n");
+            sb.append("        if (mx >= my) { mx -= my; if (mx == 0ULL) { double r = 0.0; memcpy(&r, &sx, sizeof(r)); return r; } }\n");
+            sb.append("        mx <<= 1;\n");
+            sb.append("    }\n");
+            sb.append("    if (mx >= my) { mx -= my; if (mx == 0ULL) { double r = 0.0; memcpy(&r, &sx, sizeof(r)); return r; } }\n");
+            sb.append("    while ((mx & 0x0010000000000000ULL) == 0ULL) { mx <<= 1; ex--; }\n");
+            sb.append("    uint64_t out_bits;\n");
+            sb.append("    if (ex > 0) {\n");
+            sb.append("        out_bits = sx | ((uint64_t)(uint32_t)ex << 52) | (mx & 0x000FFFFFFFFFFFFFULL);\n");
+            sb.append("    } else {\n");
+            sb.append("        int32_t shift = 1 - ex;\n");
+            sb.append("        out_bits = sx | (shift >= 64 ? 0ULL : (mx >> (uint32_t)shift));\n");
+            sb.append("    }\n");
+            sb.append("    double res = 0.0;\n");
+            sb.append("    memcpy(&res, &out_bits, sizeof(res));\n");
+            sb.append("    return res;\n");
+            sb.append("}\n");
+        }
         sb.append("#if defined(_MSC_VER)\n");
         sb.append("GL_INLINE int32_t gl_popcount32(uint32_t v) { return (int32_t)__popcnt(v); }\n");
         sb.append("GL_INLINE int32_t gl_popcount64(int64_t v) { return (int32_t)__popcnt64((uint64_t)v); }\n");
@@ -2099,7 +2191,7 @@ public final class CpuSimdCBackendEmitter implements ConceptBackendEmitter {
             }
             if (bin.op() == BinaryOperator.REM && bin.type().isFloatingPoint()) {
                 boolean isF32 = bin.type() == ConceptType.F32 || useFp32(options);
-                return (isF32 ? "fmodf(" : "fmod(") + l + ", " + r + ")";
+                return (isF32 ? "gl_fmodf(" : "gl_fmod(") + l + ", " + r + ")";
             }
             return "(" + l + " " + bin.op().symbol() + " " + r + ")";
         }

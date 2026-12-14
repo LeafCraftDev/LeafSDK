@@ -75,4 +75,16 @@ dependencies {
     // dropped with the handle-SPI decoupling (zero rtp references here now).
     compileOnly project(':server-api')
     compileOnly project(':effects-api')
+
+    testImplementation "net.fabricmc:fabric-loader:${loaderVersion}"
+    testImplementation "net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}"
+    testImplementation project(':server-api')
+    testImplementation project(':effects-api')
+}
+
+tasks.withType(Test).configureEach {
+    // JaCoCo 0.8.11 cannot instrument Java 25 (classfile v69) bytecode.
+    jacoco {
+        enabled = false
+    }
 }

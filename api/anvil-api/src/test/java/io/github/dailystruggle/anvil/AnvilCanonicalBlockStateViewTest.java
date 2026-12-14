@@ -114,7 +114,7 @@ class AnvilCanonicalBlockStateViewTest {
         byte[] nbtChunk = buildChunkWithUniformAndMixedSections(3953, 0, 0);
         byte[] mcaBytes = AnvilReader.writeCompressedChunkToMcaBytes(new byte[8192], 0, 0, nbtChunk);
         Path lcaFile = tempDir.resolve("r.0.0.lca");
-        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0, false);
+        byte[] lcaBytes = LcaRegionWriter.transcodeFromMca(mcaBytes, 0, 0);
         java.nio.file.Files.write(lcaFile, lcaBytes);
 
         // Bare ADR-016 view strips properties

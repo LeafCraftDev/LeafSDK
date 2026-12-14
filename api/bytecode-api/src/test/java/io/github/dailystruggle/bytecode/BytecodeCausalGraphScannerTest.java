@@ -2223,4 +2223,114 @@ class BytecodeCausalGraphScannerTest {
               assertFalse(refusalSynth.synthesizeForNode(pass3Node).succeeded());
           }
       }
+
+      @SuppressWarnings("unused")
+      static final class DictionaryAndCweCommandFixture {
+          public boolean onCommand(Object sender, Object cmd, String label, String[] args) {
+              if (args.length < 2) {
+                  return false;
+              }
+              if ("bypass_flag".equalsIgnoreCase(args[0])) {
+                  return checkThresholdAndRead(Integer.parseInt(args[1]), args[0]);
+              }
+              return false;
+          }
+
+          private boolean checkThresholdAndRead(int amount, String fileName) {
+              if (amount == 42 || amount > 777) {
+                  switch (amount) {
+                      case 1337:
+                      case 9001:
+                          java.nio.file.Path resolved = java.nio.file.Path.of("/tmp/plugin-data")
+                                  .resolve(new java.util.zip.ZipEntry(fileName).getName());
+                          return resolved != null;
+                      default:
+                          return false;
+                  }
+              }
+              return false;
+          }
+      }
+
+      @Test
+      @DisplayName("Harvests bytecode comparison constants into BytecodeCommandSchema#dictionaryTokens and surfaces directed CWE fuzz targets")
+      void harvestsComparisonConstantsAndSurfacesDirectedCweTargets() throws IOException {
+          CausalGraphReport report = BytecodeCausalGraphScanner.analyzeClasses(
+                  "plugin:dictcwe",
+                  "DictCwePlugin",
+                  List.of(readClassBytes(DictionaryAndCweCommandFixture.class)),
+                  List.of(),
+                  Map.of("plugin.yml", "name: DictCwePlugin\ncommands:\n  vault:\n    description: test\n")
+          );
+
+          assertFalse(report.commandSchemas().isEmpty(), "Expected BytecodeCommandSchema for vault command");
+          BytecodeCausalGraphScanner.BytecodeCommandSchema schema = report.commandSchemas().get(0);
+          assertTrue(schema.dictionaryTokens().contains("bypass_flag"),
+                  () -> "Expected string comparison constant 'bypass_flag' in dictionaryTokens, got: " + schema.dictionaryTokens());
+          assertTrue(schema.dictionaryTokens().contains("42") && schema.dictionaryTokens().contains("777"),
+                  () -> "Expected numeric comparison constants 42 & 777 in dictionaryTokens, got: " + schema.dictionaryTokens());
+          assertTrue(schema.dictionaryTokens().contains("1337") && schema.dictionaryTokens().contains("9001"),
+                  () -> "Expected lookupswitch keys 1337 & 9001 in dictionaryTokens, got: " + schema.dictionaryTokens());
+
+          assertTrue(
+                  report.directedFuzzTargets().stream().anyMatch(t -> "SEC-PATH-TRAVERSAL".equals(t.ruleId())),
+                  () -> "Expected SEC-PATH-TRAVERSAL in directedFuzzTargets, got: " + report.directedFuzzTargets()
+          );
+          assertTrue(
+                  report.findings().stream().anyMatch(f -> f.declaredSurface().contains("SEC-PATH-TRAVERSAL")),
+                  () -> "Expected reachable SEC-PATH-TRAVERSAL promoted to findings, got: " + report.findings()
+          );
+      }
+
+      @SuppressWarnings("unused")
+      interface AsyncBackedLocalPlayer {
+          void teleport(String destination);
+      }
+
+      @SuppressWarnings("unused")
+      static final class AsyncBackedPaperInterop {
+          static java.util.concurrent.CompletableFuture<Boolean> teleportAsync(Object entity, String destination) {
+              return java.util.concurrent.CompletableFuture.completedFuture(destination != null);
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class AsyncBackedBukkitLocalPlayer implements AsyncBackedLocalPlayer {
+          @Override
+          public void teleport(String destination) {
+              AsyncBackedPaperInterop.teleportAsync(this, destination);
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class AsyncBackedRegionCommands {
+          public boolean onCommand(AsyncBackedLocalPlayer sender, Object cmd, String label, String[] args) {
+              sender.teleport("spawn");
+              return true;
+          }
+      }
+
+      @Test
+      @DisplayName("Discharges plugin-internal Player#teleport wrapper interface when all JAR implementors delegate to teleportAsync")
+      void dischargesPluginInternalAsyncTeleportWrapperInterface() throws IOException {
+          CausalGraphReport report = BytecodeCausalGraphScanner.analyzeClasses(
+                  "plugin:wgstyle",
+                  "WgStylePlugin",
+                  List.of(
+                          readClassBytes(AsyncBackedLocalPlayer.class),
+                          readClassBytes(AsyncBackedPaperInterop.class),
+                          readClassBytes(AsyncBackedBukkitLocalPlayer.class),
+                          readClassBytes(AsyncBackedRegionCommands.class)
+                  ),
+                  List.of(),
+                  Map.of("plugin.yml", "name: WgStylePlugin\nfolia-supported: true\n")
+          );
+          assertFalse(
+                  report.findings().stream().anyMatch(f ->
+                          f.kind() == FindingKind.CAUSAL_ASYNC_MAIN_THREAD_SINK
+                                  && f.declaredSurface().contains("folia-supported: true")),
+                  () -> "Plugin-internal LocalPlayer#teleport backed solely by teleportAsync must not trigger CAUSAL_ASYNC_MAIN_THREAD_SINK: "
+                          + report.findings()
+          );
+      }
   }

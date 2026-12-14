@@ -207,7 +207,6 @@ class LcaCoverageParityTest {
                 -4,
                 24,
                 3953,
-                0,
                 false,
                 false,
                 2,
@@ -255,7 +254,6 @@ class LcaCoverageParityTest {
                 -4,
                 24,
                 3953,
-                0,
                 false,
                 false,
                 2,
@@ -796,7 +794,7 @@ class LcaCoverageParityTest {
     }
 
     @Test
-    @DisplayName("skipSectionBlockPayload and LcaModeABlockSection.containerContains cover all container tags without cache")
+    @DisplayName("skipSectionBlockPayload and LcaBlockSection.containerContains cover all container tags without cache")
     void skipSectionBlockPayloadAndDirectContainerContains() throws CorruptRegionEntryException {
         byte[] allContainers = buildAllContainerPayload();
         assertEquals(
@@ -845,7 +843,7 @@ class LcaCoverageParityTest {
                 () -> LcaSectionCodec.skipSectionBlockPayload(
                         allContainers, 0, allContainers.length - 1, LcaSectionCodec.BLOCK_MODE_DELTA_ROARING, 0, 10));
 
-        // Parse the same 9-container frame via LcaModeABlockSection and probe containerContains directly (cache cleared)
+        // Parse the same 9-container frame via LcaBlockSection and probe containerContains directly (cache cleared)
         ByteArrayOutputStream secFrame = new ByteArrayOutputStream();
         secFrame.write((LcaSectionCodec.CURVE_YZX << 6) | (LcaSectionCodec.BLOCK_MODE_DELTA_ROARING_FULL_MASK << 4));
         writeVarInt(secFrame, 10);
@@ -853,7 +851,7 @@ class LcaCoverageParityTest {
         secFrame.write(allContainers, 0, allContainers.length);
         byte[] frameBytes = secFrame.toByteArray();
         int[] palMap = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109};
-        LcaModeABlockSection sec = LcaModeABlockSection.tryExtractFromChunkFrame(frameBytes, 0, frameBytes.length, palMap);
+        LcaBlockSection sec = LcaBlockSection.tryExtractFromChunkFrame(frameBytes, 0, frameBytes.length, palMap);
         assertNotNull(sec);
 
         // Probe hits and misses across every single container with cache cleared before each query
@@ -861,7 +859,7 @@ class LcaCoverageParityTest {
         int[] materialized = new int[4096];
         sec.materializeOrdinals(materialized);
         for (int yzx : probeCoords) {
-            LcaModeABlockSection.clearThreadLocalScratch();
+            LcaBlockSection.clearThreadLocalScratch();
             assertEquals(materialized[yzx], sec.queryVoxelOrdinal(yzx), "Direct containerContains mismatch at " + yzx);
         }
         int[] counts = new int[10];
@@ -989,7 +987,7 @@ class LcaCoverageParityTest {
         legacyRoot.put("Level", legacyLevel);
         byte[] legacyBytes = Nbt.writeNamedRoot("", legacyRoot);
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             // writeChunkNbtBuffer: heap, direct, direct-CoW-marker skip, null/empty delete
             assertTrue(storage.writeChunkNbtBuffer(2, 3, ByteBuffer.wrap(utf8Chunk)) > 0);
 
@@ -1017,7 +1015,7 @@ class LcaCoverageParityTest {
         }
 
         // Reopen cold read-only storage to exercise non-cached paths of readRawChunkFrame / readChunkCompound / readChunkNbtBytes
-        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage reader = new LcaRegionFileStorage(regionDir)) {
             assertNotNull(reader.readRawChunkFrame(2, 3, name -> 1));
             assertNotNull(reader.readRawChunkFrameWithDirectMeta(2, 3, name -> 1));
             assertNotNull(reader.readChunkNbtBytes(2, 3));

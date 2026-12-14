@@ -236,8 +236,7 @@ public final class LcaStreamingNbtEncoder {
         int formatVersion = archive.formatVersion();
         boolean allowV3Eikonal = formatVersion >= LcaRegionReader.LCA_FORMAT_VERSION_V3
                 && archive.storageKind() != 3
-                && (archive.writeModeBLcd2() || (LcaV3Codec.currentFeatureMask() & LcaV3Codec.FEATURE_EIKONAL_MODE_A) != 0);
-        int[] modeBLitLen = archive.writeModeBLcd2() ? archive.atomicDictLitLen() : null;
+                && (LcaV3Codec.currentFeatureMask() & LcaV3Codec.FEATURE_EIKONAL_LIGHT) != 0;
         byte[] cachedLightV1 = null;
         int cachedLightV1Len = 0;
 
@@ -289,7 +288,6 @@ public final class LcaStreamingNbtEncoder {
                     secTmplIdx,
                     formatVersion,
                     secLightV1,
-                    modeBLitLen,
                     archive.isDirectFlatBitPack());
             encodedSections[i] = enc;
             if (enc.inlineEntry16 == 0 && enc.frameBytes.length > 0) {
@@ -297,22 +295,15 @@ public final class LcaStreamingNbtEncoder {
             }
         }
 
-        boolean effectiveModeB = archive.isWriteModeBLcd2();
         byte[] residualNbtBytes = buildCompactResidualTail(
-                chunk, archive.minSectionY(), sectionCount, !effectiveModeB, arena,
+                chunk, archive.minSectionY(), sectionCount, true, arena,
                 (archive.regionX() << 5) + rx, (archive.regionZ() << 5) + rz, formatVersion);
 
-        int headerLen = 24 + (sectionCount << 1);
-        byte[] chunkFrame = LcaRegionWriter.LcaLiveArchive.assembleChunkFrame(
+        return LcaRegionWriter.LcaLiveArchive.assembleChunkFrame(
                 rx, rz, sectionCount, chunk.chunkDataVersion, chunk.lastUpdate, chunk.inhabitedTime,
                 chunk.statusOrdinal, chunkDefaultBiomeDictId, useSlabLocalPalette, factoredV3,
                 localStateList, localStateGlobalIds, localBiomeList, localBiomeGlobalIds,
                 sortedBiomeTemplates, encodedSections, totalSectionPayloadBytes, residualNbtBytes);
-
-        if (effectiveModeB) {
-            return archive.encodeModeBWithAtomicDictForStreaming(chunkFrame, headerLen);
-        }
-        return chunkFrame;
     }
 
     private static int[] resolveBlockPaletteIds(

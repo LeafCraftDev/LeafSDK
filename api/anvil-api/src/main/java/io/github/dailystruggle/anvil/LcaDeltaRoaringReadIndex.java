@@ -7,7 +7,7 @@ import java.util.Objects;
 
 /**
  * Deeply immutable, zero-format-change per-word skip read index ({@code R5b}) over an off-heap
- * {@code LCA v3} Mode A Delta-Roaring section payload (`anvil-api-ADR-007`).
+ * {@code LCA v3} Delta-Roaring section payload (`anvil-api-ADR-007`).
  *
  * <p>Built lazily on the first occupied-octant random query so unread sections incur zero extra
  * heap and zero load CPU. Executes pure direct {@link ByteBuffer} point queries without copying
@@ -120,8 +120,8 @@ public final class LcaDeltaRoaringReadIndex {
      * Builds an immutable {@code R5b} read index using {@link #DEFAULT_MIN_RUNS_FOR_SKIP}.
      *
      * @param slabBuf          off-heap or heap {@link ByteBuffer} backing the section payload
-     * @param payloadOffset    start byte offset of the Mode A block payload within {@code slabBuf}
-     * @param payloadLength    byte length of the Mode A block payload
+     * @param payloadOffset    start byte offset of the `.lca` block payload within {@code slabBuf}
+     * @param payloadLength    byte length of the `.lca` block payload
      * @param containerOffsets unsigned 16-bit container start offsets relative to {@code payloadOffset}
      * @param activeWords      number of active 64-voxel words ({@code 0..64})
      * @return immutable read index safe for racy {@code volatile} publication
@@ -139,8 +139,8 @@ public final class LcaDeltaRoaringReadIndex {
      * Builds an immutable {@code R5b} read index with a caller-specified skip-table threshold.
      *
      * @param slabBuf          off-heap or heap {@link ByteBuffer} backing the section payload
-     * @param payloadOffset    start byte offset of the Mode A block payload within {@code slabBuf}
-     * @param payloadLength    byte length of the Mode A block payload
+     * @param payloadOffset    start byte offset of the `.lca` block payload within {@code slabBuf}
+     * @param payloadLength    byte length of the `.lca` block payload
      * @param containerOffsets unsigned 16-bit container start offsets relative to {@code payloadOffset}
      * @param activeWords      number of active 64-voxel words ({@code 0..64})
      * @param minRunsForSkip   minimum run/element count required to emit per-word skip entries
@@ -566,8 +566,8 @@ public final class LcaDeltaRoaringReadIndex {
      * for an active curve index directly against {@code slabBuf} with zero heap copies.
      *
      * @param slabBuf          off-heap or heap {@link ByteBuffer} backing the section payload
-     * @param payloadOffset    start byte offset of the Mode A block payload within {@code slabBuf}
-     * @param payloadLength    byte length of the Mode A block payload
+     * @param payloadOffset    start byte offset of the `.lca` block payload within {@code slabBuf}
+     * @param payloadLength    byte length of the `.lca` block payload
      * @param containerOffsets unsigned 16-bit container start offsets relative to {@code payloadOffset}
      * @param activeIdx        active curve voxel index ({@code 0 <= activeIdx < activeWords * 64})
      * @return section-local palette ordinal ({@code 0} if majority or out of range)
@@ -643,8 +643,8 @@ public final class LcaDeltaRoaringReadIndex {
      * from {@code paletteRuntimeIds}, reading directly from {@code slabBuf}.
      *
      * @param slabBuf           off-heap or heap {@link ByteBuffer} backing the section payload
-     * @param payloadOffset     start byte offset of the Mode A block payload within {@code slabBuf}
-     * @param payloadLength     byte length of the Mode A block payload
+     * @param payloadOffset     start byte offset of the `.lca` block payload within {@code slabBuf}
+     * @param payloadLength     byte length of the `.lca` block payload
      * @param containerOffsets  unsigned 16-bit container start offsets relative to {@code payloadOffset}
      * @param wordIdx           active 64-voxel word index ({@code 0 <= wordIdx < activeWords})
      * @param paletteRuntimeIds section palette runtime state IDs ({@code paletteRuntimeIds[0]} = majority)

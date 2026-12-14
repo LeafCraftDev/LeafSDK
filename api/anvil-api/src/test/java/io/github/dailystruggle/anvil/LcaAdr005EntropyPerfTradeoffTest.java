@@ -1052,17 +1052,12 @@ class LcaAdr005EntropyPerfTradeoffTest {
 
     private record LightSample(byte[] nibs, byte[] packedLight, boolean isSky) {}
 
-    private record Lcd2Streams(int regionIdx, byte[] lit, byte[] cmd, byte[] off, int rawBodyLen, int headerLen, byte[] fullChunkFrame) {}
-
     private record CorpusData(
             int regionCount,
             int chunkCount,
-            long totalModeBWholeChunkBytes,
             List<long[]> heightmaps,
             List<LightSample> skySamples,
-            List<LightSample> blkSamples,
-            List<Lcd2Streams> lcd2Chunks,
-            List<LcaSectionCodec.AtomicDictState> regionDicts
+            List<LightSample> blkSamples
     ) {}
 
     private static CorpusData loadCorpus() throws IOException {
@@ -1073,7 +1068,11 @@ class LcaAdr005EntropyPerfTradeoffTest {
         if (Files.isDirectory(liveRegionDir)) {
             List<Path> allRegs = new ArrayList<>();
             try (DirectoryStream<Path> ds = Files.newDirectoryStream(liveRegionDir, "*.lca")) {
-                for (Path p : ds) allRegs.add(p);
+                for (Path p : ds) {
+                    if (isSupportedLiveLca(p)) {
+                        allRegs.add(p);
+                    }
+                }
             }
             allRegs.sort(Comparator.comparing(p -> p.getFileName().toString()));
             if (!allRegs.isEmpty()) {
@@ -1083,25 +1082,31 @@ class LcaAdr005EntropyPerfTradeoffTest {
         return buildSyntheticCorpus();
     }
 
+    private static boolean isSupportedLiveLca(Path p) {
+        try (FileChannel ch = FileChannel.open(p, StandardOpenOption.READ)) {
+            if (ch.size() < 64) return false;
+            java.nio.ByteBuffer hdr = java.nio.ByteBuffer.allocate(16);
+            while (hdr.hasRemaining() && ch.read(hdr) >= 0) {}
+            return hdr.position() >= 12 && (hdr.get(0x0B) & 0x08) == 0;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
     private static CorpusData loadLiveCorpus(List<Path> allRegs) throws IOException {
         int maxRegions = Math.min(12, allRegs.size());
         int stride = Math.max(1, allRegs.size() / maxRegions);
         List<long[]> heightmaps = new ArrayList<>();
         List<LightSample> skySamples = new ArrayList<>();
         List<LightSample> blkSamples = new ArrayList<>();
-        List<Lcd2Streams> lcd2Chunks = new ArrayList<>();
-        List<LcaSectionCodec.AtomicDictState> regionDicts = new ArrayList<>();
         Map<String, Byte> lightClassCache = new HashMap<>(4096);
-        long totalModeBWholeChunkBytes = 0;
         int regionCount = 0;
         int chunkCount = 0;
 
         for (int rIdx = 0; rIdx < allRegs.size() && regionCount < maxRegions; rIdx += stride) {
             Path regPath = allRegs.get(rIdx);
             byte[] regBytes = Files.readAllBytes(regPath);
-            LcaSectionCodec.AtomicDictState regDict = new LcaSectionCodec.AtomicDictState();
-            int regSlot = regionCount++;
-            regionDicts.add(regDict);
+            regionCount++;
 
             try (FileChannel ch = FileChannel.open(regPath, StandardOpenOption.READ)) {
                 int chunksInReg = 0;
@@ -1170,87 +1175,18 @@ class LcaAdr005EntropyPerfTradeoffTest {
                             if (skyNonConst) skySamples.add(new LightSample(skyNibs, packedLight, true));
                             if (blkNonConst) blkSamples.add(new LightSample(blkNibs, packedLight, false));
                         }
-
-                        // 3. Extract raw LCD2 streams from uncompressed ChunkFrame body
-                        byte[] cf = snap.chunkFrame();
-                        int hdrLen = snap.sectionDirectoryEnd();
-                        int bodyLen = cf.length - hdrLen;
-                        if (bodyLen > 16) {
-                            byte[] lcd2Frame = LcaSectionCodec.encodeAtomicDictBody(cf, hdrLen, bodyLen, regDict, true);
-                            totalModeBWholeChunkBytes += hdrLen + lcd2Frame.length;
-                            Lcd2Streams extracted = extractLcd2Streams(regSlot, cf, hdrLen, lcd2Frame, regDict);
-                            if (extracted != null) {
-                                lcd2Chunks.add(extracted);
-                            }
-                        }
                     }
                 }
             }
         }
-        return new CorpusData(regionCount, chunkCount, totalModeBWholeChunkBytes,
-                heightmaps, skySamples, blkSamples, lcd2Chunks, regionDicts);
+        return new CorpusData(regionCount, chunkCount, heightmaps, skySamples, blkSamples);
     }
 
-    private static Lcd2Streams extractLcd2Streams(
-            int regSlot, byte[] cf, int hdrLen, byte[] lcd2Frame, LcaSectionCodec.AtomicDictState dict
-    ) throws CorruptRegionEntryException {
-        if (lcd2Frame.length < 9 || (lcd2Frame[0] & 0xFF) != 0x4C || (lcd2Frame[1] & 0xFF) != 0x44) return null;
-        int flags = lcd2Frame[2] & 0xFF;
-        if ((flags & 0x04) != 0) return null; // raw passthrough
-        int compBodyLen = ((lcd2Frame[3] & 0xFF) << 16) | ((lcd2Frame[4] & 0xFF) << 8) | (lcd2Frame[5] & 0xFF);
-        int limit = Math.min(compBodyLen, lcd2Frame.length);
-        int pos = 9;
-        int seqCount = LcaSectionCodec.readVarInt(lcd2Frame, pos, limit);
-        pos += LcaSectionCodec.varIntLen(seqCount);
-        int litTotal = LcaSectionCodec.readVarInt(lcd2Frame, pos, limit);
-        pos += LcaSectionCodec.varIntLen(litTotal);
-        int offTotal = LcaSectionCodec.readVarInt(lcd2Frame, pos, limit);
-        pos += LcaSectionCodec.varIntLen(offTotal);
-
-        byte[] lit = new byte[litTotal];
-        if ((flags & 0x01) != 0) {
-            int cLen = LcaSectionCodec.readVarInt(lcd2Frame, pos, limit);
-            pos += LcaSectionCodec.varIntLen(cLen);
-            int[] dec = buildDecodeTable12FromLens(dict.litLen);
-            LcaSectionCodec.decodeHuffmanStream12(lcd2Frame, pos, cLen, dec, lit, litTotal);
-            pos += cLen;
-        } else {
-            System.arraycopy(lcd2Frame, pos, lit, 0, litTotal);
-            pos += litTotal;
-        }
-
-        byte[] cmd = new byte[seqCount];
-        if ((flags & 0x02) != 0) {
-            int cLen = LcaSectionCodec.readVarInt(lcd2Frame, pos, limit);
-            pos += LcaSectionCodec.varIntLen(cLen);
-            int[] dec = buildDecodeTable12FromLens(dict.cmdLen);
-            LcaSectionCodec.decodeHuffmanStream12(lcd2Frame, pos, cLen, dec, cmd, seqCount);
-            pos += cLen;
-        } else {
-            System.arraycopy(lcd2Frame, pos, cmd, 0, seqCount);
-            pos += seqCount;
-        }
-
-        byte[] off = new byte[offTotal];
-        if ((flags & 0x08) != 0) {
-            int cLen = LcaSectionCodec.readVarInt(lcd2Frame, pos, limit);
-            pos += LcaSectionCodec.varIntLen(cLen);
-            int[] dec = buildDecodeTable12FromLens(dict.offLen);
-            LcaSectionCodec.decodeHuffmanStream12(lcd2Frame, pos, cLen, dec, off, offTotal);
-        } else {
-            System.arraycopy(lcd2Frame, pos, off, 0, offTotal);
-        }
-        return new Lcd2Streams(regSlot, lit, cmd, off, cf.length - hdrLen, hdrLen, cf);
-    }
-
-    private static CorpusData buildSyntheticCorpus() throws IOException {
+    private static CorpusData buildSyntheticCorpus() {
         Random rng = new Random(0x5EED_0005L);
         List<long[]> heightmaps = new ArrayList<>();
         List<LightSample> skySamples = new ArrayList<>();
         List<LightSample> blkSamples = new ArrayList<>();
-        List<Lcd2Streams> lcd2Chunks = new ArrayList<>();
-        LcaSectionCodec.AtomicDictState dict = new LcaSectionCodec.AtomicDictState();
-        long totalModeB = 0;
         for (int c = 0; c < 32; c++) {
             int[] cols = new int[256];
             int baseH = 64 + (c % 5) * 12;
@@ -1282,17 +1218,8 @@ class LcaAdr005EntropyPerfTradeoffTest {
             }
             skySamples.add(new LightSample(hatSky, packedLight, true));
             blkSamples.add(new LightSample(hatBlk, packedLight, false));
-
-            byte[] fakeCf = new byte[2400];
-            for (int i = 0; i < fakeCf.length; i++) {
-                fakeCf[i] = (byte) ((i % 7 == 0) ? rng.nextInt(256) : (i % 13));
-            }
-            byte[] lcd2 = LcaSectionCodec.encodeAtomicDictBody(fakeCf, 16, fakeCf.length - 16, dict, true);
-            totalModeB += 16 + lcd2.length;
-            Lcd2Streams s = extractLcd2Streams(0, fakeCf, 16, lcd2, dict);
-            if (s != null) lcd2Chunks.add(s);
         }
-        return new CorpusData(1, 32, totalModeB, heightmaps, skySamples, blkSamples, lcd2Chunks, List.of(dict));
+        return new CorpusData(1, 32, heightmaps, skySamples, blkSamples);
     }
 
     // =========================================================================
@@ -1300,79 +1227,12 @@ class LcaAdr005EntropyPerfTradeoffTest {
     // =========================================================================
 
     @Test
-    @DisplayName("Empirical Ratio vs. Encode/Decode Latency Benchmark for Candidates A, B, C, D")
+    @DisplayName("Empirical Ratio vs. Encode/Decode Latency Benchmark for Candidates A and B")
     void benchmarkAllAdr005Candidates() throws Exception {
         CorpusData corpus = loadCorpus();
         assertTrue(corpus.chunkCount > 0, "Corpus must contain at least 1 chunk");
-        double avgModeBChunkBytes = (double) corpus.totalModeBWholeChunkBytes / corpus.chunkCount;
 
-        // ---------------------------------------------------------------------
-        // BASELINE REFERENCE: Whole-Chunk LCD2 Mode B Decode & Encode Latency
-        // ---------------------------------------------------------------------
         int warmup = 8;
-        int iters = 25;
-        List<byte[]> encodedLcd2Frames = new ArrayList<>(corpus.lcd2Chunks.size());
-        List<int[]> regLitDec = new ArrayList<>();
-        List<int[]> regCmdDec = new ArrayList<>();
-        List<int[]> regOffDec = new ArrayList<>();
-        for (LcaSectionCodec.AtomicDictState d : corpus.regionDicts) {
-            regLitDec.add(buildDecodeTable12FromLens(d.litLen));
-            regCmdDec.add(buildDecodeTable12FromLens(d.cmdLen));
-            regOffDec.add(buildDecodeTable12FromLens(d.offLen));
-        }
-
-        // Pre-encode whole chunks for LCD2 decode timing
-        for (Lcd2Streams s : corpus.lcd2Chunks) {
-            LcaSectionCodec.AtomicDictState d = corpus.regionDicts.get(s.regionIdx);
-            byte[] enc = LcaSectionCodec.encodeAtomicDictBody(s.fullChunkFrame, s.headerLen, s.rawBodyLen, d, false);
-            encodedLcd2Frames.add(enc);
-        }
-
-        long sink = 0;
-        // Measure baseline LCD2 whole-chunk encode
-        for (int w = 0; w < warmup; w++) {
-            for (Lcd2Streams s : corpus.lcd2Chunks) {
-                sink += LcaSectionCodec.encodeAtomicDictBody(
-                        s.fullChunkFrame, s.headerLen, s.rawBodyLen, corpus.regionDicts.get(s.regionIdx), false).length;
-            }
-        }
-        long t0 = System.nanoTime();
-        for (int it = 0; it < iters; it++) {
-            for (Lcd2Streams s : corpus.lcd2Chunks) {
-                sink += LcaSectionCodec.encodeAtomicDictBody(
-                        s.fullChunkFrame, s.headerLen, s.rawBodyLen, corpus.regionDicts.get(s.regionIdx), false).length;
-            }
-        }
-        double baseLcd2EncUs = (System.nanoTime() - t0) / 1000.0 / (iters * corpus.lcd2Chunks.size());
-
-        // Measure baseline LCD2 whole-chunk decode (Huffman + LZ77)
-        List<LcaSectionCodec.ParsedHeaderAndDict> parsedDicts = new ArrayList<>();
-        for (LcaSectionCodec.AtomicDictState d : corpus.regionDicts) {
-            byte[] arenaCopy = Arrays.copyOf(d.arena, d.usedBytes);
-            parsedDicts.add(new LcaSectionCodec.ParsedHeaderAndDict(
-                    2, 0, 0, 0, -4, 24, 0, 0, 0L,
-                    List.of(), List.of(), List.of(), List.of(), List.of(), arenaCopy));
-        }
-        for (int w = 0; w < warmup; w++) {
-            for (int i = 0; i < encodedLcd2Frames.size(); i++) {
-                Lcd2Streams s = corpus.lcd2Chunks.get(i);
-                byte[] dec = LcaSectionCodec.decodeAtomicDictBody(
-                        encodedLcd2Frames.get(i), 0, 0, 0, encodedLcd2Frames.get(i).length,
-                        parsedDicts.get(s.regionIdx));
-                sink += dec.length;
-            }
-        }
-        t0 = System.nanoTime();
-        for (int it = 0; it < iters; it++) {
-            for (int i = 0; i < encodedLcd2Frames.size(); i++) {
-                Lcd2Streams s = corpus.lcd2Chunks.get(i);
-                byte[] dec = LcaSectionCodec.decodeAtomicDictBody(
-                        encodedLcd2Frames.get(i), 0, 0, 0, encodedLcd2Frames.get(i).length,
-                        parsedDicts.get(s.regionIdx));
-                sink += dec.length;
-            }
-        }
-        double baseLcd2DecUs = (System.nanoTime() - t0) / 1000.0 / (iters * encodedLcd2Frames.size());
 
         // ---------------------------------------------------------------------
         // STUDY A: 16x16 Heightmaps (Baseline 1D vs A1 MED-2D Byte-RLE vs A2 MED-2D RC)
@@ -1385,11 +1245,7 @@ class LcaAdr005EntropyPerfTradeoffTest {
         List<byte[]> hmBase = new ArrayList<>(corpus.heightmaps.size());
         List<byte[]> hmA1 = new ArrayList<>(corpus.heightmaps.size());
         List<byte[]> hmA2 = new ArrayList<>(corpus.heightmaps.size());
-        long hmBaseModeA = 0, hmA1ModeA = 0, hmA2ModeA = 0;
-        long hmBaseModeB = 0, hmA1ModeB = 0, hmA2ModeB = 0;
-        LcaSectionCodec.AtomicDictState hmDictBase = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState hmDictA1 = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState hmDictA2 = new LcaSectionCodec.AtomicDictState();
+        long hmBaseBytes = 0, hmA1Bytes = 0, hmA2Bytes = 0;
 
         for (long[] hm : corpus.heightmaps) {
             byte[] b0 = LcaRegionWriter.LcaLiveArchive.encodeDeltaHeightmapLongs(hm);
@@ -1402,12 +1258,9 @@ class LcaAdr005EntropyPerfTradeoffTest {
             hmBase.add(b0);
             hmA1.add(b1);
             hmA2.add(b2);
-            hmBaseModeA += b0.length;
-            hmA1ModeA += b1.length;
-            hmA2ModeA += b2.length;
-            hmBaseModeB += LcaSectionCodec.encodeAtomicDictBody(b0, 0, b0.length, hmDictBase, true).length;
-            hmA1ModeB += LcaSectionCodec.encodeAtomicDictBody(b1, 0, b1.length, hmDictA1, true).length;
-            hmA2ModeB += LcaSectionCodec.encodeAtomicDictBody(b2, 0, b2.length, hmDictA2, true).length;
+            hmBaseBytes += b0.length;
+            hmA1Bytes += b1.length;
+            hmA2Bytes += b2.length;
         }
 
         int hmIters = 100;
@@ -1461,12 +1314,7 @@ class LcaAdr005EntropyPerfTradeoffTest {
         int[] curveH3 = LcaSectionCodec.CURVE_TO_YZX[LcaSectionCodec.CURVE_H3];
         int[] curveYH2 = LcaSectionCodec.CURVE_TO_YZX[LcaSectionCodec.CURVE_Y_H2];
 
-        long lV2ModeA = 0, lAdr4ModeA = 0, lB1ModeA = 0, lB2ModeA = 0;
-        long lV2ModeB = 0, lAdr4ModeB = 0, lB1ModeB = 0, lB2ModeB = 0;
-        LcaSectionCodec.AtomicDictState lDictV2 = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState lDictAdr4 = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState lDictB1 = new LcaSectionCodec.AtomicDictState();
-        LcaSectionCodec.AtomicDictState lDictB2 = new LcaSectionCodec.AtomicDictState();
+        long lV2Bytes = 0, lAdr4Bytes = 0, lB1Bytes = 0, lB2Bytes = 0;
 
         for (LightSample ls : allLight) {
             int[] curve = ls.isSky ? curveYH2 : curveH3;
@@ -1505,15 +1353,10 @@ class LcaAdr005EntropyPerfTradeoffTest {
             lB1OctBit.add(b1);
             lB2OctRc.add(b2);
 
-            lV2ModeA += v2g.length;
-            lAdr4ModeA += adr4Best.length;
-            lB1ModeA += b1Best.length;
-            lB2ModeA += b2Best.length;
-
-            lV2ModeB += LcaSectionCodec.encodeAtomicDictBody(v2g, 0, v2g.length, lDictV2, true).length;
-            lAdr4ModeB += LcaSectionCodec.encodeAtomicDictBody(adr4Best, 0, adr4Best.length, lDictAdr4, true).length;
-            lB1ModeB += LcaSectionCodec.encodeAtomicDictBody(b1Best, 0, b1Best.length, lDictB1, true).length;
-            lB2ModeB += LcaSectionCodec.encodeAtomicDictBody(b2Best, 0, b2Best.length, lDictB2, true).length;
+            lV2Bytes += v2g.length;
+            lAdr4Bytes += adr4Best.length;
+            lB1Bytes += b1Best.length;
+            lB2Bytes += b2Best.length;
         }
 
         int lightIters = 10;
@@ -1551,248 +1394,35 @@ class LcaAdr005EntropyPerfTradeoffTest {
             return s;
         });
 
-        // ---------------------------------------------------------------------
-        // STUDY C: LCD2 Mode B Entropy Stage (Frozen Huff12 vs C1 cmdRC vs C2 FullRC vs C3 PerChunk Huff12)
-        // ---------------------------------------------------------------------
-        int[] probs24 = new int[24];
-        int[] probs256 = new int[256];
-        byte[] huffScratch = new byte[1 << 18];
-        byte[] decOut = new byte[1 << 18];
-
-        long cBaseLitBytes = 0, cBaseCmdBytes = 0, cBaseOffBytes = 0;
-        long c1CmdRcBytes = 0;
-        long c2LitRcBytes = 0, c2OffRcBytes = 0;
-        long c3LitHuffBytes = 0, c3CmdHuffBytes = 0, c3OffHuffBytes = 0;
-
-        List<byte[]> encBaseLit = new ArrayList<>(), encBaseCmd = new ArrayList<>(), encBaseOff = new ArrayList<>();
-        List<byte[]> encC1Cmd = new ArrayList<>();
-        List<byte[]> encC2Lit = new ArrayList<>(), encC2Off = new ArrayList<>();
-        List<byte[]> encC3Lit = new ArrayList<>(), encC3Cmd = new ArrayList<>(), encC3Off = new ArrayList<>();
-        List<int[]> c3LitDec = new ArrayList<>(), c3CmdDec = new ArrayList<>(), c3OffDec = new ArrayList<>();
-
-        for (Lcd2Streams s : corpus.lcd2Chunks) {
-            LcaSectionCodec.AtomicDictState d = corpus.regionDicts.get(s.regionIdx);
-
-            // Baseline frozen 12-bit Huffman
-            int bl = LcaSectionCodec.encodeHuffmanStream12(s.lit, s.lit.length, d.litCode, d.litLen, huffScratch, 0);
-            byte[] blArr = Arrays.copyOf(huffScratch, bl);
-            LcaSectionCodec.decodeHuffmanStream12(blArr, 0, bl, regLitDec.get(s.regionIdx), decOut, s.lit.length);
-            assertArrayEquals(s.lit, Arrays.copyOf(decOut, s.lit.length), "LCD2 base lit mismatch");
-            cBaseLitBytes += Math.min(bl, s.lit.length);
-            encBaseLit.add(blArr);
-
-            int bc = LcaSectionCodec.encodeHuffmanStream12(s.cmd, s.cmd.length, d.cmdCode, d.cmdLen, huffScratch, 0);
-            byte[] bcArr = Arrays.copyOf(huffScratch, bc);
-            LcaSectionCodec.decodeHuffmanStream12(bcArr, 0, bc, regCmdDec.get(s.regionIdx), decOut, s.cmd.length);
-            assertArrayEquals(s.cmd, Arrays.copyOf(decOut, s.cmd.length), "LCD2 base cmd mismatch");
-            cBaseCmdBytes += Math.min(bc, s.cmd.length);
-            encBaseCmd.add(bcArr);
-
-            int bo = LcaSectionCodec.encodeHuffmanStream12(s.off, s.off.length, d.offCode, d.offLen, huffScratch, 0);
-            byte[] boArr = Arrays.copyOf(huffScratch, bo);
-            LcaSectionCodec.decodeHuffmanStream12(boArr, 0, bo, regOffDec.get(s.regionIdx), decOut, s.off.length);
-            assertArrayEquals(s.off, Arrays.copyOf(decOut, s.off.length), "LCD2 base off mismatch");
-            cBaseOffBytes += Math.min(bo, s.off.length);
-            encBaseOff.add(boArr);
-
-            // C1: Bitfield RC on cmdStream
-            byte[] cmdRc = encodeCmdBitfieldRc(s.cmd, s.cmd.length, rcEnc, probs24);
-            decodeCmdBitfieldRc(cmdRc, s.cmd.length, rcDec, probs24, decOut);
-            assertArrayEquals(s.cmd, Arrays.copyOf(decOut, s.cmd.length), "LCD2 C1 cmdRC mismatch");
-            c1CmdRcBytes += Math.min(cmdRc.length, s.cmd.length);
-            encC1Cmd.add(cmdRc);
-
-            // C2: Full RC on lit + off (plus C1 cmd)
-            byte[] litRc = encodeByteStreamBinaryTreeRc(s.lit, s.lit.length, rcEnc, probs256);
-            decodeByteStreamBinaryTreeRc(litRc, s.lit.length, rcDec, probs256, decOut);
-            assertArrayEquals(s.lit, Arrays.copyOf(decOut, s.lit.length), "LCD2 C2 litRC mismatch");
-            c2LitRcBytes += Math.min(litRc.length, s.lit.length);
-            encC2Lit.add(litRc);
-
-            byte[] offRc = encodeByteStreamBinaryTreeRc(s.off, s.off.length, rcEnc, probs256);
-            decodeByteStreamBinaryTreeRc(offRc, s.off.length, rcDec, probs256, decOut);
-            assertArrayEquals(s.off, Arrays.copyOf(decOut, s.off.length), "LCD2 C2 offRC mismatch");
-            c2OffRcBytes += Math.min(offRc.length, s.off.length);
-            encC2Off.add(offRc);
-
-            // C3: Per-chunk re-trained 12-bit Huffman (including sparse header cost!)
-            int[] fL = new int[256], lL = new int[256], cL = new int[256];
-            for (byte b : s.lit) fL[b & 0xFF]++;
-            LcaSectionCodec.buildLengthLimitedHuffman12(fL, lL, cL);
-            int c3l = LcaSectionCodec.encodeHuffmanStream12(s.lit, s.lit.length, cL, lL, huffScratch, 0);
-            int c3lHdr = sparseHuffHeaderBytes(lL);
-            c3LitHuffBytes += Math.min(c3l + c3lHdr, Math.min(bl, s.lit.length));
-            encC3Lit.add(Arrays.copyOf(huffScratch, c3l));
-            c3LitDec.add(buildDecodeTable12FromLens(lL));
-
-            int[] fC = new int[256], lC = new int[256], cC = new int[256];
-            for (byte b : s.cmd) fC[b & 0xFF]++;
-            LcaSectionCodec.buildLengthLimitedHuffman12(fC, lC, cC);
-            int c3c = LcaSectionCodec.encodeHuffmanStream12(s.cmd, s.cmd.length, cC, lC, huffScratch, 0);
-            int c3cHdr = sparseHuffHeaderBytes(lC);
-            c3CmdHuffBytes += Math.min(c3c + c3cHdr, Math.min(bc, s.cmd.length));
-            encC3Cmd.add(Arrays.copyOf(huffScratch, c3c));
-            c3CmdDec.add(buildDecodeTable12FromLens(lC));
-
-            int[] fO = new int[256], lO = new int[256], cO = new int[256];
-            for (byte b : s.off) fO[b & 0xFF]++;
-            LcaSectionCodec.buildLengthLimitedHuffman12(fO, lO, cO);
-            int c3o = LcaSectionCodec.encodeHuffmanStream12(s.off, s.off.length, cO, lO, huffScratch, 0);
-            int c3oHdr = sparseHuffHeaderBytes(lO);
-            c3OffHuffBytes += Math.min(c3o + c3oHdr, Math.min(bo, s.off.length));
-            encC3Off.add(Arrays.copyOf(huffScratch, c3o));
-            c3OffDec.add(buildDecodeTable12FromLens(lO));
-        }
-
-        int nLcd = corpus.lcd2Chunks.size();
-        double cBaseHuffDecUs = benchUs(warmup, iters, nLcd, () -> {
-            long s = 0;
-            for (int i = 0; i < nLcd; i++) {
-                Lcd2Streams st = corpus.lcd2Chunks.get(i);
-                LcaSectionCodec.decodeHuffmanStream12(encBaseLit.get(i), 0, encBaseLit.get(i).length, regLitDec.get(st.regionIdx), decOut, st.lit.length);
-                LcaSectionCodec.decodeHuffmanStream12(encBaseCmd.get(i), 0, encBaseCmd.get(i).length, regCmdDec.get(st.regionIdx), decOut, st.cmd.length);
-                LcaSectionCodec.decodeHuffmanStream12(encBaseOff.get(i), 0, encBaseOff.get(i).length, regOffDec.get(st.regionIdx), decOut, st.off.length);
-                s += decOut[0];
-            }
-            return s;
-        });
-        double c1DecUs = benchUs(warmup, iters, nLcd, () -> {
-            long s = 0;
-            for (int i = 0; i < nLcd; i++) {
-                Lcd2Streams st = corpus.lcd2Chunks.get(i);
-                LcaSectionCodec.decodeHuffmanStream12(encBaseLit.get(i), 0, encBaseLit.get(i).length, regLitDec.get(st.regionIdx), decOut, st.lit.length);
-                decodeCmdBitfieldRc(encC1Cmd.get(i), st.cmd.length, rcDec, probs24, decOut);
-                LcaSectionCodec.decodeHuffmanStream12(encBaseOff.get(i), 0, encBaseOff.get(i).length, regOffDec.get(st.regionIdx), decOut, st.off.length);
-                s += decOut[0];
-            }
-            return s;
-        });
-        double c2DecUs = benchUs(warmup, iters, nLcd, () -> {
-            long s = 0;
-            for (int i = 0; i < nLcd; i++) {
-                Lcd2Streams st = corpus.lcd2Chunks.get(i);
-                decodeByteStreamBinaryTreeRc(encC2Lit.get(i), st.lit.length, rcDec, probs256, decOut);
-                decodeCmdBitfieldRc(encC1Cmd.get(i), st.cmd.length, rcDec, probs24, decOut);
-                decodeByteStreamBinaryTreeRc(encC2Off.get(i), st.off.length, rcDec, probs256, decOut);
-                s += decOut[0];
-            }
-            return s;
-        });
-        // C3 decode includes rebuilding the 4K LUT when per-chunk tables are used
-        double c3DecNoBuildUs = benchUs(warmup, iters, nLcd, () -> {
-            long s = 0;
-            for (int i = 0; i < nLcd; i++) {
-                Lcd2Streams st = corpus.lcd2Chunks.get(i);
-                LcaSectionCodec.decodeHuffmanStream12(encC3Lit.get(i), 0, encC3Lit.get(i).length, c3LitDec.get(i), decOut, st.lit.length);
-                LcaSectionCodec.decodeHuffmanStream12(encC3Cmd.get(i), 0, encC3Cmd.get(i).length, c3CmdDec.get(i), decOut, st.cmd.length);
-                LcaSectionCodec.decodeHuffmanStream12(encC3Off.get(i), 0, encC3Off.get(i).length, c3OffDec.get(i), decOut, st.off.length);
-                s += decOut[0];
-            }
-            return s;
-        });
-        double c3TableBuildUs = benchUs(warmup, iters, nLcd, () -> {
-            long s = 0;
-            for (int i = 0; i < nLcd; i++) {
-                Lcd2Streams st = corpus.lcd2Chunks.get(i);
-                LcaSectionCodec.AtomicDictState d = corpus.regionDicts.get(st.regionIdx);
-                s += buildDecodeTable12FromLens(d.litLen)[0];
-                s += buildDecodeTable12FromLens(d.cmdLen)[0];
-                s += buildDecodeTable12FromLens(d.offLen)[0];
-            }
-            return s;
-        });
-
-        // ---------------------------------------------------------------------
-        // STUDY D: Non-Mutating Cost Estimator (sum(litLen[b])) vs Double-LCD2 Trial
-        // ---------------------------------------------------------------------
-        // Compare exact double-LCD2 trial time vs single-pass litLen[b] estimator + 1 LCD2 encode
-        double doubleLcd2Us = baseLcd2EncUs * 2.0;
-        double estCostOnlyUs = benchUs(warmup, iters, nLcd, () -> {
-            long s = 0;
-            for (Lcd2Streams st : corpus.lcd2Chunks) {
-                int[] litLen = corpus.regionDicts.get(st.regionIdx).litLen;
-                byte[] cf = st.fullChunkFrame;
-                long bits = 0;
-                for (int i = st.headerLen; i < cf.length; i++) {
-                    int l = litLen[cf[i] & 0xFF];
-                    bits += (l > 0 ? l : 12);
-                }
-                s += bits;
-            }
-            return s;
-        });
-        double singleLcd2PlusEstUs = baseLcd2EncUs + estCostOnlyUs * 2.0; // score both candidates, encode winner once
-
-        // ---------------------------------------------------------------------
-        // PRINT COMPREHENSIVE EVIDENCE TABLE
-        // ---------------------------------------------------------------------
-        long cBaseTotal = cBaseLitBytes + cBaseCmdBytes + cBaseOffBytes;
-        long c1Total = cBaseLitBytes + c1CmdRcBytes + cBaseOffBytes;
-        long c2Total = c2LitRcBytes + c1CmdRcBytes + c2OffRcBytes;
-        long c3Total = c3LitHuffBytes + c3CmdHuffBytes + c3OffHuffBytes;
         double lightSecsPerChunk = (double) allLight.size() / corpus.chunkCount;
 
         System.out.printf(Locale.ROOT,
                 "%n==============================================================================================%n"
                         + "=== [anvil-api-ADR-005] EMPIRICAL RATIO VS. LATENCY BENCHMARK (%d regions, %d chunks) ===%n"
-                        + "  Baseline Whole-Chunk Mode B : avg %.1f B/chunk | LCD2 Enc=%.2f us/chunk | LCD2 Dec=%.2f us/chunk (sink=%d)%n"
                         + "----------------------------------------------------------------------------------------------%n"
                         + "  [STUDY A] 16x16 Heightmaps (n=%d chunks)%n"
-                        + "    Base (1D Delta+RLE)     : ModeA=%,7d B | ModeB=%,7d B | Enc=%6.2f us | Dec=%6.2f us%n"
-                        + "    A1   (MED-2D + ByteRLE) : ModeA=%,7d B (%+6.2f%%) | ModeB=%,7d B (%+6.2f%%, whole=%+5.2f%%) | Enc=%6.2f us | Dec=%6.2f us (%+.2f us)%n"
-                        + "    A2   (MED-2D + 12CtxRC) : ModeA=%,7d B (%+6.2f%%) | ModeB=%,7d B (%+6.2f%%, whole=%+5.2f%%) | Enc=%6.2f us | Dec=%6.2f us (%+.2f us)%n"
+                        + "    Base (1D Delta+RLE)     : Bytes=%,7d B | Enc=%6.2f us | Dec=%6.2f us%n"
+                        + "    A1   (MED-2D + ByteRLE) : Bytes=%,7d B (%+6.2f%%) | Enc=%6.2f us | Dec=%6.2f us (%+.2f us)%n"
+                        + "    A2   (MED-2D + 12CtxRC) : Bytes=%,7d B (%+6.2f%%) | Enc=%6.2f us | Dec=%6.2f us (%+.2f us)%n"
                         + "----------------------------------------------------------------------------------------------%n"
                         + "  [STUDY B] Eikonal Light Residuals (n=%d non-const secs: %d Sky + %d Blk, %.2f secs/chunk)%n"
                         + "    Eikonal BFS Predictor   : %.2f us/sec (%.2f us/chunk)%n"
-                        + "    Base v2 (GrayPlanes)    : ModeA=%,8d B | ModeB=%,8d B%n"
-                        + "    ADR-004 (Eik+GrayPlanes): ModeA=%,8d B (%+6.2f%%) | ModeB=%,8d B (%+6.2f%%) | ResDec=%6.2f us/sec (%6.2f us/chunk)%n"
-                        + "    B1 (Eik+OctantBitmask)  : ModeA=%,8d B (%+6.2f%% vs ADR4) | ModeB=%,8d B (%+6.2f%% vs ADR4, whole=%+5.2f%%) | ResDec=%6.2f us/sec (%+.2f us/chunk)%n"
-                        + "    B2 (Eik+OctantSignedRC) : ModeA=%,8d B (%+6.2f%% vs ADR4) | ModeB=%,8d B (%+6.2f%% vs ADR4, whole=%+5.2f%%) | ResDec=%6.2f us/sec (%+.2f us/chunk)%n"
-                        + "----------------------------------------------------------------------------------------------%n"
-                        + "  [STUDY C] Mode B (LCD2) Entropy Stage (n=%d chunks across %d regions)%n"
-                        + "    Base (Frozen 384B Huff) : Total=%,9d B (lit=%,d cmd=%,d off=%,d) | EntDec=%6.2f us/chunk%n"
-                        + "    C1   (cmdStream RC only): Total=%,9d B (%+6.2f%%, whole=%+5.2f%%) | EntDec=%6.2f us/chunk (%+.2f us, %.2fx)%n"
-                        + "    C2   (Full 3-Stream RC) : Total=%,9d B (%+6.2f%%, whole=%+5.2f%%) | EntDec=%6.2f us/chunk (%+.2f us, %.2fx)%n"
-                        + "    C3   (PerChunk Huff12)  : Total=%,9d B (%+6.2f%%, whole=%+5.2f%%) | EntDec=%6.2f us + Build=%6.2f us = %6.2f us/chunk (%+.2f us)%n"
-                        + "----------------------------------------------------------------------------------------------%n"
-                        + "  [STUDY D] Non-Mutating Cost Estimator (Zero Wire Change, 0 us Decode Impact)%n"
-                        + "    Double-LCD2 Trial Enc   : %6.2f us/chunk%n"
-                        + "    Est (litLen[b]) + 1 LCD2: %6.2f us/chunk (EstOnly=%.2f us/cand, %.1f%% faster encode)%n"
+                        + "    Base v2 (GrayPlanes)    : Bytes=%,8d B%n"
+                        + "    ADR-004 (Eik+GrayPlanes): Bytes=%,8d B (%+6.2f%%) | ResDec=%6.2f us/sec (%6.2f us/chunk)%n"
+                        + "    B1 (Eik+OctantBitmask)  : Bytes=%,8d B (%+6.2f%% vs ADR4) | ResDec=%6.2f us/sec (%+.2f us/chunk)%n"
+                        + "    B2 (Eik+OctantSignedRC) : Bytes=%,8d B (%+6.2f%% vs ADR4) | ResDec=%6.2f us/sec (%+.2f us/chunk)%n"
                         + "==============================================================================================%n",
-                corpus.regionCount, corpus.chunkCount, avgModeBChunkBytes, baseLcd2EncUs, baseLcd2DecUs, sink,
+                corpus.regionCount, corpus.chunkCount,
                 corpus.heightmaps.size(),
-                hmBaseModeA, hmBaseModeB, hmBaseEncUs, hmBaseDecUs,
-                hmA1ModeA, pct(hmA1ModeA, hmBaseModeA), hmA1ModeB, pct(hmA1ModeB, hmBaseModeB),
-                100.0 * (hmA1ModeB - hmBaseModeB) / Math.max(1, corpus.totalModeBWholeChunkBytes),
-                hmA1EncUs, hmA1DecUs, hmA1DecUs - hmBaseDecUs,
-                hmA2ModeA, pct(hmA2ModeA, hmBaseModeA), hmA2ModeB, pct(hmA2ModeB, hmBaseModeB),
-                100.0 * (hmA2ModeB - hmBaseModeB) / Math.max(1, corpus.totalModeBWholeChunkBytes),
-                hmA2EncUs, hmA2DecUs, hmA2DecUs - hmBaseDecUs,
+                hmBaseBytes, hmBaseEncUs, hmBaseDecUs,
+                hmA1Bytes, pct(hmA1Bytes, hmBaseBytes), hmA1EncUs, hmA1DecUs, hmA1DecUs - hmBaseDecUs,
+                hmA2Bytes, pct(hmA2Bytes, hmBaseBytes), hmA2EncUs, hmA2DecUs, hmA2DecUs - hmBaseDecUs,
                 allLight.size(), corpus.skySamples.size(), corpus.blkSamples.size(), lightSecsPerChunk,
                 eikonalBfsUsPerSec, eikonalBfsUsPerSec * lightSecsPerChunk,
-                lV2ModeA, lV2ModeB,
-                lAdr4ModeA, pct(lAdr4ModeA, lV2ModeA), lAdr4ModeB, pct(lAdr4ModeB, lV2ModeB),
-                lAdr4DecUsPerSec, lAdr4DecUsPerSec * lightSecsPerChunk,
-                lB1ModeA, pct(lB1ModeA, lAdr4ModeA), lB1ModeB, pct(lB1ModeB, lAdr4ModeB),
-                100.0 * (lB1ModeB - lAdr4ModeB) / Math.max(1, corpus.totalModeBWholeChunkBytes),
-                lB1DecUsPerSec, (lB1DecUsPerSec - lAdr4DecUsPerSec) * lightSecsPerChunk,
-                lB2ModeA, pct(lB2ModeA, lAdr4ModeA), lB2ModeB, pct(lB2ModeB, lAdr4ModeB),
-                100.0 * (lB2ModeB - lAdr4ModeB) / Math.max(1, corpus.totalModeBWholeChunkBytes),
-                lB2DecUsPerSec, (lB2DecUsPerSec - lAdr4DecUsPerSec) * lightSecsPerChunk,
-                nLcd, corpus.regionCount,
-                cBaseTotal, cBaseLitBytes, cBaseCmdBytes, cBaseOffBytes, cBaseHuffDecUs,
-                c1Total, pct(c1Total, cBaseTotal),
-                100.0 * (c1Total - cBaseTotal) / Math.max(1, corpus.totalModeBWholeChunkBytes),
-                c1DecUs, c1DecUs - cBaseHuffDecUs, c1DecUs / Math.max(0.01, cBaseHuffDecUs),
-                c2Total, pct(c2Total, cBaseTotal),
-                100.0 * (c2Total - cBaseTotal) / Math.max(1, corpus.totalModeBWholeChunkBytes),
-                c2DecUs, c2DecUs - cBaseHuffDecUs, c2DecUs / Math.max(0.01, cBaseHuffDecUs),
-                c3Total, pct(c3Total, cBaseTotal),
-                100.0 * (c3Total - cBaseTotal) / Math.max(1, corpus.totalModeBWholeChunkBytes),
-                c3DecNoBuildUs, c3TableBuildUs, c3DecNoBuildUs + c3TableBuildUs,
-                (c3DecNoBuildUs + c3TableBuildUs) - cBaseHuffDecUs,
-                doubleLcd2Us, singleLcd2PlusEstUs, estCostOnlyUs,
-                100.0 * (doubleLcd2Us - singleLcd2PlusEstUs) / Math.max(0.01, doubleLcd2Us));
+                lV2Bytes,
+                lAdr4Bytes, pct(lAdr4Bytes, lV2Bytes), lAdr4DecUsPerSec, lAdr4DecUsPerSec * lightSecsPerChunk,
+                lB1Bytes, pct(lB1Bytes, lAdr4Bytes), lB1DecUsPerSec, (lB1DecUsPerSec - lAdr4DecUsPerSec) * lightSecsPerChunk,
+                lB2Bytes, pct(lB2Bytes, lAdr4Bytes), lB2DecUsPerSec, (lB2DecUsPerSec - lAdr4DecUsPerSec) * lightSecsPerChunk);
     }
 
     @FunctionalInterface
@@ -1816,8 +1446,8 @@ class LcaAdr005EntropyPerfTradeoffTest {
     }
 
     @Test
-    @DisplayName("anvil-api-ADR-006: Empirical A/B benchmark of factored Layer 2 + pure-ID palettes and FEATURE_GRAY_BITPLANES (Mode A & Mode B)")
-    void evaluateGrayBitplanesModeAModeBTradeoff() throws Exception {
+    @DisplayName("anvil-api-ADR-006: Empirical benchmark of factored Layer 2 + pure-ID palettes and FEATURE_GRAY_BITPLANES")
+    void evaluateGrayBitplanesTradeoff() throws Exception {
         byte[] mcaBytes = loadRealFixture("1_21_R1");
         List<int[]> coords = new ArrayList<>();
         List<LinkedHashMap<String, Object>> roots = new ArrayList<>();
@@ -1854,28 +1484,18 @@ class LcaAdr005EntropyPerfTradeoffTest {
     ) throws Exception {
         int n = coords.size();
         String[] variantNames = {
-            "v2 Mode A (STATIC_CORE)",
-            "v2 Mode B (STATIC_CORE)",
-            "v3 Base Mode A (Factored+PureID)",
-            "v3 Base Mode B (Factored+PureID)",
-            "v3+Gray Mode A (SEC_EXT_0x02)",
-            "v3+Gray Mode B (SEC_EXT_0x02)"
+            "v2 (STATIC_CORE)",
+            "v3 Base (Factored+PureID)",
+            "v3+Gray (SEC_EXT_0x02)"
         };
         int[] versions = {
             LcaRegionReader.LCA_FORMAT_VERSION_V2,
-            LcaRegionReader.LCA_FORMAT_VERSION_V2,
-            LcaRegionReader.LCA_FORMAT_VERSION_V3,
-            LcaRegionReader.LCA_FORMAT_VERSION_V3,
             LcaRegionReader.LCA_FORMAT_VERSION_V3,
             LcaRegionReader.LCA_FORMAT_VERSION_V3
         };
-        int[] lcd2Levels = {0, 1, 0, 1, 0, 1};
         int[] featMasks = {
             LcaV3Codec.DEFAULT_V3_FEATURES,
             LcaV3Codec.DEFAULT_V3_FEATURES,
-            LcaV3Codec.DEFAULT_V3_FEATURES,
-            LcaV3Codec.DEFAULT_V3_FEATURES,
-            LcaV3Codec.DEFAULT_V3_FEATURES | LcaV3Codec.FEATURE_GRAY_BITPLANES,
             LcaV3Codec.DEFAULT_V3_FEATURES | LcaV3Codec.FEATURE_GRAY_BITPLANES
         };
 
@@ -1887,7 +1507,7 @@ class LcaAdr005EntropyPerfTradeoffTest {
             final int fv = v;
             LcaV3Codec.setThreadFeatureMask(featMasks[fv]);
             try (LcaRegionWriter.LcaLiveArchive arch = new LcaRegionWriter.LcaLiveArchive(
-                    0, 0, -4, 24, dataVersion, lcd2Levels[fv],
+                    0, 0, -4, 24, dataVersion,
                     LcaRegionReader.STORAGE_KIND_REGION_VOXEL,
                     LcaRegionWriter.DEFAULT_ROOT_DICT_CAPACITY_BYTES,
                     versions[fv])) {
@@ -1942,7 +1562,7 @@ class LcaAdr005EntropyPerfTradeoffTest {
                         + "  %-34s | %10s | %8s | %10s | %10s | %10s%n",
                 label, "Variant", "Size (B)", "vs v2", "CoW Save", "RawNBT Rd", "View Rd");
         for (int v = 0; v < variantNames.length; v++) {
-            long refSize = archives[v % 2].length;
+            long refSize = archives[0].length;
             System.out.printf(Locale.ROOT,
                     "  %-34s | %,10d | %+7.2f%% | %7.2f us | %7.2f us | %7.2f us%n",
                     variantNames[v], archives[v].length, pct(archives[v].length, refSize),

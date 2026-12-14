@@ -6,15 +6,11 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.management.ManagementFactory;
-import java.lang.management.ThreadMXBean;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -27,7 +23,6 @@ import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.Inflater;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -54,22 +49,16 @@ class LcaV3FormatAndBenchmarkTest {
     }
 
     @Test
-    @DisplayName("v2 (0x0002) backward read compatibility and v3 (0x0003) bit-exact roundtrip across Mode A & Mode B")
+    @DisplayName("v2 (0x0002) backward read compatibility and v3 (0x0003) bit-exact roundtrip")
     void v2BackwardReadAndV3RoundtripParity() throws IOException {
         byte[] mcaBytes = loadFixture("/anvil/real/26_3_R1/r.0.0.mca");
-        byte[] v2ModeA = LcaRegionWriter.transcodeFromMcaWithVersion(
-                mcaBytes, 0, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V2);
-        byte[] v2ModeB = LcaRegionWriter.transcodeFromMcaWithVersion(
-                mcaBytes, 0, 0, 1, LcaRegionReader.LCA_FORMAT_VERSION_V2);
-        byte[] v3ModeA = LcaRegionWriter.transcodeFromMcaWithVersion(
-                mcaBytes, 0, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
-        byte[] v3ModeB = LcaRegionWriter.transcodeFromMcaWithVersion(
-                mcaBytes, 0, 0, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3);
+        byte[] v2Bytes = LcaRegionWriter.transcodeFromMcaWithVersion(
+                mcaBytes, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V2);
+        byte[] v3Bytes = LcaRegionWriter.transcodeFromMcaWithVersion(
+                mcaBytes, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
 
-        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaRegionReader.peekFormatVersion(v2ModeA));
-        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaRegionReader.peekFormatVersion(v2ModeB));
-        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaRegionReader.peekFormatVersion(v3ModeA));
-        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaRegionReader.peekFormatVersion(v3ModeB));
+        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaRegionReader.peekFormatVersion(v2Bytes));
+        assertEquals(LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaRegionReader.peekFormatVersion(v3Bytes));
 
         int verified = 0;
         for (int rz = 0; rz < 32; rz++) {
@@ -78,27 +67,23 @@ class LcaV3FormatAndBenchmarkTest {
                     continue;
                 }
                 AnvilReader.ChunkEntry ref = AnvilReader.readChunkEntry(mcaBytes, rx, rz);
-                AnvilReader.ChunkEntry rV2A = LcaRegionReader.INSTANCE.readChunk(v2ModeA, rx, rz);
-                AnvilReader.ChunkEntry rV2B = LcaRegionReader.INSTANCE.readChunk(v2ModeB, rx, rz);
-                AnvilReader.ChunkEntry rV3A = LcaRegionReader.INSTANCE.readChunk(v3ModeA, rx, rz);
-                AnvilReader.ChunkEntry rV3B = LcaRegionReader.INSTANCE.readChunk(v3ModeB, rx, rz);
+                AnvilReader.ChunkEntry rV2 = LcaRegionReader.INSTANCE.readChunk(v2Bytes, rx, rz);
+                AnvilReader.ChunkEntry rV3 = LcaRegionReader.INSTANCE.readChunk(v3Bytes, rx, rz);
 
-                assertNotNull(rV2A);
-                assertNotNull(rV2B);
-                assertNotNull(rV3A);
-                assertNotNull(rV3B);
+                assertNotNull(rV2);
+                assertNotNull(rV3);
 
                 // Direct binary NBT streaming path must also parse cleanly and match sections
-                byte[] nbtV3B = LcaRegionReader.INSTANCE.readChunkNbtBytes(v3ModeB, rx, rz);
-                assertNotNull(nbtV3B);
-                LinkedHashMap<String, Object> parsedDirect = Nbt.readRootCompound(nbtV3B);
+                byte[] nbtV3 = LcaRegionReader.INSTANCE.readChunkNbtBytes(v3Bytes, rx, rz);
+                assertNotNull(nbtV3);
+                LinkedHashMap<String, Object> parsedDirect = Nbt.readRootCompound(nbtV3);
                 assertEquals(ref.root.get("xPos"), parsedDirect.get("xPos"));
                 assertEquals(ref.root.get("zPos"), parsedDirect.get("zPos"));
 
                 // Verify chunk views match 100% when chunk has full voxel sections
                 AnvilChunkView refView = AnvilReader.INSTANCE.readChunkView(mcaBytes, rx, rz);
-                AnvilChunkView v2View = LcaRegionReader.INSTANCE.readChunkView(v2ModeB, rx, rz);
-                AnvilChunkView v3View = LcaRegionReader.INSTANCE.readChunkView(v3ModeB, rx, rz);
+                AnvilChunkView v2View = LcaRegionReader.INSTANCE.readChunkView(v2Bytes, rx, rz);
+                AnvilChunkView v3View = LcaRegionReader.INSTANCE.readChunkView(v3Bytes, rx, rz);
                 if (refView != null && v2View != null) {
                     assertNotNull(v3View);
                     for (int y = -60; y <= 120; y += 15) {
@@ -221,6 +206,9 @@ class LcaV3FormatAndBenchmarkTest {
             int step = Math.max(1, lcaFiles.size() / 8);
             for (int f = 0; f < lcaFiles.size() && liveSampleChunks.size() < 160; f += step) {
                 byte[] regionBytes = Files.readAllBytes(lcaFiles.get(f));
+                if (regionBytes.length < 64 || (regionBytes[0x0B] & 0x08) != 0) {
+                    continue;
+                }
                 int grabbed = 0;
                 for (int rz = 0; rz < 32 && grabbed < 20; rz += 2) {
                     for (int rx = 0; rx < 32 && grabbed < 20; rx += 2) {
@@ -252,56 +240,43 @@ class LcaV3FormatAndBenchmarkTest {
 
             // Encode all variants (v2, v3-FastDecode [no Eikonal], v3-Full [with Eikonal+B1])
             long t0 = System.nanoTime();
-            byte[] v2A = LcaRegionWriter.transcodeFromMcaWithVersion(mca, 0, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V2);
-            long tV2AEnc = System.nanoTime() - t0;
-
-            t0 = System.nanoTime();
-            byte[] v2B = LcaRegionWriter.transcodeFromMcaWithVersion(mca, 0, 0, 1, LcaRegionReader.LCA_FORMAT_VERSION_V2);
-            long tV2BEnc = System.nanoTime() - t0;
+            byte[] v2 = LcaRegionWriter.transcodeFromMcaWithVersion(mca, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V2);
+            long tV2Enc = System.nanoTime() - t0;
 
             LcaV3Codec.setThreadFeatureMask(LcaV3Codec.FEATURE_COLUMNAR_TAIL | LcaV3Codec.FEATURE_RANK_EXCL);
             t0 = System.nanoTime();
-            byte[] v3FastA = LcaRegionWriter.transcodeFromMcaWithVersion(mca, 0, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
-            long tV3FastAEnc = System.nanoTime() - t0;
-            t0 = System.nanoTime();
-            byte[] v3FastB = LcaRegionWriter.transcodeFromMcaWithVersion(mca, 0, 0, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3);
-            long tV3FastBEnc = System.nanoTime() - t0;
+            byte[] v3Fast = LcaRegionWriter.transcodeFromMcaWithVersion(mca, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
+            long tV3FastEnc = System.nanoTime() - t0;
 
             LcaV3Codec.setThreadFeatureMask(LcaV3Codec.ALL_V3_FEATURES);
             t0 = System.nanoTime();
-            byte[] v3FullA = LcaRegionWriter.transcodeFromMcaWithVersion(mca, 0, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
-            long tV3FullAEnc = System.nanoTime() - t0;
-            t0 = System.nanoTime();
-            byte[] v3FullB = LcaRegionWriter.transcodeFromMcaWithVersion(mca, 0, 0, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3);
-            long tV3FullBEnc = System.nanoTime() - t0;
+            byte[] v3Full = LcaRegionWriter.transcodeFromMcaWithVersion(mca, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
+            long tV3FullEnc = System.nanoTime() - t0;
             LcaV3Codec.resetThreadFeatureMask();
 
             // Warmup reads
             for (int w = 0; w < 2; w++) {
                 for (int[] c : coords) {
                     AnvilReader.readChunkEntry(mca, c[0], c[1]);
-                    LcaRegionReader.INSTANCE.readChunk(v2B, c[0], c[1]);
-                    LcaRegionReader.INSTANCE.readChunk(v3FastB, c[0], c[1]);
-                    LcaRegionReader.INSTANCE.readChunk(v3FullB, c[0], c[1]);
-                    LcaRegionReader.INSTANCE.readChunkNbtBytes(v2B, c[0], c[1]);
-                    LcaRegionReader.INSTANCE.readChunkNbtBytes(v3FastB, c[0], c[1]);
-                    LcaRegionReader.INSTANCE.readChunkNbtBytes(v3FullB, c[0], c[1]);
+                    LcaRegionReader.INSTANCE.readChunk(v2, c[0], c[1]);
+                    LcaRegionReader.INSTANCE.readChunk(v3Fast, c[0], c[1]);
+                    LcaRegionReader.INSTANCE.readChunk(v3Full, c[0], c[1]);
+                    LcaRegionReader.INSTANCE.readChunkNbtBytes(v2, c[0], c[1]);
+                    LcaRegionReader.INSTANCE.readChunkNbtBytes(v3Fast, c[0], c[1]);
+                    LcaRegionReader.INSTANCE.readChunkNbtBytes(v3Full, c[0], c[1]);
                 }
             }
 
             // Timed reads (3 sweeps)
             int sweeps = 3;
             double mcaReadUs = measureReadChunkUs(AnvilReader.INSTANCE, mca, coords, sweeps);
-            double v2AReadUs = measureReadChunkUs(LcaRegionReader.INSTANCE, v2A, coords, sweeps);
-            double v2BReadUs = measureReadChunkUs(LcaRegionReader.INSTANCE, v2B, coords, sweeps);
-            double v3FastAReadUs = measureReadChunkUs(LcaRegionReader.INSTANCE, v3FastA, coords, sweeps);
-            double v3FastBReadUs = measureReadChunkUs(LcaRegionReader.INSTANCE, v3FastB, coords, sweeps);
-            double v3FullAReadUs = measureReadChunkUs(LcaRegionReader.INSTANCE, v3FullA, coords, sweeps);
-            double v3FullBReadUs = measureReadChunkUs(LcaRegionReader.INSTANCE, v3FullB, coords, sweeps);
+            double v2ReadUs = measureReadChunkUs(LcaRegionReader.INSTANCE, v2, coords, sweeps);
+            double v3FastReadUs = measureReadChunkUs(LcaRegionReader.INSTANCE, v3Fast, coords, sweeps);
+            double v3FullReadUs = measureReadChunkUs(LcaRegionReader.INSTANCE, v3Full, coords, sweeps);
 
-            double v2BNbtUs = measureReadNbtBytesUs(v2B, coords, sweeps);
-            double v3FastBNbtUs = measureReadNbtBytesUs(v3FastB, coords, sweeps);
-            double v3FullBNbtUs = measureReadNbtBytesUs(v3FullB, coords, sweeps);
+            double v2NbtUs = measureReadNbtBytesUs(v2, coords, sweeps);
+            double v3FastNbtUs = measureReadNbtBytesUs(v3Fast, coords, sweeps);
+            double v3FullNbtUs = measureReadNbtBytesUs(v3Full, coords, sweeps);
 
             int n = coords.size();
             System.out.printf(Locale.ROOT, "%n--- Fixture: %s (%d chunks, .mca = %,d B) ---%n",
@@ -313,33 +288,19 @@ class LcaV3FormatAndBenchmarkTest {
                     "  %-24s | %,10d | %7.2f%% | %9s | %10s | %11.2f | %11s%n",
                     ".mca (Zlib)", mca.length, 100.0, "-", "-", mcaReadUs, "-");
             System.out.printf(Locale.ROOT,
-                    "  %-24s | %,10d | %7.2f%% | %8.2f%% | %10.2f | %11.2f | %11s%n",
-                    "v2 Mode A (0-LZ)", v2A.length, 100.0 * v2A.length / mca.length, 0.0,
-                    tV2AEnc / 1000.0 / n, v2AReadUs, "-");
-            System.out.printf(Locale.ROOT,
-                    "  %-24s | %,10d | %7.2f%% | %8.2f%% | %10.2f | %11.2f | %11s%n",
-                    "v3-Fast Mode A", v3FastA.length, 100.0 * v3FastA.length / mca.length,
-                    100.0 * (v3FastA.length - v2A.length) / v2A.length,
-                    tV3FastAEnc / 1000.0 / n, v3FastAReadUs, "-");
-            System.out.printf(Locale.ROOT,
-                    "  %-24s | %,10d | %7.2f%% | %8.2f%% | %10.2f | %11.2f | %11s%n",
-                    "v3-Full Mode A (Eik+B1)", v3FullA.length, 100.0 * v3FullA.length / mca.length,
-                    100.0 * (v3FullA.length - v2A.length) / v2A.length,
-                    tV3FullAEnc / 1000.0 / n, v3FullAReadUs, "-");
+                    "  %-24s | %,10d | %7.2f%% | %8.2f%% | %10.2f | %11.2f | %11.2f%n",
+                    "v2 (0-LZ)", v2.length, 100.0 * v2.length / mca.length, 0.0,
+                    tV2Enc / 1000.0 / n, v2ReadUs, v2NbtUs);
             System.out.printf(Locale.ROOT,
                     "  %-24s | %,10d | %7.2f%% | %8.2f%% | %10.2f | %11.2f | %11.2f%n",
-                    "v2 Mode B (LCD2)", v2B.length, 100.0 * v2B.length / mca.length, 0.0,
-                    tV2BEnc / 1000.0 / n, v2BReadUs, v2BNbtUs);
+                    "v3-Fast", v3Fast.length, 100.0 * v3Fast.length / mca.length,
+                    100.0 * (v3Fast.length - v2.length) / v2.length,
+                    tV3FastEnc / 1000.0 / n, v3FastReadUs, v3FastNbtUs);
             System.out.printf(Locale.ROOT,
                     "  %-24s | %,10d | %7.2f%% | %8.2f%% | %10.2f | %11.2f | %11.2f%n",
-                    "v3-Fast Mode B", v3FastB.length, 100.0 * v3FastB.length / mca.length,
-                    100.0 * (v3FastB.length - v2B.length) / v2B.length,
-                    tV3FastBEnc / 1000.0 / n, v3FastBReadUs, v3FastBNbtUs);
-            System.out.printf(Locale.ROOT,
-                    "  %-24s | %,10d | %7.2f%% | %8.2f%% | %10.2f | %11.2f | %11.2f%n",
-                    "v3-Full Mode B (Eik+B1)", v3FullB.length, 100.0 * v3FullB.length / mca.length,
-                    100.0 * (v3FullB.length - v2B.length) / v2B.length,
-                    tV3FullBEnc / 1000.0 / n, v3FullBReadUs, v3FullBNbtUs);
+                    "v3-Full (Eik+B1)", v3Full.length, 100.0 * v3Full.length / mca.length,
+                    100.0 * (v3Full.length - v2.length) / v2.length,
+                    tV3FullEnc / 1000.0 / n, v3FullReadUs, v3FullNbtUs);
         }
 
         if (!liveSampleChunks.isEmpty()) {
@@ -350,71 +311,54 @@ class LcaV3FormatAndBenchmarkTest {
 
     private static void benchmarkLiveSampleChunks(List<LinkedHashMap<String, Object>> chunks) throws IOException {
         int n = chunks.size();
-        byte[] v2A = encodeChunkList(chunks, 0, LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaV3Codec.ALL_V3_FEATURES);
-        byte[] v2B = encodeChunkList(chunks, 1, LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaV3Codec.ALL_V3_FEATURES);
-        byte[] v3ColB = encodeChunkList(chunks, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.FEATURE_COLUMNAR_TAIL);
-        byte[] v3FastA = encodeChunkList(chunks, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3,
+        byte[] v2 = encodeChunkList(chunks, LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaV3Codec.ALL_V3_FEATURES);
+        byte[] v3Col = encodeChunkList(chunks, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.FEATURE_COLUMNAR_TAIL);
+        byte[] v3Fast = encodeChunkList(chunks, LcaRegionReader.LCA_FORMAT_VERSION_V3,
                 LcaV3Codec.FEATURE_COLUMNAR_TAIL | LcaV3Codec.FEATURE_RANK_EXCL);
-        byte[] v3FastB = encodeChunkList(chunks, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3,
-                LcaV3Codec.FEATURE_COLUMNAR_TAIL | LcaV3Codec.FEATURE_RANK_EXCL);
-        byte[] v3ColEikB = encodeChunkList(chunks, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3,
-                LcaV3Codec.FEATURE_COLUMNAR_TAIL | LcaV3Codec.FEATURE_EIKONAL_LIGHT);
-        byte[] v3FullA = encodeChunkList(chunks, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.ALL_V3_FEATURES);
-        byte[] v3FullB = encodeChunkList(chunks, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.ALL_V3_FEATURES);
+        byte[] v3Full = encodeChunkList(chunks, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.ALL_V3_FEATURES);
 
         List<int[]> coords = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             coords.add(new int[] {i & 31, i >>> 5});
         }
-        // Warmup + verify parity on every chunk
         for (int i = 0; i < n; i++) {
             int rx = i & 31;
             int rz = i >>> 5;
-            assertNotNull(LcaRegionReader.INSTANCE.readChunkNbtBytes(v2B, rx, rz));
-            assertNotNull(LcaRegionReader.INSTANCE.readChunkNbtBytes(v3ColB, rx, rz));
-            assertNotNull(LcaRegionReader.INSTANCE.readChunkNbtBytes(v3FastB, rx, rz));
-            assertNotNull(LcaRegionReader.INSTANCE.readChunkNbtBytes(v3ColEikB, rx, rz));
-            assertNotNull(LcaRegionReader.INSTANCE.readChunkNbtBytes(v3FullB, rx, rz));
+            assertNotNull(LcaRegionReader.INSTANCE.readChunkNbtBytes(v2, rx, rz));
+            assertNotNull(LcaRegionReader.INSTANCE.readChunkNbtBytes(v3Col, rx, rz));
+            assertNotNull(LcaRegionReader.INSTANCE.readChunkNbtBytes(v3Fast, rx, rz));
+            assertNotNull(LcaRegionReader.INSTANCE.readChunkNbtBytes(v3Full, rx, rz));
         }
 
         int sweeps = 3;
-        double v2BNbtUs = measureReadNbtBytesUs(v2B, coords, sweeps);
-        double v3ColBNbtUs = measureReadNbtBytesUs(v3ColB, coords, sweeps);
-        double v3FastBNbtUs = measureReadNbtBytesUs(v3FastB, coords, sweeps);
-        double v3ColEikBNbtUs = measureReadNbtBytesUs(v3ColEikB, coords, sweeps);
-        double v3FullBNbtUs = measureReadNbtBytesUs(v3FullB, coords, sweeps);
+        double v2NbtUs = measureReadNbtBytesUs(v2, coords, sweeps);
+        double v3ColNbtUs = measureReadNbtBytesUs(v3Col, coords, sweeps);
+        double v3FastNbtUs = measureReadNbtBytesUs(v3Fast, coords, sweeps);
+        double v3FullNbtUs = measureReadNbtBytesUs(v3Full, coords, sweeps);
 
-        double v2BViewUs = measureReadViewUs(v2B, coords, sweeps);
-        double v3ColBViewUs = measureReadViewUs(v3ColB, coords, sweeps);
-        double v3FastBViewUs = measureReadViewUs(v3FastB, coords, sweeps);
-        double v3ColEikBViewUs = measureReadViewUs(v3ColEikB, coords, sweeps);
-        double v3FullBViewUs = measureReadViewUs(v3FullB, coords, sweeps);
+        double v2ViewUs = measureReadViewUs(v2, coords, sweeps);
+        double v3ColViewUs = measureReadViewUs(v3Col, coords, sweeps);
+        double v3FastViewUs = measureReadViewUs(v3Fast, coords, sweeps);
+        double v3FullViewUs = measureReadViewUs(v3Full, coords, sweeps);
 
         System.out.printf(Locale.ROOT, "%n--- Live 26.3 Overworld Sample (%d chunks across 8 strided regions) ---%n", n);
-        System.out.printf(Locale.ROOT, "  v2 Mode A:             %,10d B%n", v2A.length);
-        System.out.printf(Locale.ROOT, "  v3-Fast Mode A:        %,10d B (%+.2f%% vs v2)%n",
-                v3FastA.length, 100.0 * (v3FastA.length - v2A.length) / v2A.length);
-        System.out.printf(Locale.ROOT, "  v3-Full Mode A:        %,10d B (%+.2f%% vs v2)%n",
-                v3FullA.length, 100.0 * (v3FullA.length - v2A.length) / v2A.length);
-        System.out.printf(Locale.ROOT, "  v2 Mode B:             %,10d B | NBT Rd: %6.2f us | View Rd (skipLight): %5.2f us%n",
-                v2B.length, v2BNbtUs, v2BViewUs);
-        System.out.printf(Locale.ROOT, "  v3-Columnar Mode B:    %,10d B (%+.2f%% vs v2) | NBT Rd: %6.2f us | View Rd: %5.2f us%n",
-                v3ColB.length, 100.0 * (v3ColB.length - v2B.length) / v2B.length, v3ColBNbtUs, v3ColBViewUs);
-        System.out.printf(Locale.ROOT, "  v3-Col+RankEx Mode B:  %,10d B (%+.2f%% vs v2) | NBT Rd: %6.2f us | View Rd: %5.2f us%n",
-                v3FastB.length, 100.0 * (v3FastB.length - v2B.length) / v2B.length, v3FastBNbtUs, v3FastBViewUs);
-        System.out.printf(Locale.ROOT, "  v3-Col+EikB1 Mode B:   %,10d B (%+.2f%% vs v2) | NBT Rd: %6.2f us | View Rd: %5.2f us%n",
-                v3ColEikB.length, 100.0 * (v3ColEikB.length - v2B.length) / v2B.length, v3ColEikBNbtUs, v3ColEikBViewUs);
-        System.out.printf(Locale.ROOT, "  v3-Full Mode B:        %,10d B (%+.2f%% vs v2) | NBT Rd: %6.2f us | View Rd: %5.2f us%n",
-                v3FullB.length, 100.0 * (v3FullB.length - v2B.length) / v2B.length, v3FullBNbtUs, v3FullBViewUs);
+        System.out.printf(Locale.ROOT, "  v2:             %,10d B | NBT Rd: %6.2f us | View Rd (skipLight): %5.2f us%n",
+                v2.length, v2NbtUs, v2ViewUs);
+        System.out.printf(Locale.ROOT, "  v3-Columnar:    %,10d B (%+.2f%% vs v2) | NBT Rd: %6.2f us | View Rd: %5.2f us%n",
+                v3Col.length, 100.0 * (v3Col.length - v2.length) / v2.length, v3ColNbtUs, v3ColViewUs);
+        System.out.printf(Locale.ROOT, "  v3-Col+RankEx:  %,10d B (%+.2f%% vs v2) | NBT Rd: %6.2f us | View Rd: %5.2f us%n",
+                v3Fast.length, 100.0 * (v3Fast.length - v2.length) / v2.length, v3FastNbtUs, v3FastViewUs);
+        System.out.printf(Locale.ROOT, "  v3-Full:        %,10d B (%+.2f%% vs v2) | NBT Rd: %6.2f us | View Rd: %5.2f us%n",
+                v3Full.length, 100.0 * (v3Full.length - v2.length) / v2.length, v3FullNbtUs, v3FullViewUs);
     }
 
     private static byte[] encodeChunkList(
-            List<LinkedHashMap<String, Object>> chunks, int lcd2Level, int formatVersion, int featureMask
+            List<LinkedHashMap<String, Object>> chunks, int formatVersion, int featureMask
     ) throws IOException {
         LcaV3Codec.setThreadFeatureMask(featureMask);
         try {
             LcaRegionWriter.LcaLiveArchive arch = LcaRegionWriter.createEmptyLiveArchiveWithVersion(
-                    0, 0, -4, 24, 5023, lcd2Level,
+                    0, 0, -4, 24, 5023,
                     LcaRegionReader.STORAGE_KIND_REGION_VOXEL,
                     LcaRegionWriter.DEFAULT_ROOT_DICT_CAPACITY_BYTES,
                     formatVersion);
@@ -505,25 +449,16 @@ class LcaV3FormatAndBenchmarkTest {
         int n = coords.size();
         int dataVersion = AnvilReader.getDataVersion(roots.get(0));
 
-        // Build canonical 64-chunk .mca and live .lca archives (v2 A/B, v3 Mode A, v3-Columnar Mode B, v3-Default Mode B)
+        // Build canonical 64-chunk .mca and live .lca archives (v2, v3-Default)
         byte[] benchMca = buildMcaFromRawNbt(coords, rawNbtList);
 
-        LcaRegionWriter.LcaLiveArchive v2AArch = createPopulatedArchive(
-                coords, roots, dataVersion, 0, LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaV3Codec.DEFAULT_V3_FEATURES);
-        LcaRegionWriter.LcaLiveArchive v2BArch = createPopulatedArchive(
-                coords, roots, dataVersion, 1, LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaV3Codec.DEFAULT_V3_FEATURES);
-        LcaRegionWriter.LcaLiveArchive v3AArch = createPopulatedArchive(
-                coords, roots, dataVersion, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.DEFAULT_V3_FEATURES);
-        LcaRegionWriter.LcaLiveArchive v3ColBArch = createPopulatedArchive(
-                coords, roots, dataVersion, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.FEATURE_COLUMNAR_TAIL);
-        LcaRegionWriter.LcaLiveArchive v3DefBArch = createPopulatedArchive(
-                coords, roots, dataVersion, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.DEFAULT_V3_FEATURES);
+        LcaRegionWriter.LcaLiveArchive v2Arch = createPopulatedArchive(
+                coords, roots, dataVersion, LcaRegionReader.LCA_FORMAT_VERSION_V2, LcaV3Codec.DEFAULT_V3_FEATURES);
+        LcaRegionWriter.LcaLiveArchive v3Arch = createPopulatedArchive(
+                coords, roots, dataVersion, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.DEFAULT_V3_FEATURES);
 
-        byte[] v2ABytes = v2AArch.toByteArray();
-        byte[] v2BBytes = v2BArch.toByteArray();
-        byte[] v3ABytes = v3AArch.toByteArray();
-        byte[] v3ColBBytes = v3ColBArch.toByteArray();
-        byte[] v3DefBBytes = v3DefBArch.toByteArray();
+        byte[] v2Bytes = v2Arch.toByteArray();
+        byte[] v3Bytes = v3Arch.toByteArray();
 
         // Warmup all encode & decode paths (JIT stabilization)
         long sink = 0;
@@ -536,32 +471,17 @@ class LcaV3FormatAndBenchmarkTest {
                 sink += AnvilReader.readChunkEntry(benchMca, c[0], c[1]).root.size();
                 sink += AnvilReader.readChunkView(benchMca, c[0], c[1]).sections().size();
 
-                sink += v2AArch.saveChunkCoW(c[0], c[1], roots.get(i));
-                sink += v2AArch.saveChunkNbtBuffer(c[0], c[1], ByteBuffer.wrap(rawNbtList.get(i)));
-                sink += v2BArch.saveChunkCoW(c[0], c[1], roots.get(i));
-                sink += v2BArch.saveChunkNbtBuffer(c[0], c[1], ByteBuffer.wrap(rawNbtList.get(i)));
-                sink += v3AArch.saveChunkCoW(c[0], c[1], roots.get(i));
-                sink += v3AArch.saveChunkNbtBuffer(c[0], c[1], ByteBuffer.wrap(rawNbtList.get(i)));
-                sink += v3DefBArch.saveChunkCoW(c[0], c[1], roots.get(i));
-                sink += v3DefBArch.saveChunkNbtBuffer(c[0], c[1], ByteBuffer.wrap(rawNbtList.get(i)));
+                sink += v2Arch.saveChunkCoW(c[0], c[1], roots.get(i));
+                sink += v2Arch.saveChunkNbtBuffer(c[0], c[1], ByteBuffer.wrap(rawNbtList.get(i)));
+                sink += v3Arch.saveChunkCoW(c[0], c[1], roots.get(i));
+                sink += v3Arch.saveChunkNbtBuffer(c[0], c[1], ByteBuffer.wrap(rawNbtList.get(i)));
 
-                LcaV3Codec.setThreadFeatureMask(LcaV3Codec.FEATURE_COLUMNAR_TAIL);
-                try {
-                    sink += v3ColBArch.saveChunkCoW(c[0], c[1], roots.get(i));
-                    sink += v3ColBArch.saveChunkNbtBuffer(c[0], c[1], ByteBuffer.wrap(rawNbtList.get(i)));
-                } finally {
-                    LcaV3Codec.resetThreadFeatureMask();
-                }
-
-                sink += LcaRegionReader.INSTANCE.readChunkNbtBytes(v2ABytes, c[0], c[1]).length;
-                sink += LcaRegionReader.INSTANCE.readChunkNbtBytes(v2BBytes, c[0], c[1]).length;
-                sink += LcaRegionReader.INSTANCE.readChunkNbtBytes(v3ABytes, c[0], c[1]).length;
-                sink += LcaRegionReader.INSTANCE.readChunkNbtBytes(v3ColBBytes, c[0], c[1]).length;
-                sink += LcaRegionReader.INSTANCE.readChunkNbtBytes(v3DefBBytes, c[0], c[1]).length;
-                sink += LcaRegionReader.INSTANCE.readChunk(v2BBytes, c[0], c[1]).root.size();
-                sink += LcaRegionReader.INSTANCE.readChunk(v3DefBBytes, c[0], c[1]).root.size();
-                sink += LcaRegionReader.INSTANCE.readChunkView(v2BBytes, c[0], c[1]).sections().size();
-                sink += LcaRegionReader.INSTANCE.readChunkView(v3DefBBytes, c[0], c[1]).sections().size();
+                sink += LcaRegionReader.INSTANCE.readChunkNbtBytes(v2Bytes, c[0], c[1]).length;
+                sink += LcaRegionReader.INSTANCE.readChunkNbtBytes(v3Bytes, c[0], c[1]).length;
+                sink += LcaRegionReader.INSTANCE.readChunk(v2Bytes, c[0], c[1]).root.size();
+                sink += LcaRegionReader.INSTANCE.readChunk(v3Bytes, c[0], c[1]).root.size();
+                sink += LcaRegionReader.INSTANCE.readChunkView(v2Bytes, c[0], c[1]).sections().size();
+                sink += LcaRegionReader.INSTANCE.readChunkView(v3Bytes, c[0], c[1]).sections().size();
             }
         }
 
@@ -591,19 +511,13 @@ class LcaV3FormatAndBenchmarkTest {
         });
 
         String[] names = {
-            "v2 Mode A (0-LZ)",
-            "v2 Mode B (LCD2)",
-            "v3-Default Mode A",
-            "v3-Columnar Mode B",
-            "v3-Default Mode B (Eik+B1)"
+            "v2 (0-LZ)",
+            "v3-Default (0-LZ)"
         };
-        LcaRegionWriter.LcaLiveArchive[] archs = {v2AArch, v2BArch, v3AArch, v3ColBArch, v3DefBArch};
-        byte[][] bytesArr = {v2ABytes, v2BBytes, v3ABytes, v3ColBBytes, v3DefBBytes};
+        LcaRegionWriter.LcaLiveArchive[] archs = {v2Arch, v3Arch};
+        byte[][] bytesArr = {v2Bytes, v3Bytes};
         int[] masks = {
             LcaV3Codec.DEFAULT_V3_FEATURES,
-            LcaV3Codec.DEFAULT_V3_FEATURES,
-            LcaV3Codec.DEFAULT_V3_FEATURES,
-            LcaV3Codec.FEATURE_COLUMNAR_TAIL,
             LcaV3Codec.DEFAULT_V3_FEATURES
         };
 
@@ -658,7 +572,7 @@ class LcaV3FormatAndBenchmarkTest {
                     domSaveUs, streamSaveUs, rawNbtRdUs, domRdUs, viewRdUs);
         }
         System.out.println("==============================================================================================================");
-        assertTrue(v3DefBBytes.length < benchMca.length, "v3-Default Mode B must be smaller than vanilla .mca");
+        assertTrue(v3Bytes.length < benchMca.length, "v3-Default must be smaller than vanilla .mca");
     }
 
     @FunctionalInterface
@@ -685,14 +599,13 @@ class LcaV3FormatAndBenchmarkTest {
             List<int[]> coords,
             List<LinkedHashMap<String, Object>> roots,
             int dataVersion,
-            int lcd2Level,
             int formatVersion,
             int featureMask
     ) throws IOException {
         LcaV3Codec.setThreadFeatureMask(featureMask);
         try {
             LcaRegionWriter.LcaLiveArchive arch = LcaRegionWriter.createEmptyLiveArchiveWithVersion(
-                    0, 0, -4, 24, dataVersion, lcd2Level,
+                    0, 0, -4, 24, dataVersion,
                     LcaRegionReader.STORAGE_KIND_REGION_VOXEL,
                     LcaRegionWriter.DEFAULT_ROOT_DICT_CAPACITY_BYTES,
                     formatVersion);
@@ -791,219 +704,6 @@ class LcaV3FormatAndBenchmarkTest {
             inf.end();
         }
         return baos.toByteArray();
-    }
-
-    // =========================================================================
-    // Production Fast-Greedy LCD2 (lcd2Level <= 2) vs Exhaustive (lcd2Level >= 3)
-    // =========================================================================
-
-    @Test
-    @DisplayName("Production Fast-Greedy LCD2 (lcd2Level=1) vs Exhaustive (lcd2Level=3) Verification & Benchmark")
-    void benchmarkProductionFastGreedyLcd2VsExhaustive() throws Exception {
-        Path mountainMcaPath = Paths.get("../../resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/overworld_mountain_r.0.0.mca");
-        if (!Files.isRegularFile(mountainMcaPath)) {
-            mountainMcaPath = Paths.get("resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/overworld_mountain_r.0.0.mca");
-        }
-        boolean hasMountainFixture = Files.isRegularFile(mountainMcaPath);
-        byte[] sourceMca = hasMountainFixture
-                ? Files.readAllBytes(mountainMcaPath)
-                : loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
-        String label = hasMountainFixture
-                ? "64-chunk overworld_mountain"
-                : "64-chunk 1_21_R1/r.0.0.mca (expanded)";
-        verifyProductionFastGreedyLcd2VsExhaustive(sourceMca, label);
-    }
-
-    @Test
-    @DisplayName("Standalone 1_21_R1 fallback: Fast-Greedy LCD2 (lcd2Level=1) vs Exhaustive (lcd2Level=3)")
-    void benchmarkStandaloneFallbackFastGreedyLcd2VsExhaustive() throws Exception {
-        byte[] sourceMca = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
-        verifyProductionFastGreedyLcd2VsExhaustive(sourceMca, "64-chunk 1_21_R1/r.0.0.mca (expanded)");
-    }
-
-    private static void verifyProductionFastGreedyLcd2VsExhaustive(byte[] sourceMca, String label) throws Exception {
-        List<int[]> coords = new ArrayList<>();
-        List<LinkedHashMap<String, Object>> roots = new ArrayList<>();
-        List<byte[]> rawNbtList = new ArrayList<>();
-        for (int rz = 0; rz < 32 && coords.size() < 64; rz++) {
-            for (int rx = 0; rx < 32 && coords.size() < 64; rx++) {
-                if (AnvilReader.INSTANCE.isChunkGenerated(sourceMca, rx, rz)) {
-                    AnvilReader.ChunkEntry e = AnvilReader.readChunkEntry(sourceMca, rx, rz);
-                    if (e != null && e.root != null) {
-                        coords.add(new int[] {rx, rz});
-                        roots.add(e.root);
-                        rawNbtList.add(Nbt.writeNamedRoot("", e.root));
-                    }
-                }
-            }
-        }
-        assertTrue(!coords.isEmpty(), "Expected generated chunks in benchmark fixture");
-        if (coords.size() < 64) {
-            expandSingleChunkFixture(coords, roots, 64);
-            rawNbtList.clear();
-            for (LinkedHashMap<String, Object> root : roots) {
-                rawNbtList.add(Nbt.writeNamedRoot("", root));
-            }
-        }
-        int n = coords.size();
-        int dataVersion = AnvilReader.getDataVersion(roots.get(0));
-        byte[] benchMca = buildMcaFromRawNbt(coords, rawNbtList);
-
-        // Extract exact uncompressed v3-Default ChunkFrames (with Eikonal+B1)
-        LcaRegionWriter.LcaLiveArchive v3DefBArch = createPopulatedArchive(
-                coords, roots, dataVersion, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.DEFAULT_V3_FEATURES);
-        byte[] v3DefBBytes = v3DefBArch.toByteArray();
-        List<byte[]> chunkFrames = new ArrayList<>(n);
-        int[] headerLens = new int[n];
-        Path tmpLca = Files.createTempFile("lca-fastgreedy-bench-", ".lca");
-        try {
-            Files.write(tmpLca, v3DefBBytes);
-            try (FileChannel ch = FileChannel.open(tmpLca, StandardOpenOption.READ)) {
-                for (int i = 0; i < n; i++) {
-                    int[] c = coords.get(i);
-                    RawChunkFrameSnapshot snap = LcaRegionReader.readRawChunkFrameFromChannel(tmpLca, ch, c[0], c[1], null);
-                    assertNotNull(snap);
-                    chunkFrames.add(snap.chunkFrame());
-                    headerLens[i] = snap.sectionDirectoryEnd();
-                }
-            }
-        } finally {
-            Files.deleteIfExists(tmpLca);
-        }
-
-        String[] variantNames = {
-            "Exhaustive LCD2 (lcd2Level=3)",
-            "FastGreedy LCD2 (lcd2Level=1)"
-        };
-        int[] levels = {3, 1};
-        LcaSectionCodec.AtomicDictState[] dicts = new LcaSectionCodec.AtomicDictState[variantNames.length];
-        LcaSectionCodec.ParsedHeaderAndDict[] parsedDicts = new LcaSectionCodec.ParsedHeaderAndDict[variantNames.length];
-        byte[][][] encoded = new byte[variantNames.length][n][];
-        long[] rawBodyBytes = new long[variantNames.length];
-        long[] alignedRegionBytes = new long[variantNames.length];
-
-        for (int vIdx = 0; vIdx < variantNames.length; vIdx++) {
-            dicts[vIdx] = new LcaSectionCodec.AtomicDictState();
-            long bodySum = 0;
-            long slabSum = 10368;
-            for (int i = 0; i < n; i++) {
-                byte[] cf = chunkFrames.get(i);
-                int hLen = headerLens[i];
-                int bLen = cf.length - hLen;
-                boolean train = (levels[vIdx] >= 3)
-                        || !dicts[vIdx].huffmanInitialized
-                        || (dicts[vIdx].fastTrainedChunks < LcaSectionCodec.DICT_FAST_TRAIN_MAX_CHUNKS
-                                && dicts[vIdx].usedBytes < LcaSectionCodec.DICT_FAST_TRAIN_CAP_BYTES);
-                byte[] comp = LcaSectionCodec.encodeAtomicDictBody(cf, hLen, bLen, dicts[vIdx], train, levels[vIdx]);
-                encoded[vIdx][i] = comp;
-                bodySum += comp.length;
-                int hWords = (hLen + 7) >>> 3;
-                int slabLen = hLen + hWords + comp.length;
-                slabSum += ((slabLen + 255) & ~255);
-            }
-            rawBodyBytes[vIdx] = bodySum;
-            alignedRegionBytes[vIdx] = slabSum + ((dicts[vIdx].usedBytes + 255) & ~255);
-
-            byte[] arenaCopy = Arrays.copyOf(dicts[vIdx].arena, dicts[vIdx].usedBytes);
-            parsedDicts[vIdx] = new LcaSectionCodec.ParsedHeaderAndDict(
-                    3, 0, 0, 0, -4, 24, 0, 0, 0L,
-                    List.of(), List.of(), List.of(), List.of(), List.of(), arenaCopy);
-
-            for (int i = 0; i < n; i++) {
-                byte[] cf = chunkFrames.get(i);
-                int hLen = headerLens[i];
-                byte[] expectedBody = Arrays.copyOfRange(cf, hLen, cf.length);
-                byte[] decodedBody = LcaSectionCodec.decodeAtomicDictBody(
-                        encoded[vIdx][i], 0, 0, 0, encoded[vIdx][i].length, parsedDicts[vIdx]);
-                assertArrayEquals(expectedBody, decodedBody,
-                        variantNames[vIdx] + " decode mismatch at chunk " + i);
-            }
-        }
-
-        // Interleaved warmup stabilizes Tier-4 C2 profiles for both codecs before measurement
-        // (avoids allowTrain=true -> false uncommon-trap deoptimization mid-batch).
-        long sink = 0;
-        for (int w = 0; w < 60; w++) {
-            for (int vIdx = 0; vIdx < variantNames.length; vIdx++) {
-                for (int i = 0; i < n; i++) {
-                    byte[] cf = chunkFrames.get(i);
-                    int hLen = headerLens[i];
-                    int bLen = cf.length - hLen;
-                    sink += LcaSectionCodec.encodeAtomicDictBody(cf, hLen, bLen, dicts[vIdx], false, levels[vIdx]).length;
-                    sink += LcaSectionCodec.decodeAtomicDictBody(
-                            encoded[vIdx][i], 0, 0, 0, encoded[vIdx][i].length, parsedDicts[vIdx]).length;
-                }
-            }
-        }
-
-        // Measure interleaved alternating batches with per-thread CPU time when available
-        // so parallel CI workers / hypervisor preemption cannot skew one variant against the other.
-        int batches = 15;
-        long[][] encBatchNs = new long[variantNames.length][batches];
-        long[][] decBatchNs = new long[variantNames.length][batches];
-        ThreadMXBean threadMx = ManagementFactory.getThreadMXBean();
-        boolean useThreadCpu = threadMx.isCurrentThreadCpuTimeSupported()
-                && threadMx.isThreadCpuTimeEnabled()
-                && threadMx.getCurrentThreadCpuTime() >= 0L;
-        for (int b = 0; b < batches; b++) {
-            int first = b & 1;
-            int second = first ^ 1;
-            for (int step = 0; step < 2; step++) {
-                int vIdx = (step == 0) ? first : second;
-                long t0 = useThreadCpu ? threadMx.getCurrentThreadCpuTime() : System.nanoTime();
-                for (int i = 0; i < n; i++) {
-                    byte[] cf = chunkFrames.get(i);
-                    int hLen = headerLens[i];
-                    sink += LcaSectionCodec.encodeAtomicDictBody(
-                            cf, hLen, cf.length - hLen, dicts[vIdx], false, levels[vIdx]).length;
-                }
-                long t1 = useThreadCpu ? threadMx.getCurrentThreadCpuTime() : System.nanoTime();
-                encBatchNs[vIdx][b] = t1 - t0;
-
-                long d0 = useThreadCpu ? threadMx.getCurrentThreadCpuTime() : System.nanoTime();
-                for (int i = 0; i < n; i++) {
-                    sink += LcaSectionCodec.decodeAtomicDictBody(
-                            encoded[vIdx][i], 0, 0, 0, encoded[vIdx][i].length, parsedDicts[vIdx]).length;
-                }
-                long d1 = useThreadCpu ? threadMx.getCurrentThreadCpuTime() : System.nanoTime();
-                decBatchNs[vIdx][b] = d1 - d0;
-            }
-        }
-        assertTrue(sink >= 0);
-
-        double[] encUsArr = new double[variantNames.length];
-        double[] decUsArr = new double[variantNames.length];
-        for (int vIdx = 0; vIdx < variantNames.length; vIdx++) {
-            Arrays.sort(encBatchNs[vIdx]);
-            Arrays.sort(decBatchNs[vIdx]);
-            encUsArr[vIdx] = (encBatchNs[vIdx][batches / 2] / 1000.0) / n;
-            decUsArr[vIdx] = (decBatchNs[vIdx][batches / 2] / 1000.0) / n;
-        }
-
-        System.out.printf(Locale.ROOT,
-                "%n================ [PRODUCTION LCD2 TIERS: %s (sink=%d)] ================%n",
-                label, sink);
-        System.out.printf(Locale.ROOT,
-                "  %-32s | %9s | %10s | %7s | %8s | %10s | %10s | %8s%n",
-                "LCD2 Production Tier", "Body (B)", "Est.LCA(B)", "vs .mca", "vs Exh", "LCD2 Enc", "LCD2 Dec", "Enc Spdp");
-        for (int vIdx = 0; vIdx < variantNames.length; vIdx++) {
-            double vsMcaPct = 100.0 * alignedRegionBytes[vIdx] / benchMca.length;
-            double vsExhPct = 100.0 * (alignedRegionBytes[vIdx] - alignedRegionBytes[0]) / alignedRegionBytes[0];
-            System.out.printf(Locale.ROOT,
-                    "  %-32s | %,9d | %,10d | %6.2f%% | %+6.2f%% | %7.2f us | %7.2f us | %6.2fx%n",
-                    variantNames[vIdx], rawBodyBytes[vIdx], alignedRegionBytes[vIdx],
-                    vsMcaPct, vsExhPct, encUsArr[vIdx], decUsArr[vIdx], encUsArr[0] / Math.max(0.01, encUsArr[vIdx]));
-        }
-        System.out.println("===============================================================================================================");
-        assertTrue(
-                encUsArr[1] < encUsArr[0],
-                String.format(
-                        Locale.ROOT,
-                        "FastGreedy LCD2 (level=1, %.2f us/chunk) must encode faster than Exhaustive LCD2 (level=3, %.2f us/chunk) on %s",
-                        encUsArr[1],
-                        encUsArr[0],
-                        label));
-        assertTrue(alignedRegionBytes[1] < benchMca.length, "FastGreedy-1 must remain far smaller than .mca");
     }
 
     @Test
@@ -1150,7 +850,7 @@ class LcaV3FormatAndBenchmarkTest {
         byte[] rawFrame;
         try {
             LcaRegionWriter.LcaLiveArchive arch =
-                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, false, 1024);
+                    LcaRegionWriter.createEmptyLiveArchive(0, 0, -4, 24, 4671, 1024);
             arch.saveChunkCoW(0, 0, chunkRoot);
             lcaBytes = arch.toByteArray();
             rawFrame = arch.readUncompressedChunkFrame(0, 0);
@@ -1230,7 +930,7 @@ class LcaV3FormatAndBenchmarkTest {
     }
 
     @Test
-    @DisplayName("Standalone 1_21_R1 expanded 64-chunk fallback satisfies v3-Default Mode B size gate")
+    @DisplayName("Standalone 1_21_R1 expanded 64-chunk fallback satisfies v3-Default size gate")
     void standaloneFallback64ChunkFixtureBeatsMcaSize() throws Exception {
         byte[] sourceMca = loadFixture("/anvil/real/1_21_R1/r.0.0.mca");
         AnvilReader.ChunkEntry origin = AnvilReader.readChunkEntry(sourceMca, 0, 0);
@@ -1248,13 +948,13 @@ class LcaV3FormatAndBenchmarkTest {
         }
         int dataVersion = AnvilReader.getDataVersion(roots.get(0));
         byte[] benchMca = buildMcaFromRawNbt(coords, rawNbtList);
-        LcaRegionWriter.LcaLiveArchive v3DefBArch = createPopulatedArchive(
-                coords, roots, dataVersion, 1, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.DEFAULT_V3_FEATURES);
-        byte[] v3DefBBytes = v3DefBArch.toByteArray();
+        LcaRegionWriter.LcaLiveArchive v3Arch = createPopulatedArchive(
+                coords, roots, dataVersion, LcaRegionReader.LCA_FORMAT_VERSION_V3, LcaV3Codec.DEFAULT_V3_FEATURES);
+        byte[] v3DefBBytes = v3Arch.toByteArray();
 
         assertTrue(
                 v3DefBBytes.length < benchMca.length,
-                "Standalone 64-chunk fallback v3-Default Mode B (" + v3DefBBytes.length
+                "Standalone 64-chunk fallback v3-Default (" + v3DefBBytes.length
                         + " B) must be smaller than vanilla .mca (" + benchMca.length + " B)");
     }
 

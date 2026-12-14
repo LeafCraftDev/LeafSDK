@@ -202,7 +202,7 @@ jobs:
                   return False
 
           leaf_tasks = []
-          leaf_coords = []
+          leaf_bundles = []
           rtp_tasks = []
           rtp_coords = []
 
@@ -238,16 +238,10 @@ jobs:
                   rtp_coords.append(f"{artifact}-{ver}")
               else:
                   leaf_tasks.append(task)
-                  leaf_coords.append(f"{artifact}-{ver}")
+                  leaf_bundles.append(f"{artifact}:{ver}")
 
           if req_module and not leaf_tasks and not rtp_tasks:
               print(f"::notice::Requested module {req_module} is either absent or already published.")
-
-          leaf_label = ""
-          if len(leaf_coords) == 1:
-              leaf_label = leaf_coords[0]
-          elif len(leaf_coords) > 1:
-              leaf_label = f"leafsdk-{len(leaf_coords)}-modules"
 
           rtp_label = ""
           if len(rtp_coords) == 1:
@@ -259,8 +253,8 @@ jobs:
           out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
           with out_path.open("a", encoding="utf-8") as fh:
               fh.write(f"leaf_tasks={' '.join(leaf_tasks)}\n")
+              fh.write(f"leaf_bundles={' '.join(leaf_bundles)}\n")
               fh.write(f"rtp_tasks={' '.join(rtp_tasks)}\n")
-              fh.write(f"leaf_label={leaf_label}\n")
               fh.write(f"rtp_label={rtp_label}\n")
               fh.write(f"skip={skip}\n")
           PY
@@ -312,18 +306,30 @@ jobs:
           fi
 
       # The Portal expects one namespace per bundle whose internal layout IS the
-      # Maven repository layout. Bundle io.github.leafcraftdev and
-      # io.github.dailystruggle separately so each namespace deploys cleanly.
-      - name: Bundle the staging tree per namespace
+      # Maven repository layout. Bundle each io.github.leafcraftdev SDK module
+      # independently so an in-flight or already-published sibling cannot poison
+      # another module's deployment; bundle io.github.dailystruggle per release.
+      - name: Bundle the staging tree
         if: steps.published.outputs.skip != 'true'
         env:
-          LEAF_TASKS: ${{ steps.published.outputs.leaf_tasks }}
+          LEAF_BUNDLES: ${{ steps.published.outputs.leaf_bundles }}
           RTP_TASKS: ${{ steps.published.outputs.rtp_tasks }}
         run: |
           cd build/central-staging
-          if [ -n "${LEAF_TASKS}" ] && [ -d "io/github/leafcraftdev" ]; then
-            zip -r ../central-bundle-leafcraftdev.zip io/github/leafcraftdev
-          fi
+          for entry in ${LEAF_BUNDLES}; do
+            artifact="${entry%%:*}"
+            ver="${entry#*:}"
+            mod_path="io/github/leafcraftdev/${artifact}"
+            if [ ! -d "${mod_path}/${ver}" ]; then
+              echo "::error::Expected staged module directory ${mod_path}/${ver} not found."
+              exit 1
+            fi
+            if [ "$(find "${mod_path}/${ver}" -name '*.asc' | wc -l)" -eq 0 ]; then
+              echo "::error::No .asc signatures in ${mod_path}/${ver} -- signing did not run."
+              exit 1
+            fi
+            zip -r "../central-bundle-leafcraftdev-${artifact}-${ver}.zip" "${mod_path}"
+          done
           if [ -n "${RTP_TASKS}" ] && [ -d "io/github/dailystruggle" ]; then
             zip -r ../central-bundle-dailystruggle.zip io/github/dailystruggle
           fi
@@ -335,10 +341,11 @@ jobs:
         env:
           CENTRAL_TOKEN_USER: ${{ secrets.CENTRAL_TOKEN_USER }}
           CENTRAL_TOKEN_PASS: ${{ secrets.CENTRAL_TOKEN_PASS }}
-          LEAF_LABEL: ${{ steps.published.outputs.leaf_label }}
+          LEAF_BUNDLES: ${{ steps.published.outputs.leaf_bundles }}
           RTP_LABEL: ${{ steps.published.outputs.rtp_label }}
         run: |
           AUTH=$(printf '%s:%s' "${CENTRAL_TOKEN_USER}" "${CENTRAL_TOKEN_PASS}" | base64 -w0)
+          UPLOAD_FAILED=0
           upload_bundle() {
             local label="$1"
             local file="$2"
@@ -355,9 +362,16 @@ jobs:
             echo
             if [ "${code}" -lt 200 ] || [ "${code}" -ge 300 ]; then
               echo "::error::Central Portal upload failed for ${label} (HTTP ${code})."
-              exit 1
+              UPLOAD_FAILED=1
             fi
           }
-          upload_bundle "${LEAF_LABEL}" "build/central-bundle-leafcraftdev.zip"
+          for entry in ${LEAF_BUNDLES}; do
+            artifact="${entry%%:*}"
+            ver="${entry#*:}"
+            upload_bundle "${artifact}-${ver}" "build/central-bundle-leafcraftdev-${artifact}-${ver}.zip"
+          done
           upload_bundle "${RTP_LABEL}" "build/central-bundle-dailystruggle.zip"
+          if [ "${UPLOAD_FAILED}" -ne 0 ]; then
+            exit 1
+          fi
           echo "::notice::Deployment(s) uploaded. Review + click Publish at https://central.sonatype.com -> Deployments."

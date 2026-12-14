@@ -253,10 +253,60 @@ final class LcaDeltaRoaringReadIndexTest {
         }
     }
 
+    private static final String[] BUNDLED_REAL_MCA_RESOURCES = {
+            "/anvil/real/1_20_R1/r.0.0.mca",
+            "/anvil/real/1_21_R1/r.0.0.mca",
+            "/anvil/real/26_1_R1/r.0.0.mca",
+            "/anvil/real/26_3_R1/r.0.0.mca",
+            "/anvil/real/26_4_R1/r.0.0.mca"
+    };
+
+    @Test
+    @DisplayName("Bundled :anvil-api real .mca R6 vs R5b coverage and query parity (standalone SDK path)")
+    void bundledRealMcaR6VsR5bCoverageAndParity() throws IOException {
+        java.util.ArrayList<LcaBlockSection.OffHeapSectionSlice> slices = new java.util.ArrayList<>();
+        java.util.ArrayList<Integer> activeWordsList = new java.util.ArrayList<>();
+        HashMap<String, Integer> idMap = new HashMap<>();
+        Function<String, Integer> lookup =
+                s -> idMap.computeIfAbsent(s, k -> k.equals("minecraft:air") ? 0 : idMap.size() + 1);
+        collectBundledMcaBenchmarkSlices(150, lookup, slices, activeWordsList);
+        assertFalse(slices.isEmpty(), "Expected bundled real .mca resources for standalone R6 coverage test");
+
+        int covered = 0;
+        SplittableRandom rng = new SplittableRandom(0x2026_1214L);
+        for (int i = 0; i < slices.size(); i++) {
+            LcaBlockSection.OffHeapSectionSlice sl = slices.get(i);
+            int activeWords = activeWordsList.get(i);
+            LcaDeltaRoaringReadIndex r6 = LcaDeltaRoaringReadIndex.build(
+                    sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(),
+                    sl.containerOffsets(), activeWords);
+            LcaDeltaRoaringReadIndex r5 = LcaDeltaRoaringReadIndex.buildWithMaxBitmapPairs(
+                    sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(),
+                    sl.containerOffsets(), activeWords,
+                    LcaDeltaRoaringReadIndex.DEFAULT_MIN_RUNS_FOR_SKIP, 0);
+            if (r6.isInMemoryBitsets()) {
+                covered++;
+            }
+            int limit = Math.max(1, activeWords << 6);
+            for (int p = 0; p < 64; p++) {
+                int idx = rng.nextInt(limit);
+                int q6 = r6.queryOrdinalInMemory(idx);
+                if (q6 < 0) {
+                    q6 = r6.queryOrdinal(sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(), sl.containerOffsets(), idx);
+                }
+                int q5 = r5.queryOrdinal(sl.slabBuf(), sl.payloadOffset(), sl.payloadLength(), sl.containerOffsets(), idx);
+                assertEquals(q5, q6, "Standalone R6 vs R5b mismatch at sec=" + i + " idx=" + idx);
+            }
+        }
+        double coveragePct = 100.0 * covered / slices.size();
+        System.out.printf("[R6-Standalone] sections=%d r6Covered=%d (%.1f%%)%n", slices.size(), covered, coveragePct);
+        assertTrue(coveragePct >= 90.0, "Expected >=90% of bundled real .mca sections covered by R6 bitsets, got " + coveragePct);
+    }
+
     @Test
     @DisplayName("Real .mca Overworld/Nether/End R6 vs R5b coverage, heap footprint, and latency comparison")
     void realMcaR6VsR5bCoverageAndMicrobench() throws IOException {
-        String[] fixtures = {
+        String[] monorepoFixtures = {
                 "resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/overworld_mountain_r.0.0.mca",
                 "resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/nether_lava_r.0.0.mca",
                 "resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/end_void_r.0.0.mca"
@@ -267,44 +317,16 @@ final class LcaDeltaRoaringReadIndexTest {
         Function<String, Integer> lookup =
                 s -> idMap.computeIfAbsent(s, k -> k.equals("minecraft:air") ? 0 : idMap.size() + 1);
 
-        for (String rel : fixtures) {
+        for (String rel : monorepoFixtures) {
             Path p = resolveRepoPath(rel);
             if (p == null) {
                 continue;
             }
-            byte[] mcaBytes = Files.readAllBytes(p);
-            byte[] lcaV3 = LcaRegionWriter.transcodeFromMcaWithVersion(
-                    mcaBytes, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
-            Path tmpLca = Files.createTempFile("lca-r6-bench-", ".lca");
-            Files.write(tmpLca, lcaV3);
-            int addedFromFixture = 0;
-            try (FileChannel ch = FileChannel.open(tmpLca, StandardOpenOption.READ)) {
-                for (int rz = 0; rz < 32 && addedFromFixture < 150; rz++) {
-                    for (int rx = 0; rx < 32 && addedFromFixture < 150; rx++) {
-                        LcaRegionReader.DirectOffHeapChunkView chunk =
-                                LcaRegionReader.readDirectOffHeapChunkViewFromChannel(tmpLca, ch, rx, rz, lookup);
-                        if (chunk == null) {
-                            continue;
-                        }
-                        chunk.bind();
-                        for (int s = 0; s < chunk.sectionCount() && addedFromFixture < 150; s++) {
-                            LcaBlockSection.OffHeapSectionSlice slice = chunk.trySliceOffHeapSection(s);
-                            if (slice == null
-                                    || slice.blockMode() == LcaSectionCodec.BLOCK_MODE_UNIFORM
-                                    || slice.blockMode() == LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK
-                                    || slice.paletteRuntimeIds().length <= 1) {
-                                continue;
-                            }
-                            int activeVoxels = computeActiveVoxels(slice.curveId() & 3, slice.octreeMask64());
-                            slices.add(slice);
-                            activeWordsList.add((activeVoxels + 63) >>> 6);
-                            addedFromFixture++;
-                        }
-                    }
-                }
-            } finally {
-                Files.deleteIfExists(tmpLca);
-            }
+            collectMcaBenchmarkSlices(Files.readAllBytes(p), 150, lookup, slices, activeWordsList);
+        }
+        if (slices.isEmpty()) {
+            // Standalone SDK fallback (e.g. LeafSDK where resource/LeafRTP is absent)
+            collectBundledMcaBenchmarkSlices(150, lookup, slices, activeWordsList);
         }
         assertFalse(slices.isEmpty(), "Expected real .mca fixtures for R6 benchmark");
 
@@ -429,6 +451,61 @@ final class LcaDeltaRoaringReadIndexTest {
             return fromModule;
         }
         return null;
+    }
+
+    private static void collectBundledMcaBenchmarkSlices(
+            int maxSectionsPerFixture,
+            Function<String, Integer> lookup,
+            java.util.List<LcaBlockSection.OffHeapSectionSlice> slices,
+            java.util.List<Integer> activeWordsList) throws IOException {
+        for (String res : BUNDLED_REAL_MCA_RESOURCES) {
+            try (InputStream in = LcaDeltaRoaringReadIndexTest.class.getResourceAsStream(res)) {
+                if (in == null) {
+                    continue;
+                }
+                collectMcaBenchmarkSlices(in.readAllBytes(), maxSectionsPerFixture, lookup, slices, activeWordsList);
+            }
+        }
+    }
+
+    private static void collectMcaBenchmarkSlices(
+            byte[] mcaBytes,
+            int maxSections,
+            Function<String, Integer> lookup,
+            java.util.List<LcaBlockSection.OffHeapSectionSlice> slices,
+            java.util.List<Integer> activeWordsList) throws IOException {
+        byte[] lcaV3 = LcaRegionWriter.transcodeFromMcaWithVersion(
+                mcaBytes, 0, 0, LcaRegionReader.LCA_FORMAT_VERSION_V3);
+        Path tmpLca = Files.createTempFile("lca-r6-bench-", ".lca");
+        Files.write(tmpLca, lcaV3);
+        int addedFromFixture = 0;
+        try (FileChannel ch = FileChannel.open(tmpLca, StandardOpenOption.READ)) {
+            for (int rz = 0; rz < 32 && addedFromFixture < maxSections; rz++) {
+                for (int rx = 0; rx < 32 && addedFromFixture < maxSections; rx++) {
+                    LcaRegionReader.DirectOffHeapChunkView chunk =
+                            LcaRegionReader.readDirectOffHeapChunkViewFromChannel(tmpLca, ch, rx, rz, lookup);
+                    if (chunk == null) {
+                        continue;
+                    }
+                    chunk.bind();
+                    for (int s = 0; s < chunk.sectionCount() && addedFromFixture < maxSections; s++) {
+                        LcaBlockSection.OffHeapSectionSlice slice = chunk.trySliceOffHeapSection(s);
+                        if (slice == null
+                                || slice.blockMode() == LcaSectionCodec.BLOCK_MODE_UNIFORM
+                                || slice.blockMode() == LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK
+                                || slice.paletteRuntimeIds().length <= 1) {
+                            continue;
+                        }
+                        int activeVoxels = computeActiveVoxels(slice.curveId() & 3, slice.octreeMask64());
+                        slices.add(slice);
+                        activeWordsList.add((activeVoxels + 63) >>> 6);
+                        addedFromFixture++;
+                    }
+                }
+            }
+        } finally {
+            Files.deleteIfExists(tmpLca);
+        }
     }
 
     private static int verifyMcaFixture(Path mcaPath, int maxSections) throws IOException {

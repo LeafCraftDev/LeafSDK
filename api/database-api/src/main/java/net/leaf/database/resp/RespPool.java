@@ -255,6 +255,21 @@ public class RespPool implements Closeable {
         }
 
         @Override
+        public void setSoTimeout(int soTimeoutMs) throws IOException {
+            delegate.setSoTimeout(soTimeoutMs);
+        }
+
+        @Override
+        public int getTimeoutMs() {
+            return delegate.getTimeoutMs();
+        }
+
+        @Override
+        public void abort() {
+            delegate.close();
+        }
+
+        @Override
         public synchronized void close() {
             if (!returned) {
                 returned = true;

@@ -339,6 +339,33 @@ public class RespConnection implements Closeable {
         return broken || s == null || s.isClosed();
     }
 
+    /**
+     * Adjusts {@code SO_TIMEOUT} on the underlying socket ({@code 0} disables read timeout,
+     * used by long-lived {@link RespPubSub} connections).
+     */
+    public void setSoTimeout(int soTimeoutMs) throws IOException {
+        if (soTimeoutMs < 0) {
+            throw new IllegalArgumentException("soTimeoutMs must be >= 0");
+        }
+        Socket s = this.socket;
+        if (s != null && !s.isClosed()) {
+            s.setSoTimeout(soTimeoutMs);
+        }
+    }
+
+    /** Configured connect/read timeout in milliseconds. */
+    public int getTimeoutMs() {
+        return timeoutMs;
+    }
+
+    /**
+     * Marks the connection broken and closes the underlying socket without acquiring
+     * the command monitor, unblocking any concurrent blocking read (e.g. {@link RespPubSub#proceed}).
+     */
+    public void abort() {
+        close();
+    }
+
     @Override
     public void close() {
         broken = true;

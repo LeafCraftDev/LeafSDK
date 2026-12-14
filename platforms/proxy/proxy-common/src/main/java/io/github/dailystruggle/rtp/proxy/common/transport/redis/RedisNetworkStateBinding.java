@@ -757,7 +757,7 @@ public final class RedisNetworkStateBinding implements NetworkTransport {
     @Override
     public void close() {
         if (!open.compareAndSet(true, false)) return;
-        try { pubSub.unsubscribe(); } catch (Throwable ignored) { /* best-effort */ }
+        try { pubSub.close(); } catch (Throwable ignored) { /* best-effort */ }
         try { subscriberThread.interrupt(); } catch (Throwable ignored) { /* best-effort */ }
         publisherExec.shutdown();
         if (ownsPool) {

@@ -9,7 +9,7 @@ Zero-dependency online statistical estimation, adaptive rate/budget control, fai
 
 ```gradle
 dependencies {
-    implementation 'io.github.leafcraftdev:predict-api:1.0.0'
+    implementation 'io.github.leafcraftdev:predict-api:1.0.1'
     // or via JitPack:
     // implementation 'com.github.LeafCraftDev.LeafSDK:predict-api:1.0.0'
 }

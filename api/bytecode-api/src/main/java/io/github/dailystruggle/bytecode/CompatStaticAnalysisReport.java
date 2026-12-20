@@ -31,8 +31,51 @@ public record CompatStaticAnalysisReport(
         boolean usesReflection,
         boolean usesUnsafeOrJni,
         boolean autoDisableAiBitmaskGate,
-        boolean corruptArchive
+        boolean corruptArchive,
+        List<OwnershipCausalDiagnostic> ownershipDiagnostics
 ) {
+    /**
+     * Backward-compatible 16-argument constructor preserving callers that do not attach
+     * server-ownership causal diagnostics.
+     */
+    public CompatStaticAnalysisReport(
+            String artifactName,
+            boolean declaredFoliaSupported,
+            CompatTier compatTier,
+            ClusterCompatibility clusterCompatibility,
+            Set<DeviationCode> deviationCodes,
+            List<CompatDiagnostic> diagnostics,
+            List<HardeningFieldCandidate> safeInterfaceCollections,
+            List<String> escalatedCollectionFields,
+            List<String> cancellableEventHandlers,
+            boolean usesVersionedCraftBukkit,
+            boolean usesBukkitScheduler,
+            boolean usesSyncTeleport,
+            boolean usesReflection,
+            boolean usesUnsafeOrJni,
+            boolean autoDisableAiBitmaskGate,
+            boolean corruptArchive
+    ) {
+        this(
+                artifactName,
+                declaredFoliaSupported,
+                compatTier,
+                clusterCompatibility,
+                deviationCodes,
+                diagnostics,
+                safeInterfaceCollections,
+                escalatedCollectionFields,
+                cancellableEventHandlers,
+                usesVersionedCraftBukkit,
+                usesBukkitScheduler,
+                usesSyncTeleport,
+                usesReflection,
+                usesUnsafeOrJni,
+                autoDisableAiBitmaskGate,
+                corruptArchive,
+                List.of()
+        );
+    }
     /**
      * 5-tier deterministic plugin compatibility classification ({@code goldleaf-ADR-044} §10.3).
      */
@@ -58,7 +101,8 @@ public record CompatStaticAnalysisReport(
      */
     public enum DeviationCode {
         DEVIATION_SPARSE_LCA_RESIDENCY(true, "Use standard WorldEdit + PaperBulkBlockEditSpi instead of raw chunk/section array surgery."),
-        DEVIATION_LCA_DISK_FORMAT(true, "Use Bukkit/Paper async chunk APIs, TieredChunkReadRouter, or api/anvil-api AnvilChunkView instead of raw .mca disk parsing."),
+        DEVIATION_LCA_DISK_FORMAT(true, "Use PaperChunkDataReadSpi, LeafMap, api/anvil-api .lca adapters (LcaRegionReader/AnvilChunkView), or Bukkit/Paper async chunk APIs instead of raw .mca disk writes or NMS RegionFileStorage internals (or set storage.format: mca for legacy disk tools)."),
+        DEVIATION_LCA_READ_ONLY_MCA(false, "Read-only .mca disk reader detected on an .lca world (unmodified Chunky falls back to World#isChunkGenerated). For map renderers, use PaperChunkDataReadSpi, LeafMap, the standalone BlueMap .lca RegionType addon (bluemap-lca-addon), api/anvil-api .lca adapters, or storage.format: mca."),
         DEVIATION_ZERO_ALLOC_CONNECTION(true, "Use Folia-native PacketEvents (Netty pipeline handlers) instead of ByteBuddy/reflective Connection surgery."),
         DEVIATION_REGIONIZER_INTERNALS(true, "Use public Bukkit World/Chunk async APIs instead of Moonrise/ThreadedRegionizer internal reflection."),
         DEVIATION_ENTITY_AI_BITMASK(false, "AI bitmask gate auto-disabled for compatibility; prefer GoldLeaf FakePlayer SPI or Folia-native entity releases."),
@@ -117,6 +161,30 @@ public record CompatStaticAnalysisReport(
         }
     }
 
+    /**
+     * Ownership-causal diagnostic produced by joining a plugin's call graph against a persisted
+     * {@link io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot} ({@code REQ-OWN-005}).
+     */
+    public record OwnershipCausalDiagnostic(
+            String code,
+            String severity,
+            String entrypoint,
+            List<String> callChain,
+            String targetServerMethod,
+            String bridgeStatus,
+            String message
+    ) {
+        public OwnershipCausalDiagnostic {
+            Objects.requireNonNull(code, "code");
+            Objects.requireNonNull(severity, "severity");
+            Objects.requireNonNull(entrypoint, "entrypoint");
+            callChain = callChain == null ? List.of() : List.copyOf(callChain);
+            targetServerMethod = targetServerMethod == null ? "" : targetServerMethod;
+            bridgeStatus = bridgeStatus == null ? "NONE" : bridgeStatus;
+            Objects.requireNonNull(message, "message");
+        }
+    }
+
     public CompatStaticAnalysisReport {
         Objects.requireNonNull(artifactName, "artifactName");
         Objects.requireNonNull(compatTier, "compatTier");
@@ -126,5 +194,6 @@ public record CompatStaticAnalysisReport(
         safeInterfaceCollections = List.copyOf(safeInterfaceCollections);
         escalatedCollectionFields = List.copyOf(escalatedCollectionFields);
         cancellableEventHandlers = List.copyOf(cancellableEventHandlers);
+        ownershipDiagnostics = ownershipDiagnostics == null ? List.of() : List.copyOf(ownershipDiagnostics);
     }
 }

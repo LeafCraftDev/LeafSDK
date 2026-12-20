@@ -6,6 +6,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntConsumer;
 
 /**
@@ -39,9 +41,158 @@ public final class LcaBlockSection {
     private static final VarHandle INT_LE_VIEW =
             MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
 
-    /** No-op retained for API compatibility; per-thread {@code ReadCache} has been removed. */
+    private static final int MAX_POOLED_ENCODE_SCRATCH = 64;
+    private static final ConcurrentLinkedQueue<EncodeScratch> ENCODE_SCRATCH_POOL =
+            new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger ENCODE_SCRATCH_POOL_SIZE = new AtomicInteger();
+
+    /**
+     * Reusable primitive-only scratch workspace for {@link #encodeFromRuntimeVoxelsToScratch}
+     * and {@link #encodeFromRuntimeVoxels(int[], EncodeScratch)} (zero retained object references
+     * across calls; caller-owned for re-entrancy safety).
+     */
+    public static final class EncodeScratch {
+        int[] uniqueIds = new int[64];
+        int[] freqs = new int[64];
+        int[] order = new int[64];
+        int[] oldToNew = new int[64];
+        final int[] rawIdx = new int[SECTION_VOXELS];
+        final int[] yzxOrd = new int[SECTION_VOXELS];
+        final byte[] encoded = new byte[SECTION_VOXELS * 2 + 64];
+        int[] hashKeys;
+        int[] hashVals;
+        int[] hashGen;
+        int hashEpoch;
+        final EncodedPayloadResult internalOut = new EncodedPayloadResult();
+
+        void ensureUniqueCapacity(int minCap) {
+            if (this.uniqueIds.length >= minCap) {
+                return;
+            }
+            int nextCap = this.uniqueIds.length;
+            while (nextCap < minCap) {
+                nextCap <<= 1;
+            }
+            this.uniqueIds = Arrays.copyOf(this.uniqueIds, nextCap);
+            this.freqs = Arrays.copyOf(this.freqs, nextCap);
+            this.order = new int[nextCap];
+            this.oldToNew = new int[nextCap];
+        }
+
+        int prepareHashTable(int uniqueCount) {
+            int minCap = 128;
+            while (minCap < (uniqueCount + 1) * 2) {
+                minCap <<= 1;
+            }
+            int epoch;
+            if (this.hashKeys == null || this.hashKeys.length < minCap) {
+                this.hashKeys = new int[minCap];
+                this.hashVals = new int[minCap];
+                this.hashGen = new int[minCap];
+                this.hashEpoch = 1;
+                epoch = 1;
+            } else {
+                epoch = nextHashEpoch();
+            }
+            int mask = this.hashKeys.length - 1;
+            for (int j = 0; j < uniqueCount; j++) {
+                int id = this.uniqueIds[j];
+                int slot = mix32(id) & mask;
+                while (this.hashGen[slot] == epoch) {
+                    slot = (slot + 1) & mask;
+                }
+                this.hashGen[slot] = epoch;
+                this.hashKeys[slot] = id;
+                this.hashVals[slot] = j;
+            }
+            return epoch;
+        }
+
+        int growHashTable(int uniqueCount) {
+            int nextCap = this.hashKeys.length << 1;
+            int[] nk = new int[nextCap];
+            int[] nv = new int[nextCap];
+            int[] ng = new int[nextCap];
+            int mask = nextCap - 1;
+            for (int j = 0; j < uniqueCount; j++) {
+                int id = this.uniqueIds[j];
+                int slot = mix32(id) & mask;
+                while (ng[slot] == 1) {
+                    slot = (slot + 1) & mask;
+                }
+                ng[slot] = 1;
+                nk[slot] = id;
+                nv[slot] = j;
+            }
+            this.hashKeys = nk;
+            this.hashVals = nv;
+            this.hashGen = ng;
+            this.hashEpoch = 1;
+            return 1;
+        }
+
+        private int nextHashEpoch() {
+            int next = this.hashEpoch + 1;
+            if (next == 0) {
+                Arrays.fill(this.hashGen, 0);
+                next = 1;
+            }
+            this.hashEpoch = next;
+            return next;
+        }
+    }
+
+    /**
+     * Synchronous encode output populated by {@link #encodeFromRuntimeVoxelsToScratch}.
+     * {@link #payloadBuf} aliases {@link EncodeScratch#encoded} strictly for the duration of the
+     * synchronous call; callers MUST copy {@code payloadBuf[payloadOffset..payloadOffset+payloadLength)}
+     * and invoke {@link #reset()} before returning the scratch workspace.
+     */
+    public static final class EncodedPayloadResult {
+        public int curveId;
+        public int blockMode;
+        public int flatBits;
+        public long octreeMask64;
+        public int[] paletteRuntimeIds;
+        public byte[] payloadBuf;
+        public int payloadOffset;
+        public int payloadLength;
+
+        public void reset() {
+            this.curveId = 0;
+            this.blockMode = 0;
+            this.flatBits = 0;
+            this.octreeMask64 = 0L;
+            this.paletteRuntimeIds = null;
+            this.payloadBuf = null;
+            this.payloadOffset = 0;
+            this.payloadLength = 0;
+        }
+    }
+
+    private static EncodeScratch acquireEncodeScratch() {
+        EncodeScratch pooled = ENCODE_SCRATCH_POOL.poll();
+        if (pooled != null) {
+            ENCODE_SCRATCH_POOL_SIZE.decrementAndGet();
+            return pooled;
+        }
+        return new EncodeScratch();
+    }
+
+    private static void releaseEncodeScratch(EncodeScratch scratch) {
+        scratch.internalOut.reset();
+        if (ENCODE_SCRATCH_POOL_SIZE.incrementAndGet() <= MAX_POOLED_ENCODE_SCRATCH) {
+            ENCODE_SCRATCH_POOL.offer(scratch);
+        } else {
+            ENCODE_SCRATCH_POOL_SIZE.decrementAndGet();
+        }
+    }
+
+    /** Releases pooled encode scratch workspaces ({@code S-002}). */
     public static void clearThreadLocalScratch() {
-        // ReadCache removed
+        while (ENCODE_SCRATCH_POOL.poll() != null) {
+            ENCODE_SCRATCH_POOL_SIZE.decrementAndGet();
+        }
     }
 
     private final byte curveId;
@@ -147,6 +298,58 @@ public final class LcaBlockSection {
         if (voxels4096 == null || voxels4096.length < SECTION_VOXELS) {
             return null;
         }
+        EncodeScratch scratch = acquireEncodeScratch();
+        try {
+            return encodeFromRuntimeVoxels(voxels4096, scratch);
+        } finally {
+            releaseEncodeScratch(scratch);
+        }
+    }
+
+    /**
+     * Encodes 4,096 runtime voxels into an immutable {@link LcaBlockSection} using a caller-owned
+     * {@link EncodeScratch} workspace. Returns {@code null} for uniform or invalid inputs.
+     */
+    public static LcaBlockSection encodeFromRuntimeVoxels(int[] voxels4096, EncodeScratch scratch) {
+        if (voxels4096 == null || voxels4096.length < SECTION_VOXELS) {
+            return null;
+        }
+        Objects.requireNonNull(scratch, "scratch");
+        EncodedPayloadResult out = scratch.internalOut;
+        try {
+            if (!encodeFromRuntimeVoxelsToScratch(voxels4096, scratch, out)) {
+                return null;
+            }
+            return sliceValidatedPayload(
+                    out.payloadBuf,
+                    out.payloadOffset,
+                    out.payloadOffset + out.payloadLength,
+                    out.curveId,
+                    out.blockMode,
+                    out.octreeMask64,
+                    out.paletteRuntimeIds);
+        } finally {
+            out.reset();
+        }
+    }
+
+    /**
+     * Encodes 4,096 runtime voxels directly into {@code scratch.encoded} and populates {@code out}
+     * with zero intermediate {@link LcaBlockSection} or frame {@code byte[]} allocations.
+     *
+     * @return {@code true} if encoded (non-uniform); {@code false} if uniform or invalid
+     */
+    public static boolean encodeFromRuntimeVoxelsToScratch(
+            int[] voxels4096,
+            EncodeScratch scratch,
+            EncodedPayloadResult out
+    ) {
+        Objects.requireNonNull(scratch, "scratch");
+        Objects.requireNonNull(out, "out");
+        if (voxels4096 == null || voxels4096.length < SECTION_VOXELS) {
+            out.reset();
+            return false;
+        }
         int first = voxels4096[0];
         boolean uniform = true;
         for (int i = 1; i < SECTION_VOXELS; i++) {
@@ -156,24 +359,28 @@ public final class LcaBlockSection {
             }
         }
         if (uniform) {
-            return null;
+            out.reset();
+            return false;
         }
 
-        // Build distinct palette + frequencies (small linear scan for common <=16-state sections,
-        // falling back to open-addressed table for high-cardinality sections).
-        int[] uniqueIds = new int[32];
-        int[] freqs = new int[32];
-        int[] rawIdx = new int[SECTION_VOXELS];
+        // Build distinct palette + frequencies (small linear scan for common <=32-state sections,
+        // switching to epoch-stamped open-addressed table for high-cardinality sections).
+        int[] uniqueIds = scratch.uniqueIds;
+        int[] freqs = scratch.freqs;
+        int[] rawIdx = scratch.rawIdx;
         int uniqueCount = 0;
 
+        boolean useHash = false;
         int[] hashKeys = null;
         int[] hashVals = null;
+        int[] hashGen = null;
         int hashMask = 0;
+        int hashEpoch = 0;
 
         for (int i = 0; i < SECTION_VOXELS; i++) {
             int st = voxels4096[i];
             int found = -1;
-            if (hashKeys == null) {
+            if (!useHash) {
                 for (int j = 0; j < uniqueCount; j++) {
                     if (uniqueIds[j] == st) {
                         found = j;
@@ -181,105 +388,91 @@ public final class LcaBlockSection {
                     }
                 }
                 if (found < 0) {
-                    if (uniqueCount == uniqueIds.length) {
-                        // Switch to hash table for >32 distinct states
-                        int cap = 128;
-                        hashKeys = new int[cap];
-                        hashVals = new int[cap];
-                        Arrays.fill(hashKeys, Integer.MIN_VALUE);
-                        hashMask = cap - 1;
-                        for (int j = 0; j < uniqueCount; j++) {
-                            int slot = mix32(uniqueIds[j]) & hashMask;
-                            while (hashKeys[slot] != Integer.MIN_VALUE) {
-                                slot = (slot + 1) & hashMask;
-                            }
-                            hashKeys[slot] = uniqueIds[j];
-                            hashVals[slot] = j;
-                        }
-                        uniqueIds = Arrays.copyOf(uniqueIds, uniqueIds.length << 1);
-                        freqs = Arrays.copyOf(freqs, freqs.length << 1);
+                    if (uniqueCount == 32) {
+                        hashEpoch = scratch.prepareHashTable(uniqueCount);
+                        hashKeys = scratch.hashKeys;
+                        hashVals = scratch.hashVals;
+                        hashGen = scratch.hashGen;
+                        hashMask = hashKeys.length - 1;
+                        useHash = true;
                     } else {
                         found = uniqueCount++;
                         uniqueIds[found] = st;
+                        freqs[found] = 1;
+                        rawIdx[i] = found;
+                        continue;
                     }
+                } else {
+                    freqs[found]++;
+                    rawIdx[i] = found;
+                    continue;
                 }
             }
-            if (found < 0 && hashKeys != null) {
-                int slot = mix32(st) & hashMask;
-                while (hashKeys[slot] != Integer.MIN_VALUE) {
-                    if (hashKeys[slot] == st) {
-                        found = hashVals[slot];
-                        break;
-                    }
-                    slot = (slot + 1) & hashMask;
+            int slot = mix32(st) & hashMask;
+            while (hashGen[slot] == hashEpoch) {
+                if (hashKeys[slot] == st) {
+                    found = hashVals[slot];
+                    break;
                 }
-                if (found < 0) {
-                    if ((uniqueCount + 1) * 2 >= hashKeys.length) {
-                        int cap = hashKeys.length << 1;
-                        int[] nk = new int[cap];
-                        int[] nv = new int[cap];
-                        Arrays.fill(nk, Integer.MIN_VALUE);
-                        int nm = cap - 1;
-                        for (int j = 0; j < uniqueCount; j++) {
-                            int ns = mix32(uniqueIds[j]) & nm;
-                            while (nk[ns] != Integer.MIN_VALUE) {
-                                ns = (ns + 1) & nm;
-                            }
-                            nk[ns] = uniqueIds[j];
-                            nv[ns] = j;
-                        }
-                        hashKeys = nk;
-                        hashVals = nv;
-                        hashMask = nm;
-                    }
-                    if (uniqueCount == uniqueIds.length) {
-                        uniqueIds = Arrays.copyOf(uniqueIds, uniqueIds.length << 1);
-                        freqs = Arrays.copyOf(freqs, freqs.length << 1);
-                    }
-                    found = uniqueCount++;
-                    uniqueIds[found] = st;
-                    int ins = mix32(st) & hashMask;
-                    while (hashKeys[ins] != Integer.MIN_VALUE) {
-                        ins = (ins + 1) & hashMask;
-                    }
-                    hashKeys[ins] = st;
-                    hashVals[ins] = found;
-                }
+                slot = (slot + 1) & hashMask;
             }
-            freqs[found]++;
+            if (found < 0) {
+                if ((uniqueCount + 1) * 2 >= hashKeys.length) {
+                    hashEpoch = scratch.growHashTable(uniqueCount);
+                    hashKeys = scratch.hashKeys;
+                    hashVals = scratch.hashVals;
+                    hashGen = scratch.hashGen;
+                    hashMask = hashKeys.length - 1;
+                }
+                if (uniqueCount == uniqueIds.length) {
+                    scratch.ensureUniqueCapacity(uniqueCount + 1);
+                    uniqueIds = scratch.uniqueIds;
+                    freqs = scratch.freqs;
+                }
+                found = uniqueCount++;
+                uniqueIds[found] = st;
+                freqs[found] = 1;
+                int ins = mix32(st) & hashMask;
+                while (hashGen[ins] == hashEpoch) {
+                    ins = (ins + 1) & hashMask;
+                }
+                hashGen[ins] = hashEpoch;
+                hashKeys[ins] = st;
+                hashVals[ins] = found;
+            } else {
+                freqs[found]++;
+            }
             rawIdx[i] = found;
         }
         if (uniqueCount <= 1) {
-            return null;
+            out.reset();
+            return false;
         }
 
-        // Sort palette descending by frequency (majority at ordinal 0)
-        final int[] finalFreqs = freqs;
-        final int[] finalUniqueIds = uniqueIds;
-        Integer[] order = new Integer[uniqueCount];
+        // Sort palette descending by frequency (majority at ordinal 0), ties ascending by runtime ID
+        int[] order = scratch.order;
         for (int i = 0; i < uniqueCount; i++) {
             order[i] = i;
         }
-        Arrays.sort(order, (a, b) -> {
-            int cmp = Integer.compare(finalFreqs[b], finalFreqs[a]);
-            return cmp != 0 ? cmp : Integer.compare(finalUniqueIds[a], finalUniqueIds[b]);
-        });
+        sortPaletteOrder(order, uniqueCount, freqs, uniqueIds);
+
         int[] sortedIds = new int[uniqueCount];
-        int[] oldToNew = new int[uniqueCount];
+        int[] oldToNew = scratch.oldToNew;
         for (int i = 0; i < uniqueCount; i++) {
             int old = order[i];
             sortedIds[i] = uniqueIds[old];
             oldToNew[old] = i;
         }
-        int[] yzxOrd = new int[SECTION_VOXELS];
+        int[] yzxOrd = scratch.yzxOrd;
         for (int i = 0; i < SECTION_VOXELS; i++) {
             yzxOrd[i] = oldToNew[rawIdx[i]];
         }
 
-        byte[] encoded = new byte[SECTION_VOXELS * 2 + 64];
+        byte[] encoded = scratch.encoded;
         int endPos = LcaSectionCodec.encodeSectionBlockContainersV2(yzxOrd, uniqueCount, encoded, 0);
         if (endPos <= 1) {
-            return null;
+            out.reset();
+            return false;
         }
         int hdr = encoded[0] & 0xFF;
         int curveId = (hdr >>> 6) & 3;
@@ -289,10 +482,157 @@ public final class LcaBlockSection {
         if (blockMode == LcaSectionCodec.BLOCK_MODE_DELTA_ROARING_FULL_MASK) {
             octreeMask64 = -1L;
         } else {
+            if (endPos < 9) {
+                out.reset();
+                return false;
+            }
             octreeMask64 = LcaSectionCodec.readLongBE(encoded, 1);
             payloadStart = 9;
         }
-        return sliceValidatedPayload(encoded, payloadStart, endPos, curveId, blockMode, octreeMask64, sortedIds);
+        int flatBits = 0;
+        int payloadLen;
+        if (blockMode == LcaSectionCodec.BLOCK_MODE_FLAT_BITPACK) {
+            flatBits = Math.max(1, 32 - Integer.numberOfLeadingZeros(uniqueCount - 1));
+            int flatByteCount = (SECTION_VOXELS * flatBits + 7) >>> 3;
+            if (flatByteCount <= 0 || payloadStart + flatByteCount > endPos) {
+                out.reset();
+                return false;
+            }
+            payloadLen = flatByteCount;
+        } else if (blockMode == LcaSectionCodec.BLOCK_MODE_DELTA_ROARING
+                || blockMode == LcaSectionCodec.BLOCK_MODE_DELTA_ROARING_FULL_MASK) {
+            payloadLen = endPos - payloadStart;
+            if (payloadLen <= 0 || payloadLen > Short.MAX_VALUE) {
+                out.reset();
+                return false;
+            }
+        } else {
+            out.reset();
+            return false;
+        }
+
+        out.curveId = curveId;
+        out.blockMode = blockMode;
+        out.flatBits = flatBits;
+        out.octreeMask64 = octreeMask64;
+        out.paletteRuntimeIds = sortedIds;
+        out.payloadBuf = encoded;
+        out.payloadOffset = payloadStart;
+        out.payloadLength = payloadLen;
+        return true;
+    }
+
+    private static boolean orderComesBefore(int a, int b, int[] freqs, int[] uniqueIds) {
+        int fa = freqs[a];
+        int fb = freqs[b];
+        return fa != fb ? fa > fb : uniqueIds[a] < uniqueIds[b];
+    }
+
+    private static void sortPaletteOrder(int[] order, int count, int[] freqs, int[] uniqueIds) {
+        if (count <= 24) {
+            insertionSortOrder(order, 0, count - 1, freqs, uniqueIds);
+            return;
+        }
+        int maxDepth = 2 * (31 - Integer.numberOfLeadingZeros(count));
+        introSortOrder(order, 0, count - 1, maxDepth, freqs, uniqueIds);
+    }
+
+    private static void insertionSortOrder(int[] order, int lo, int hi, int[] freqs, int[] uniqueIds) {
+        for (int i = lo + 1; i <= hi; i++) {
+            int key = order[i];
+            int j = i - 1;
+            while (j >= lo && orderComesBefore(key, order[j], freqs, uniqueIds)) {
+                order[j + 1] = order[j];
+                j--;
+            }
+            order[j + 1] = key;
+        }
+    }
+
+    private static void introSortOrder(
+            int[] order, int lo, int hi, int depthLimit, int[] freqs, int[] uniqueIds
+    ) {
+        while (hi - lo > 24) {
+            if (depthLimit == 0) {
+                heapSortOrder(order, lo, hi, freqs, uniqueIds);
+                return;
+            }
+            depthLimit--;
+            int mid = (lo + hi) >>> 1;
+            if (orderComesBefore(order[mid], order[lo], freqs, uniqueIds)) {
+                int t = order[lo];
+                order[lo] = order[mid];
+                order[mid] = t;
+            }
+            if (orderComesBefore(order[hi], order[lo], freqs, uniqueIds)) {
+                int t = order[lo];
+                order[lo] = order[hi];
+                order[hi] = t;
+            }
+            if (orderComesBefore(order[hi], order[mid], freqs, uniqueIds)) {
+                int t = order[mid];
+                order[mid] = order[hi];
+                order[hi] = t;
+            }
+            int pivot = order[mid];
+            int i = lo - 1;
+            int j = hi + 1;
+            while (true) {
+                do {
+                    i++;
+                } while (orderComesBefore(order[i], pivot, freqs, uniqueIds));
+                do {
+                    j--;
+                } while (orderComesBefore(pivot, order[j], freqs, uniqueIds));
+                if (i >= j) {
+                    break;
+                }
+                int t = order[i];
+                order[i] = order[j];
+                order[j] = t;
+            }
+            if (j - lo < hi - j) {
+                introSortOrder(order, lo, j, depthLimit, freqs, uniqueIds);
+                lo = j + 1;
+            } else {
+                introSortOrder(order, j + 1, hi, depthLimit, freqs, uniqueIds);
+                hi = j;
+            }
+        }
+        insertionSortOrder(order, lo, hi, freqs, uniqueIds);
+    }
+
+    private static void heapSortOrder(int[] order, int lo, int hi, int[] freqs, int[] uniqueIds) {
+        int n = hi - lo + 1;
+        for (int i = (n >>> 1) - 1; i >= 0; i--) {
+            siftDownOrder(order, lo, n, i, freqs, uniqueIds);
+        }
+        for (int end = n - 1; end > 0; end--) {
+            int t = order[lo];
+            order[lo] = order[lo + end];
+            order[lo + end] = t;
+            siftDownOrder(order, lo, end, 0, freqs, uniqueIds);
+        }
+    }
+
+    private static void siftDownOrder(int[] order, int base, int n, int idx, int[] freqs, int[] uniqueIds) {
+        int val = order[base + idx];
+        int half = n >>> 1;
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            int right = child + 1;
+            int best = order[base + child];
+            if (right < n && orderComesBefore(best, order[base + right], freqs, uniqueIds)) {
+                child = right;
+                best = order[base + right];
+            }
+            if (!orderComesBefore(val, best, freqs, uniqueIds)) {
+                break;
+            }
+            order[base + idx] = best;
+            idx = child;
+        }
+        order[base + idx] = val;
     }
 
     /**

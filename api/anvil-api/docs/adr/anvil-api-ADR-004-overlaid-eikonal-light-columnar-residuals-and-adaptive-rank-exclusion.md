@@ -13,7 +13,7 @@ Empirical byte-anatomy and serialized-roundtrip (`L_inf = 0`) studies in `LcaLay
 2. **Structure Templates (`datapacks/leaf-worldgen/**/*.nbt`):** All `17` structure `.nbt` files (`758,147` non-void voxels across `japanese_temple.nbt`, `cinderfall_cone.nbt`, and `15` procedural canopy tree templates).
 3. **Schematic Builds (`scripts/schematics/*.{schem,litematic}`):** All `14` architectural, storage, and redstone farm builds (`main-storage-hall.litematic`, `trade-hall-large.litematic`, `super-smelter-factory.litematic`, `autoloading-super-smelter.schem`, `iron-farm-quad.schem`, etc.).
 
-The empirical audit exposed three structural bottlenecks in `LCA-ICD-1.0` (`formatVersion = 0x0002`)—and proved why adding them safely requires a **`formatVersion = 0x0003` (`ICD v3`)** wire specification update rather than retrofitting `0x0002`:
+The empirical audit exposed three structural bottlenecks in `LCA-ICD-1.0` (`formatVersion = 0x0002`) and proved why adding them safely requires a **`formatVersion = 0x0003` (`ICD v3`)** wire specification update rather than retrofitting `0x0002`:
 
 1. **Standalone `SkyLight` & `BlockLight` Gray Bitplanes Re-Encode Deterministic Block Consequences:**
    - In `SectionFrame`, `BlockStates` are decoded strictly before `SkyLight` and `BlockLight`, so the decoder already possesses every voxel's light opacity and emission class. Encoding raw `4-bit` light nibbles as standalone Gray bitplanes re-transmits deterministic 6-neighbor Manhattan (`eikonal`) light decay in every lit section.
@@ -48,11 +48,11 @@ Implement the three empirically validated lossless (`L_inf = 0`, `Zero Zstd`) ov
 ### 1. Block-Conditioned Eikonal `SkyLight` & `BlockLight` Residual Coding (`LcaSectionCodec`)
 
 1. **Frozen Normative Predictor Table (`LCA_LIGHT_TABLE_V1`, `ICD.md` §9.4):**
-   - Because $r(v) = (L(v) - \hat{L}(v)) \bmod 16$ is lossless (`L_inf = 0`) if and only if encoder and decoder compute the **identical** $\hat{L}(v)$, the opacity $\kappa(v) \in \{0, 1, 15\}$ and emission $e(v) \in [0..15]$ classifier is normative wire state—not an implementation heuristic.
+   - Because $r(v) = (L(v) - \hat{L}(v)) \bmod 16$ is lossless (`L_inf = 0`) if and only if encoder and decoder compute the **identical** $\hat{L}(v)$, the opacity $\kappa(v) \in \{0, 1, 15\}$ and emission $e(v) \in [0..15]$ classifier is normative wire state, not an implementation heuristic.
    - `ICD.md` Section 9.4 **shall** freeze `LCA_LIGHT_TABLE_V1` (`predictorTableId3 = 0`) as an exact, cross-language deterministic lookup table over canonical block state strings (no loose `.contains(...)` wildcards that drift across Minecraft versions; explicitly classifying `minecraft:tinted_glass` as $\kappa = 15$, not `0`). Future Minecraft updates requiring a revised table **shall** allocate a new `predictorTableId3` (`1..7`) while keeping `0` immutable forever.
    - `ParsedHeaderAndDict` and `SlabLocalPalette` **shall** lazily cache a packed `byte[] statePackedLightV1` array (`uint8 = (opacity4 << 4) | emission4`, `1 B` per dictionary state), computed once per dictionary entry rather than per voxel. On the direct-to-NBT hot path (`LcaSectionCodec#encodeChunkFrameToNbtBytes`), when a section carries a `v3` eikonal light sentinel, the decoder resolves `palPackedLight[0..|P|-1]` from `statePackedLightV1[secPalIds[p]]` in $O(|P|)$ and unpacks `yzxPaletteIdx[4096]` from `packedBlockLongs` solely for that section (`0` extra work on baseline, constant, or absent light sections).
 2. **Deterministic Bounded Fixed-Point BFS (Zero Queue Overflow, Zero Heap Churn):**
-   - Naive FIFO relaxation can re-enqueue a voxel when a stronger light path arrives later, overflowing an unguarded `int[4096]` queue. Both `BlockLight` and `SkyLight` predictors **shall** use a circular `int[4096]` ring buffer paired with a `long[64]` `inQueue` deduplication bitset (`512 B`)—or an equivalent 16-bucket Dial level queue ($L = 15 \to 1$)—allocated inside the thread-local `AnvilIoPool` scratch arena (`byte[4096] hatL`, `int[4096] ring`, `long[64] inQueue`, `byte[4096] palPackedLight`).
+   - Naive FIFO relaxation can re-enqueue a voxel when a stronger light path arrives later, overflowing an unguarded `int[4096]` queue. Both `BlockLight` and `SkyLight` predictors **shall** use a circular `int[4096]` ring buffer paired with a `long[64]` `inQueue` deduplication bitset (`512 B`) (or an equivalent 16-bucket Dial level queue, $L = 15 \to 1$) allocated inside the thread-local `AnvilIoPool` scratch arena (`byte[4096] hatL`, `int[4096] ring`, `long[64] inQueue`, `byte[4096] palPackedLight`).
    - Because each voxel can appear in the ring at most once at any instant, queue occupancy is mathematically bounded to $\le 4,096$. Because edge attenuations are non-negative ($\max(1, \kappa(u)) \ge 1$ for 6-neighbor steps; downward sky attenuation $\kappa(u) \ge 0$ along a strict DAG $y = 15 \to 0$) over the finite lattice $[0, 15]^{4096}$, relaxation converges to a **unique maximum fixed point** $\hat{L}$ independent of queue order across Java, Rust, and JS/WASM.
    - **`BlockLight` Predictor:** Seeds all voxels with $e(v) > 0$ at $\hat{L}(v) = e(v)$ and relaxes 6-connected in-section neighbors via $\hat{L}(u) = \max(\hat{L}(u), \hat{L}(v) - \max(1, \kappa(u)))$.
    - **`SkyLight` Predictor:** Evaluates two deterministic top-face (`y = 15`) hypotheses: (a) open-sky ($\hat{S}(x, 15, z) = 15$ where $\kappa = 0$, else `0`), or (b) explicit `16x16` top-face nibble seed when overhead sections cast partial shadows. Performs one top-down vertical pass (`y = 15 -> 0` with step attenuation `0` when $\kappa = 0$, else $\kappa$), then seeds voxels with $\hat{S}(v) > 1$ into the bounded `int[4096]` ring + `long[64]` `inQueue` bitset for 6-connected relaxation.
@@ -141,7 +141,7 @@ Implement the three empirically validated lossless (`L_inf = 0`, `Zero Zstd`) ov
 3. **Bounded Cardinality, `AtomicDictState#rollbackTo` & `Mode B (LCD2)` Non-Regression Gate:**
    - **Cardinality Cap:** To bound $O(|P| \cdot N_{\text{active}})$ compaction cost on high-cardinality build sections, the encoder **shall** evaluate rank-exclusion only when `3 <= |P| <= 64` (skipping `|P| <= 2` where rank-exclusion is a no-op and high-cardinality sections where `FlatBitPack` or baseline dominates) and only retain a rank-excluded section candidate when `rankExclSectionBytes + 2 < baselineSectionBytes`.
    - **Mode A (`0-LZ`):** Select rank-exclusion per section monotonically.
-   - **Mode B (`LCD2`) Safe A/B Gate:** Whenever at least one section in the chunk qualifies, the encoder **shall** trial-encode baseline vs. rank-excluded chunk frames using `mutateDict = false` (or bookmarking `int mark = dict.usedBytes` and calling `AtomicDictState#rollbackTo(mark)`) so the rejected candidate **never mutates or pollutes** the region's shared `AtomicDictState` LZ arena; only the strictly smaller winner commits with `mutateDict = true`.
+   - **Mode B (`LCD2`) Safe A/B Gate [Removed by `anvil-api-ADR-008`]:** Whenever at least one section in the chunk qualifies, the encoder **shall** trial-encode baseline vs. rank-excluded chunk frames using `mutateDict = false` (or bookmarking `int mark = dict.usedBytes` and calling `AtomicDictState#rollbackTo(mark)`) so the rejected candidate **never mutates or pollutes** the region's shared `AtomicDictState` LZ arena; only the strictly smaller winner commits with `mutateDict = true`.
    - **Live `CoW` Save Latency Policy (`leafanvil-ADR-004` Axis 5):** Offline region conversion/compaction (`lcd2-level >= 2`) runs the full `Mode B` A/B trial; live tick-adjacent single-chunk `CoW` saves **may** skip double-`LCD2` trial-encoding (emitting baseline `Delta-Roaring`) if Gate 1 Five-Axis benchmarks show double-`LCD2` exceeds the Axis 5 dirty-save budget.
 
 ## Alternatives Considered
@@ -156,7 +156,7 @@ Implement the three empirically validated lossless (`L_inf = 0`, `Zero Zstd`) ov
 
 ## Empirical Prototype Measurements (`LcaLayeredPropertyEntropyProofTest`, Pre-ICD-v3 Framing)
 
-The measurements below come from the initial `LcaLayeredPropertyEntropyProofTest` proof harness (`100.00%` `L_inf = 0` roundtrip on each isolated component, `Zero Zstd`). **They are exploratory prototype numbers prior to `ICD v3` framing—not final acceptance benchmarks** (see mandatory caveats and re-benchmark gate below).
+The measurements below come from the initial `LcaLayeredPropertyEntropyProofTest` proof harness (`100.00%` `L_inf = 0` roundtrip on each isolated component, `Zero Zstd`). **They are exploratory prototype numbers prior to `ICD v3` framing, not final acceptance benchmarks** (see mandatory caveats and re-benchmark gate below).
 
 ### 1. Component-Level Isolation (`26.3` Overworld, `17` `.nbt` Structures, `14` Schematics)
 
@@ -167,13 +167,13 @@ The measurements below come from the initial `LcaLayeredPropertyEntropyProofTest
 | **Columnar `Ticks` + Template `BlockEntities`** (`24` Overworld Regions) | `680` chunks | `3,523,147` $\to$ `166,196 B` (`-95.28%` ticks) | `3,261,077` $\to$ `3,087,350 B` (whole chunk) | **`-5.14%` w/ `256B` slabs** (`-255.5 B/chunk`) |
 | **Adaptive `RankExcl` Block Containers** (`26.3` Overworld) | `3,043` secs (`380` chunks) | `1,224,120` $\to$ `1,129,146 B` (`-7.76%`) | `1,037,674` $\to$ `978,397 B` | **`-5.71%`** (`-156.0 B/chunk`) |
 | **All `14` Schematic Builds** (`Adaptive Voxel + Template BE`) | `14` files (`99` secs) | `400,000+ B` raw $\to$ `87,058 B` | `53,329` $\to$ `37,759 B` (`-68.58%` storage hall) | **`-29.20%`** (`-76.49%` vs GZIP `.schem`) |
-| **All `17` Structure Templates** (`Adaptive Voxel + Template BE`) | `17` `.nbt` files | — | `83,486` $\to$ `78,817 B` (`-11.50%` cinderfall, `-10.40%` temple) | **`-5.59%`** (`-95.80%` vs GZIP `.nbt`) |
+| **All `17` Structure Templates** (`Adaptive Voxel + Template BE`) | `17` `.nbt` files | - | `83,486` $\to$ `78,817 B` (`-11.50%` cinderfall, `-10.40%` temple) | **`-5.59%`** (`-95.80%` vs GZIP `.nbt`) |
 
-### 2. Study 6 Whole-Chunk Prototype Estimate (`12` Regions, `252` Sampled Chunks — Subject to Re-Measurement)
+### 2. Study 6 Whole-Chunk Prototype Estimate (`12` Regions, `252` Sampled Chunks, Subject to Re-Measurement)
 
 | Pipeline (`Zero Zstd` Everywhere) | Prototype Total (`256B` Slabs) | `%` of `.mca` (`Ratio`) | Delta vs. `.mca` | Delta vs. Current `.lca v2` |
 | :--- | ---: | ---: | ---: | ---: |
-| **1. Vanilla `.mca` (`4 KiB` Sector `Zlib`, zero-hole repack)** | `2,187,264 B` | `100.00%` (`1.00x`) | `0.00%` | — |
+| **1. Vanilla `.mca` (`4 KiB` Sector `Zlib`, zero-hole repack)** | `2,187,264 B` | `100.00%` (`1.00x`) | `0.00%` | - |
 | **2. Current `.lca v2` `0-LZ Mode A` (raw residual tail)** | `2,440,704 B` | `111.59%` (`0.90x`) | `+11.59%` | baseline `0-LZ` |
 | **3. Prototype Revised `0-LZ Mode A` (zero entropy/LZ)** | `1,249,792 B` | `57.14%` (`1.75x`) | `-42.86%` | `-48.79%` vs. Cur `0-LZ Mode A` |
 | **4. Current `.lca v2` `Mode B (LCD2)`** | `1,204,736 B` *(Exact: `1,046,225 B`)* | `55.08%` (`1.82x`) | `-44.92%` | baseline `Mode B` |
@@ -214,7 +214,7 @@ The measurements below come from the initial `LcaLayeredPropertyEntropyProofTest
 
 Implemented in `LcaV3Codec`, `LcaSectionCodec`, `LcaRegionReader`, `LcaRegionWriter`, `LcaStreamingNbtEncoder`, and `LcaSectionBacking` (incorporating accepted `anvil-api-ADR-005` `B1` `64-bit` octant-bitmask packed 4-bit Eikonal residuals and `D` `litLen[b]` cost estimation).
 
-**Live `26.3` Overworld Sample (`160` chunks across `8` strided regions, `256 B` slabs, `Mode B` `LCD2`):**
+**Live `26.3` Overworld Sample (`160` chunks across `8` strided regions, `256 B` slabs, historical pre-`anvil-api-ADR-008` `Mode B` `LCD2` [Removed by `anvil-api-ADR-008`]):**
 
 | Configuration | Archive Size (B) | vs `v2` | Direct NBT Rd (`µs/chk`) | `readChunkView` (`skipLight`, `µs/chk`) | Default Policy |
 | :--- | ---: | ---: | ---: | ---: | :--- |

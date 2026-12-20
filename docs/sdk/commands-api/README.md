@@ -4,7 +4,7 @@ Platform-agnostic command framework used by RTP. Commands form a **tree of
 nodes**; arguments split into **subcommands** (bare tokens) and **parameters**
 (`key:value`); execution is deferred onto a tick-budgeted **pipeline**.
 
-Read this before touching the module — three concerns (syntax, permissions,
+Read this before touching the module: three concerns (syntax, permissions,
 dispatch) share one `onCommand` name, which is the #1 source of confusion.
 
 ---
@@ -41,7 +41,7 @@ parameter map (`getParameterLookup()`), and a subcommand map
 `/rtp`). `TreeCommand.onCommand` / `onTabComplete` recurse with
 `(args, i, tempParameters)`.
 
-### 2.2 Argument syntax — the cardinal rule
+### 2.2 Argument syntax: the cardinal rule
 
 | Form           | Meaning                     | Example          |
 |----------------|-----------------------------|------------------|
@@ -66,10 +66,10 @@ name and produce `msgInvalidCommand`.
 ### 2.3 Parameters
 
 `CommandParameter` (abstract) supplies:
-- `Set<String> values()` — legal values (tab-complete source).
-- `isRelevant: BiFunction<UUID,String,Boolean>` — per-caller filter →
+- `Set<String> values()`: legal values (tab-complete source).
+- `isRelevant: BiFunction<UUID,String,Boolean>`: per-caller filter →
   `relevantValues(UUID)`.
-- `subParamMap` — additional parameters unlocked once a specific value is
+- `subParamMap`: additional parameters enabled once a specific value is
   chosen (`subParams(value)`).
 - `permission()` (gates visibility and use), `description()`, `priority`
   (tab-complete ordering).
@@ -77,7 +77,7 @@ name and produce `msgInvalidCommand`.
 Bundled Bukkit impls: see `bukkit/LocalParameters/Readme.md`.
 
 ### 2.4 Caller identity
-The core uses `UUID callerId` — player UUID, or `CommandsAPI.serverId`
+The core uses `UUID callerId`: player UUID, or `CommandsAPI.serverId`
 (`UUID(0,0)`) for console. Adapters translate back to platform senders.
 
 ### 2.5 Permissions
@@ -91,7 +91,7 @@ permission-probing.
 
 ## 3. Execution pipeline
 
-### 3.1 Two `onCommand` overloads — don't confuse them
+### 3.1 Two `onCommand` overloads (do not confuse them)
 
 1. **Parser / dispatcher** (implemented by `TreeCommand`):
    ```java
@@ -130,11 +130,11 @@ remaining queue length. `avgTime()` is advisory but inaccurate values cause
 tick overshoot.
 
 Because execution is deferred and results are `CompletableFuture<Boolean>`,
-tests must await the future — synchronous assumptions flake.
+tests must await the future; synchronous assumptions flake.
 
 ### 3.3 `CommandExecutor`
 Holds `(command, callerId, parameterValues, nextCommand, messageMethod?,
-result)`. Equality is `(command, callerId)` — lets "same caller spams same
+result)`. Equality is `(command, callerId)`, which lets "same caller spams same
 command" be deduplicated if desired.
 
 ---
@@ -143,18 +143,18 @@ command" be deduplicated if desired.
 
 Failures go through callbacks, never a magic boolean return.
 
-- **`msgInvalidCommand(callerId, arg[, msg])`** — bare token matching no
+- **`msgInvalidCommand(callerId, arg[, msg])`:** bare token matching no
   visible subcommand (`/rtp frobnicate`). Platform adapters requiring
   auditing (RTP REQ-RTP-S-004) log at `WARNING`.
-- **`msgBadParameter(callerId, name, value[, msg])`** — `key=value`
+- **`msgBadParameter(callerId, name, value[, msg])`:** `key=value`
   where key is unknown, value is empty, or
   `isRelevant(callerId, value)` is false.
 
 Consequences:
-- Do **not** hand-parse positional args in business-logic `onCommand` — the
-  parser already classified the bare token as a subcommand; a second parser
+- Do **not** hand-parse positional args in business-logic `onCommand`; the
+  parser already classified the bare token as a subcommand, and a second parser
   causes double-dispatch.
-- Do **not** ignore the parser's returned future — await or return it, so
+- Do **not** ignore the parser's returned future; await or return it, so
   feedback (success or error callback) actually fires.
 
 ---
@@ -226,17 +226,17 @@ w.subParamMap.put("world_nether", Map.of("portal", new BooleanParameter(...)));
 - **Bare token ≠ default parameter.** `/rtp steve` is subcommand `steve`,
   not `player=steve`. Add shorthand at the adapter layer before handing
   `args` to `TreeCommand`.
-- **Blocking on the parser's future on the main thread** — the pipeline
+- **Blocking on the parser's future on the main thread:** the pipeline
   runs on `execute()`; awaiting inline deadlocks the tick meant to run it.
-- **Calling `msgInvalidCommand`/`msgBadParameter` from business logic** —
+- **Calling `msgInvalidCommand`/`msgBadParameter` from business logic:**
   the parser already fires them; doing so duplicates player messages and
   audit log entries.
-- **Hand-building `parameterValues` in tests** — misses permission filter,
-  `isRelevant` validation, and sub-param unlocking. Drive via the parser.
-- **Treating permission-less elements as forbidden** — they're invisible
+- **Hand-building `parameterValues` in tests:** misses permission filter,
+  `isRelevant` validation, and sub-param activation. Drive via the parser.
+- **Treating permission-less elements as forbidden:** they're invisible
   and produce "invalid command". For a distinct denial, check permission
   explicitly in the leaf before delegating.
-- **Bad `avgTime()`** — pipeline pacing relies on it. `0` on a 30 ms
+- **Bad `avgTime()`:** pipeline pacing relies on it. `0` on a 30 ms
   command overshoots ticks.
 
 ---
@@ -244,12 +244,12 @@ w.subParamMap.put("world_nether", Map.of("portal", new BooleanParameter(...)));
 ## 9. RTP integration
 
 - `RTPCmd` delegates parsing to `TreeCommand.onCommand`; it must **not**
-  run its own positional loop (double-dispatch — see `.junie/AGENTS.md`).
+  run its own positional loop (double-dispatch; see `.junie/AGENTS.md`).
 - Platform `BukkitBaseRTPCmd` overrides of `msgInvalidCommand` /
   `msgBadParameter` must `RTP.log(Level.WARNING, msg)` to satisfy
   REQ-RTP-S-004 auditing and surface in `rtp test full`.
 - Brigadier integration belongs in `commands-api`, not per-platform
-  adapters — see commands-api-ADR-001 (`commands-api/docs/adr/commands-api-ADR-001-brigadier-bridge.md`).
+  adapters; see commands-api-ADR-001 (`commands-api/docs/adr/commands-api-ADR-001-brigadier-bridge.md`).
 
 ---
 

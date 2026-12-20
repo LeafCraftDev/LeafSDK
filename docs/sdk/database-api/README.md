@@ -1,4 +1,4 @@
-# `database-api` — Zero-Dependency SQL Pooling, Dialect & Redis RESP SDK
+# `database-api`: Zero-Dependency SQL Pooling, Dialect & Redis RESP SDK
 
 Platform-neutral, zero-dependency Java 17 persistence and pub/sub substrate shared across `LeafRTP`, `rtp-proxy-common`, and `LeafSleep`.
 

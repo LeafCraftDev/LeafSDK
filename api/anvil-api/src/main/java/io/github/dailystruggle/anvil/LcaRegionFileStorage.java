@@ -161,13 +161,73 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
     /** Default free-slab fragmentation ratio threshold (`35%`) triggering compaction on region eviction/close. */
     public static final double DEFAULT_COMPACT_FRAGMENTATION_THRESHOLD = 0.35;
 
+    /**
+     * Opt-in switch for full-region off-heap {@code DirectByteBuffer} read-ahead snapshots
+     * (default {@code false}; {@code REQ-RTP-S-002}, {@code Rule D-011}). By default,
+     * {@link #readDirectOffHeapChunkView} reads only the exact chunk slab via positional
+     * {@code FileChannel.read} (served from OS page cache without pinning multi-megabyte
+     * full-region direct buffers in Old Gen / NMT {@code Other}).
+     */
+    static final boolean DIRECT_REGION_READ_AHEAD_ENABLED =
+            Boolean.getBoolean("leafanvil.io.directRegionReadAhead");
+
     /** Maximum number of read-only regions whose sequential read-ahead snapshots are tracked concurrently. */
     private static final int MAX_READ_AHEAD_REGIONS =
-            Math.max(4, Integer.getInteger("leafanvil.io.readAheadMaxRegions", 32));
+            Math.max(4, Integer.getInteger("leafanvil.io.readAheadMaxRegions", 16));
 
-    /** Maximum aggregate off-heap bytes retained across direct read-ahead region slabs (`64 MiB` default). */
-    private static final long MAX_READ_AHEAD_TOTAL_BYTES =
-            Math.max(8L * 1024L * 1024L, Long.getLong("leafanvil.io.readAheadMaxTotalBytes", 64L * 1024L * 1024L));
+    /** Maximum aggregate off-heap bytes retained across direct read-ahead region slabs (`32 MiB` default, JVM-wide). */
+    static final long MAX_READ_AHEAD_TOTAL_BYTES =
+            Math.max(4L * 1024L * 1024L, Long.getLong("leafanvil.io.readAheadMaxTotalBytes", 32L * 1024L * 1024L));
+
+    private static final ConcurrentLinkedQueue<DirectReadAheadHandle> GLOBAL_DIRECT_READ_AHEAD_QUEUE =
+            new ConcurrentLinkedQueue<>();
+    private static final AtomicLong GLOBAL_DIRECT_READ_AHEAD_BYTES = new AtomicLong();
+    private static final AtomicInteger GLOBAL_DIRECT_READ_AHEAD_COUNT = new AtomicInteger();
+
+    static final class DirectReadAheadHandle {
+        final int bytes;
+        final Runnable evictAction;
+        final AtomicBoolean active = new AtomicBoolean(true);
+
+        DirectReadAheadHandle(int bytes, Runnable evictAction) {
+            this.bytes = Math.max(0, bytes);
+            this.evictAction = evictAction;
+        }
+    }
+
+    static DirectReadAheadHandle registerGlobalDirectReadAhead(int bytes, Runnable evictAction) {
+        DirectReadAheadHandle handle = new DirectReadAheadHandle(bytes, evictAction);
+        GLOBAL_DIRECT_READ_AHEAD_BYTES.addAndGet(handle.bytes);
+        GLOBAL_DIRECT_READ_AHEAD_COUNT.incrementAndGet();
+        GLOBAL_DIRECT_READ_AHEAD_QUEUE.offer(handle);
+        int maxScans = (MAX_READ_AHEAD_REGIONS << 2) + 8;
+        int scans = 0;
+        while ((GLOBAL_DIRECT_READ_AHEAD_COUNT.get() > MAX_READ_AHEAD_REGIONS
+                || GLOBAL_DIRECT_READ_AHEAD_BYTES.get() > MAX_READ_AHEAD_TOTAL_BYTES)
+                && scans++ < maxScans) {
+            DirectReadAheadHandle eldest = GLOBAL_DIRECT_READ_AHEAD_QUEUE.poll();
+            if (eldest == null) {
+                break;
+            }
+            if (eldest == handle) {
+                GLOBAL_DIRECT_READ_AHEAD_QUEUE.offer(eldest);
+                break;
+            }
+            if (eldest.active.compareAndSet(true, false)) {
+                GLOBAL_DIRECT_READ_AHEAD_BYTES.addAndGet(-eldest.bytes);
+                GLOBAL_DIRECT_READ_AHEAD_COUNT.decrementAndGet();
+                eldest.evictAction.run();
+            }
+        }
+        return handle;
+    }
+
+    static void releaseGlobalDirectReadAhead(DirectReadAheadHandle handle) {
+        if (handle != null && handle.active.compareAndSet(true, false)) {
+            GLOBAL_DIRECT_READ_AHEAD_BYTES.addAndGet(-handle.bytes);
+            GLOBAL_DIRECT_READ_AHEAD_COUNT.decrementAndGet();
+        }
+    }
 
     private static boolean isDefaultBufferedIoEnabled() {
         String prop = System.getProperty("leafanvil.io.buffered");
@@ -212,6 +272,8 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
     private final ConcurrentHashMap<Long, SoftReference<ByteBuffer>> readAheadRegionDirectBufs =
             new ConcurrentHashMap<>(32);
     private final ConcurrentHashMap<Long, Integer> readAheadRegionDirectSizes =
+            new ConcurrentHashMap<>(32);
+    private final ConcurrentHashMap<Long, DirectReadAheadHandle> readAheadRegionDirectHandles =
             new ConcurrentHashMap<>(32);
     private final ConcurrentLinkedQueue<Long> readAheadDirectEvictionQueue = new ConcurrentLinkedQueue<>();
     private final AtomicLong readAheadDirectTotalBytes = new AtomicLong();
@@ -398,6 +460,10 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             readAheadEvictionQueue.clear();
             readAheadRegionDirectBufs.clear();
             readAheadRegionDirectSizes.clear();
+            for (DirectReadAheadHandle handle : readAheadRegionDirectHandles.values()) {
+                releaseGlobalDirectReadAhead(handle);
+            }
+            readAheadRegionDirectHandles.clear();
             readAheadDirectEvictionQueue.clear();
             readAheadDirectTotalBytes.set(0L);
             readChannelColdMisses.clear();
@@ -677,13 +743,14 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
         if (prevSize != null) {
             readAheadDirectTotalBytes.addAndGet(-prevSize.longValue());
         }
+        releaseGlobalDirectReadAhead(readAheadRegionDirectHandles.remove(key));
     }
 
     @SuppressWarnings("java:S1168")
     private ByteBuffer getOrPromoteReadAheadDirectBuffer(
             long key, FileChannel ch, boolean immediate
     ) throws IOException {
-        if (!sequentialReadAheadEnabled || ch == null || !ch.isOpen()) {
+        if (!DIRECT_REGION_READ_AHEAD_ENABLED || !sequentialReadAheadEnabled || ch == null || !ch.isOpen()) {
             return null;
         }
         SoftReference<ByteBuffer> ref = readAheadRegionDirectBufs.get(key);
@@ -752,6 +819,10 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             Integer prevSize = readAheadRegionDirectSizes.put(key, len);
             readAheadDirectTotalBytes.addAndGet(len - (prevSize != null ? prevSize.longValue() : 0L));
         }
+        DirectReadAheadHandle prevHandle = readAheadRegionDirectHandles.put(
+                key,
+                registerGlobalDirectReadAhead(len, () -> removeDirectReadAheadEntry(key)));
+        releaseGlobalDirectReadAhead(prevHandle);
         readAheadDirectEvictionQueue.offer(key);
         int maxEvictScans = (MAX_READ_AHEAD_REGIONS << 2) + 8;
         int scans = 0;
@@ -1407,10 +1478,12 @@ public final class LcaRegionFileStorage implements Closeable, AutoCloseable {
             if (ch == null) {
                 return null;
             }
-            ByteBuffer directRegionBuf = getOrPromoteReadAheadDirectBuffer(key, ch, true);
-            if (directRegionBuf != null) {
-                return LcaRegionReader.readDirectOffHeapChunkViewFromDirectBuffer(
-                        header, ch, directRegionBuf, rx, rz, runtimeStateLookup);
+            if (DIRECT_REGION_READ_AHEAD_ENABLED) {
+                ByteBuffer directRegionBuf = getOrPromoteReadAheadDirectBuffer(key, ch, false);
+                if (directRegionBuf != null) {
+                    return LcaRegionReader.readDirectOffHeapChunkViewFromDirectBuffer(
+                            header, ch, directRegionBuf, rx, rz, runtimeStateLookup);
+                }
             }
             return LcaRegionReader.readDirectOffHeapChunkViewFromChannel(
                     lcaFile, ch, rx, rz, runtimeStateLookup);

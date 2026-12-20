@@ -4,7 +4,7 @@
 
 If you want to extend **LeafRTP** itself (for example with a custom region shape, safety verifier, or post-teleport hook), see [FOR_ADDON_DEVELOPERS.md](../resource/LeafRTP/docs/FOR_ADDON_DEVELOPERS.md) and the [Addon Quickstart](../resource/LeafRTP/docs/ADDON_QUICKSTART.md).
 
-This guide is for developers building a **standalone Minecraft plugin or mod** - such as `OnePlayerSleep`, `TreeGen`, or `ChunkClaimLite` - that has nothing to do with random teleportation, but wants **Spigot, Paper, Folia, Fabric, NeoForge, and Velocity** support, comment-preserving YAML configs with self-testing directives, Brigadier commands, book/chest menus, adaptive Folia tick budgeting, and automated whole-server leak/stall fuzzing out of the box.
+This guide is for developers building a **standalone Minecraft plugin or mod** - such as `OnePlayerSleep`, `TreeGen`, or `ChunkClaimLite` - that has nothing to do with random teleportation, but uses **Spigot, Paper, Folia, Fabric, NeoForge, and Velocity** carriers, comment-preserving YAML configs with self-testing directives, Brigadier commands, book/chest menus, adaptive Folia tick budgeting, and automated whole-server leak/stall fuzzing.
 
 ---
 
@@ -14,7 +14,7 @@ Roughly 80% of this repository is **platform-neutral infrastructure** (`api/*`, 
 
 - **Write once, run on 6 runtimes:** Your core plugin logic compiles against pure Java 17 interfaces (`server-api`, `commands-api`, `yaml-api`, `menu-api`, `effects-api`, `predict-api`). Thin platform carriers bind those interfaces to **Spigot, Paper, Folia, Fabric, NeoForge, and Velocity** without leaking `org.bukkit.*` or `net.minecraft.*` imports into your domain code.
 - **Zero-dependency foundations:** Core SDK libraries (`server-api`, `yaml-api`, `units-api`, `tags-api`, `bit-api`, `predict-api`, `bstats-api`, `metrics-api`) have **zero external runtime dependencies** and compile to Java 17 bytecode ([ADR-113](adr/ADR-113-java-17-baseline-and-26x-support-boundary.md)).
-- **Folia-native by construction:** Regional thread ownership (`TaskScheduler.isOwnedByCurrentRegion`, `runAtLocation`) and adaptive per-region share allocation (`ProbedShareAllocator`, `AimdLimiter`, `BudgetPacer`) are first-class primitives, eliminating raw thread creation (`F-001`) and main-thread stalls (`S-005`).
+- **Folia-native by construction:** Regional thread ownership (`TaskScheduler.isOwnedByCurrentRegion`, `runAtLocation`) and adaptive per-region share allocation (`ProbedShareAllocator`, `AimdLimiter`, `BudgetPacer`) are first-class primitives, replacing raw thread creation (`F-001`) and preventing main-thread stalls (`S-005`).
 - **Built-In Test (PBIT / CBIT / IBIT):** Instead of waiting for operators to paste broken YAML files in Discord, `bit-api` and `config-bit-api` validate `@type`, `@options`, `@range`, `@pattern`, and locale key parity at startup (PBIT), track runtime anomalies without log spam (CBIT), and run interactive diagnostics on demand (IBIT; [leafrtp-ADR-091](../resource/LeafRTP/docs/adr/leafrtp-ADR-091-built-in-test-for-configuration-and-the-action-engine.md)).
 - **Published to Maven Central & JitPack:** Consume only the modules your plugin needs via `io.github.dailystruggle:<module>:<version>` from `mavenCentral()` or `com.github.DailyStruggle.RTP:<module>:<tag>` from `jitpack.io` ([dev/PUBLISHING.md](dev/PUBLISHING.md)).
 

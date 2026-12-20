@@ -1,6 +1,6 @@
 # yaml-api
 
-Zero-dependency, block-comment-preserving YAML configuration substrate and atomic file writer (`io.github.dailystruggle.rtp.common.configuration.yaml`). Pure Java 17 (`java.base` only; no SnakeYAML, Simple-YAML, Bukkit, Fabric, or `rtp-core` dependencies), enabling any standalone plugin or mod (e.g. `OnePlayerSleep`, `TreeGen`, `WorldGuardLite`) to load, mutate, and atomically save commented YAML files with byte-for-byte round-trip idempotence.
+Zero-dependency, block-comment-preserving YAML configuration substrate and atomic file writer (`io.github.dailystruggle.rtp.common.configuration.yaml`). Pure Java 17 (`java.base` only; no SnakeYAML, Simple-YAML, Bukkit, Fabric, or `rtp-core` dependencies). Standalone plugins and mods (such as `OnePlayerSleep`, `TreeGen`, and `WorldGuardLite`) use it to load, mutate, and atomically save commented YAML files with byte-for-byte round-trip idempotence.
 
 ## Coordinates
 

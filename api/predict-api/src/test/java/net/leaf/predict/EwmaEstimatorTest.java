@@ -242,4 +242,62 @@ class EwmaEstimatorTest {
         assertEquals(100L, intEst.meanNanos());
         assertEquals(0L, intEst.sampleCount());
     }
+
+    @Test
+    @DisplayName("Exact boundaries for factory minimums, effective window, overflow math, and standardErrorSquared")
+    void exactBoundariesAndOverflowArithmetic() {
+        // Valid minimum boundaries (= 1, = 0.0, alpha = 1.0)
+        EwmaEstimator w1 = EwmaEstimator.ofWindow(1);
+        assertEquals(1, w1.windowSize());
+        w1.recordSample(10.0);
+        w1.recordSample(20.0);
+        // alpha = 2 / (1 + 1) = 1.0 -> second sample replaces mean directly
+        assertEquals(20.0, w1.mean(), 1e-9);
+
+        EwmaEstimator w3 = EwmaEstimator.ofWindow(3, 0.0);
+        assertEquals(0.0, w3.mean(), 1e-9);
+        // alpha = 2 / (3 + 1) = 0.5 -> 0.0 + 0.5 * 100 = 50.0
+        w3.recordSample(100.0);
+        assertEquals(50.0, w3.mean(), 1e-9);
+
+        // ofAlpha effective window math: round((2.0 / alpha) - 1.0)
+        EwmaEstimator a02 = EwmaEstimator.ofAlpha(0.2);
+        assertEquals(9, a02.windowSize());
+        EwmaEstimator a02Prior = EwmaEstimator.ofAlpha(0.2, 0.0);
+        assertEquals(9, a02Prior.windowSize());
+        assertEquals(0.0, a02Prior.mean(), 1e-9);
+        EwmaEstimator a1 = EwmaEstimator.ofAlpha(1.0, 12.0);
+        assertEquals(1, a1.windowSize());
+        a1.recordSample(34.0);
+        assertEquals(34.0, a1.mean(), 1e-9);
+
+        // Minimum integer weights (1, 1) and zero-value clamping boundary
+        EwmaEstimator w11 = EwmaEstimator.ofIntegerDecay(1, 1, 100L);
+        w11.recordNanos(0L);
+        assertEquals(50L, w11.meanNanos());
+        w11.setMean(0.0);
+        assertEquals(0L, w11.meanNanos());
+
+        // Exact overflow-safe arithmetic on 7/8 decay at current > Long.MAX_VALUE / 7L
+        long aboveThreshold = (Long.MAX_VALUE / 7L) + 16L;
+        long sample = 8_000_000L;
+        EwmaEstimator overflowEst = EwmaEstimator.ofIntegerDecay(7, 1, aboveThreshold);
+        overflowEst.recordNanos(sample);
+        long expectedOverflow = ((aboveThreshold / 8L) * 7L) + (sample / 8L);
+        assertEquals(expectedOverflow, overflowEst.meanNanos());
+
+        // Exact at threshold (current == Long.MAX_VALUE / 7L): takes non-overflow exact branch
+        long atThreshold = Long.MAX_VALUE / 7L;
+        EwmaEstimator exactEst = EwmaEstimator.ofIntegerDecay(7, 1, atThreshold);
+        exactEst.recordNanos(sample);
+        long expectedExact = ((atThreshold * 7L) / 8L) + (sample / 8L);
+        assertEquals(expectedExact, exactEst.meanNanos());
+
+        // Exact standardErrorSquared = variance / effectiveSampleCount
+        EwmaEstimator seEst = EwmaEstimator.ofWindow(10);
+        seEst.recordSample(10.0);
+        seEst.recordSample(30.0);
+        assertEquals(2.0, seEst.effectiveSampleCount(), 1e-9);
+        assertEquals(seEst.variance() / 2.0, seEst.standardErrorSquared(), 1e-9);
+    }
 }

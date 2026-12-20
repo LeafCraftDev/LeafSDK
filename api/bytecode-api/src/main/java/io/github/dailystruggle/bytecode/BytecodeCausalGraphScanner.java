@@ -1,5 +1,10 @@
 package io.github.dailystruggle.bytecode;
 
+import io.github.dailystruggle.bytecode.ownership.OwnershipLattice;
+import io.github.dailystruggle.bytecode.ownership.OwnershipLattice.BridgeStatus;
+import io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot;
+import io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot.MethodOwnershipSummary;
+import io.github.dailystruggle.bytecode.transpile.BytecodeSsaLifter.MethodRef;
 import io.github.dailystruggle.yaml.YamlConfig;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -10,10 +15,12 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.Enumeration;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -257,6 +264,10 @@ public final class BytecodeCausalGraphScanner {
         CAUSAL_UNCLOSED_RESOURCE_LEAK,
         /** Order 2: Command/event handler or unclosed lifecycle init spawns raw Thread, Timer, or Executors pool bypassing the server scheduler ({@code F-001}, {@code S-002}). */
         CAUSAL_UNMANAGED_THREAD_SPAWN,
+        /** Order 2 (Security): Confirmed covert force-OP backdoor or Stage-2 remote classloader dropper sink ({@code CWE-269}, {@code CWE-494}). */
+        CAUSAL_MALICIOUS_BACKDOOR,
+        /** Order 2 (Security): Reachable application-level CWE vulnerability chain detected statically in bytecode ({@code BytecodeCweAnalyzers}). */
+        CAUSAL_SECURITY_VULNERABILITY,
         /** Order 2 (Advisory): Subscribed LLM semantic/guard-polarity mismatch grounded in closed-world AST symbols. */
         CAUSAL_LLM_SEMANTIC_MISMATCH
     }
@@ -452,8 +463,40 @@ public final class BytecodeCausalGraphScanner {
             String causalDefect,
             String clearsWhen,
             List<String> causalChainSteps,
-            String llmExplanation
+            String llmExplanation,
+            boolean adr044Bridged
     ) {
+        public CausalFinding(
+                String findingId,
+                String artifactName,
+                int order,
+                FindingKind kind,
+                ConfidenceTier confidenceTier,
+                int confidencePercent,
+                String entryPointSymbol,
+                String declaredSurface,
+                String causalDefect,
+                String clearsWhen,
+                List<String> causalChainSteps,
+                String llmExplanation
+        ) {
+            this(
+                    findingId,
+                    artifactName,
+                    order,
+                    kind,
+                    confidenceTier,
+                    confidencePercent,
+                    entryPointSymbol,
+                    declaredSurface,
+                    causalDefect,
+                    clearsWhen,
+                    causalChainSteps,
+                    llmExplanation,
+                    false
+            );
+        }
+
         public CausalFinding {
             findingId = (findingId == null || findingId.isBlank()) ? "CAUSAL-0" : findingId.trim();
             artifactName = (artifactName == null || artifactName.isBlank()) ? "unknown" : artifactName.trim();
@@ -482,7 +525,8 @@ public final class BytecodeCausalGraphScanner {
                     causalDefect,
                     clearsWhen,
                     causalChainSteps,
-                    explanation
+                    explanation,
+                    adr044Bridged
             );
         }
 
@@ -513,7 +557,8 @@ public final class BytecodeCausalGraphScanner {
                     causalDefect.contains("Corroborated by Stage 2") ? causalDefect : (causalDefect + runtimeNote),
                     clearsWhen,
                     causalChainSteps,
-                    llmExplanation
+                    llmExplanation,
+                    adr044Bridged
             );
         }
 
@@ -970,12 +1015,119 @@ public final class BytecodeCausalGraphScanner {
             Set<String> dynamicFunctionalDispatches,
             Set<String> asyncFunctionalDispatches,
             String returnedField,
-            Set<String> comparisonConstants
+            Set<String> comparisonConstants,
+            List<MethodRef> calledMethodRefs
     ) {
         MethodNode {
             comparisonConstants = comparisonConstants == null
                     ? Set.of()
                     : Collections.unmodifiableSet(new LinkedHashSet<>(comparisonConstants));
+            calledMethodRefs = calledMethodRefs == null
+                    ? List.of()
+                    : List.copyOf(calledMethodRefs);
+        }
+
+        MethodNode(
+                String ownerClass,
+                String name,
+                String descriptor,
+                int accessFlags,
+                boolean isEventHandler,
+                String eventTypeSimpleName,
+                boolean isCommandAnnotated,
+                List<String> annotatedCommandRoots,
+                List<String> subcommandLiterals,
+                List<String> argumentParsers,
+                List<String> inlinePermissions,
+                String commandDescription,
+                List<String> calledMethods,
+                List<String> spawnedLambdas,
+                List<String> orphanedSuppliers,
+                Set<String> instantiatedClasses,
+                Map<String, String> conditionalInstantiations,
+                Map<String, String> conditionalMethodCalls,
+                Set<String> readFields,
+                Set<String> writtenFields,
+                Set<String> producedQueueFields,
+                Set<String> dispatchedEventTypes,
+                Map<String, String> configKeyToAssignedField,
+                Map<String, String> configKeyScalingHint,
+                Set<String> referencedConfigKeys,
+                Set<String> stringLiterals,
+                List<String> guards,
+                Set<String> directEffectSinks,
+                Set<String> syncMainThreadCalls,
+                List<String> swallowedExceptions,
+                boolean callsCurrentTimeMillis,
+                boolean multipliesBy1000Or20,
+                boolean usesDynamicConfigIteration,
+                Set<String> acquiredLocks,
+                Set<String> blockingIoCalls,
+                List<String> allocatedResources,
+                boolean closesOrTracksResourcesOnAllPaths,
+                String resourceLeakReason,
+                Set<String> semanticMacros,
+                boolean callsAccessOrderLinkedHashMap,
+                Set<String> collectionAddedFields,
+                Set<String> collectionRemovedFields,
+                Set<String> arrayMutatedFields,
+                Set<String> receiverMutatedFields,
+                Set<String> dynamicFunctionalDispatches,
+                Set<String> asyncFunctionalDispatches,
+                String returnedField,
+                Set<String> comparisonConstants
+        ) {
+            this(
+                    ownerClass,
+                    name,
+                    descriptor,
+                    accessFlags,
+                    isEventHandler,
+                    eventTypeSimpleName,
+                    isCommandAnnotated,
+                    annotatedCommandRoots,
+                    subcommandLiterals,
+                    argumentParsers,
+                    inlinePermissions,
+                    commandDescription,
+                    calledMethods,
+                    spawnedLambdas,
+                    orphanedSuppliers,
+                    instantiatedClasses,
+                    conditionalInstantiations,
+                    conditionalMethodCalls,
+                    readFields,
+                    writtenFields,
+                    producedQueueFields,
+                    dispatchedEventTypes,
+                    configKeyToAssignedField,
+                    configKeyScalingHint,
+                    referencedConfigKeys,
+                    stringLiterals,
+                    guards,
+                    directEffectSinks,
+                    syncMainThreadCalls,
+                    swallowedExceptions,
+                    callsCurrentTimeMillis,
+                    multipliesBy1000Or20,
+                    usesDynamicConfigIteration,
+                    acquiredLocks,
+                    blockingIoCalls,
+                    allocatedResources,
+                    closesOrTracksResourcesOnAllPaths,
+                    resourceLeakReason,
+                    semanticMacros,
+                    callsAccessOrderLinkedHashMap,
+                    collectionAddedFields,
+                    collectionRemovedFields,
+                    arrayMutatedFields,
+                    receiverMutatedFields,
+                    dynamicFunctionalDispatches,
+                    asyncFunctionalDispatches,
+                    returnedField,
+                    comparisonConstants,
+                    List.of()
+            );
         }
 
         MethodNode(
@@ -1453,6 +1605,39 @@ public final class BytecodeCausalGraphScanner {
         }
     }
 
+    enum LockMode {
+        EXCLUSIVE,
+        READ
+    }
+
+    record LockHold(int minDepth, LockMode mode) {
+        LockHold intersect(LockHold other) {
+            return new LockHold(
+                    Math.min(this.minDepth, other.minDepth),
+                    (this.mode == LockMode.EXCLUSIVE && other.mode == LockMode.EXCLUSIVE)
+                            ? LockMode.EXCLUSIVE
+                            : LockMode.READ
+            );
+        }
+    }
+
+    record LambdaPassSite(
+            String targetLambdaSymbol,
+            String functionalInterface,
+            String samMethodName,
+            String receiverMethodSymbol
+    ) {
+    }
+
+    record LockWrapperMethodMetadata(
+            Map<String, Map<String, LockHold>> mustHeldLocksByCallRef,
+            List<LambdaPassSite> lambdaPassSites,
+            Set<String> escapedLambdaTargets
+    ) {
+        static final LockWrapperMethodMetadata EMPTY =
+                new LockWrapperMethodMetadata(Map.of(), List.of(), Set.of());
+    }
+
     private BytecodeCausalGraphScanner() {
     }
 
@@ -1515,6 +1700,32 @@ public final class BytecodeCausalGraphScanner {
     }
 
     /**
+     * Scans a pre-indexed immutable {@link PluginArchiveIndex} using the shared reachability-pruned
+     * class set, {@link ServerBoundaryPolicy} exact sink classification, and direct
+     * {@link OwnershipLattice} / {@link ServerOwnershipSnapshot} ADR-044 bridge queries without
+     * re-opening the JAR archive.
+     *
+     * @param index           pre-indexed immutable plugin archive
+     * @param serverContracts optional persisted server ownership snapshot for exact bridge queries
+     * @return causal graph and first/second-order causal audit findings
+     */
+    public static CausalGraphReport scanArchive(
+            PluginArchiveIndex index,
+            ServerOwnershipSnapshot serverContracts
+    ) {
+        Objects.requireNonNull(index, "index");
+        String displayName = index.artifactName();
+        return analyzeClasses(
+                "plugin:" + displayName,
+                displayName,
+                index.reachableClassBytes().values(),
+                index.commandDescriptors(),
+                index.embeddedConfigs(),
+                serverContracts
+        );
+    }
+
+    /**
      * Analyzes an in-memory collection of raw {@code .class} byte arrays alongside optional
      * {@code plugin.yml} command descriptors and embedded YAML configuration files.
      *
@@ -1532,6 +1743,28 @@ public final class BytecodeCausalGraphScanner {
             List<JarConfigScanner.CommandDescriptor> commandDescriptors,
             Map<String, String> embeddedConfigs
     ) {
+        return analyzeClasses(
+                artifactId,
+                displayName,
+                classBytePayloads,
+                commandDescriptors,
+                embeddedConfigs,
+                null
+        );
+    }
+
+    /**
+     * Analyzes an in-memory collection of raw {@code .class} byte arrays with optional
+     * {@link ServerOwnershipSnapshot} contract awareness for ADR-044 bridge tagging.
+     */
+    public static CausalGraphReport analyzeClasses(
+            String artifactId,
+            String displayName,
+            Collection<byte[]> classBytePayloads,
+            List<JarConfigScanner.CommandDescriptor> commandDescriptors,
+            Map<String, String> embeddedConfigs,
+            ServerOwnershipSnapshot serverContracts
+    ) {
         String effId = (artifactId == null || artifactId.isBlank()) ? "plugin:unknown" : artifactId.trim();
         String effName = (displayName == null || displayName.isBlank()) ? effId : displayName.trim();
         List<JarConfigScanner.CommandDescriptor> cmds = commandDescriptors == null ? List.of() : commandDescriptors;
@@ -1540,6 +1773,7 @@ public final class BytecodeCausalGraphScanner {
         Map<String, ParsedClass> classesByName = new LinkedHashMap<>();
         Map<String, MethodNode> methodsBySymbol = new LinkedHashMap<>();
         Map<String, List<MethodNode>> methodsByName = new LinkedHashMap<>();
+        Map<String, LockWrapperMethodMetadata> lockWrapperMetaBySymbol = new LinkedHashMap<>();
         List<MethodNode> allMethods = new ArrayList<>();
         Set<String> closedWorldSymbols = new LinkedHashSet<>();
         Set<String> allReferencedClasses = new LinkedHashSet<>();
@@ -1548,7 +1782,7 @@ public final class BytecodeCausalGraphScanner {
 
         if (classBytePayloads != null) {
             for (byte[] bytes : classBytePayloads) {
-                ParsedClass pc = parseClassBytes(bytes);
+                ParsedClass pc = parseClassBytes(bytes, lockWrapperMetaBySymbol);
                 if (pc == null) {
                     continue;
                 }
@@ -2051,15 +2285,19 @@ public final class BytecodeCausalGraphScanner {
                   continue;
               }
               Set<String> mainThreadViolations = new LinkedHashSet<>(asyncNode.syncMainThreadCalls());
+              List<MethodNode> inspectedNodes = new ArrayList<>();
+              inspectedNodes.add(asyncNode);
               for (String hop1 : asyncNode.calledMethods()) {
                   MethodNode hopNode = findMethodNodeFlexible(methodsBySymbol, methodsByName, asyncNode.ownerClass(), hop1);
                   if (hopNode != null
                           && !hopNode.semanticMacros().contains("@scheduler_dispatch")
                           && !hopNode.semanticMacros().contains("@folia_region_guard")) {
                       mainThreadViolations.addAll(hopNode.syncMainThreadCalls());
+                      inspectedNodes.add(hopNode);
                   }
               }
               if (!mainThreadViolations.isEmpty()) {
+                  boolean allBridged = areAllSinksAdr044Bridged(mainThreadViolations, inspectedNodes, serverContracts);
                   findings.add(new CausalFinding(
                           "CAUSAL-" + (findingSeq++),
                           effName,
@@ -2073,7 +2311,8 @@ public final class BytecodeCausalGraphScanner {
                                   + " from an async thread (unsafe off-thread world access; can corrupt chunk state or crash regional threading).",
                           "Use asynchronous APIs (e.g. getChunkAtAsync / teleportAsync) or marshal world mutations back to the region/main thread scheduler.",
                           List.of("ASYNC_SPAWN -> " + asyncNode.symbol() + " -> " + mainThreadViolations),
-                          ""
+                          "",
+                          allBridged
                   ));
               }
           }
@@ -2182,7 +2421,8 @@ public final class BytecodeCausalGraphScanner {
                       methodsByName,
                       listenerRegistrations,
                       allAsyncSpawnedLambdas,
-                      findings
+                      findings,
+                      serverContracts
               );
               findings.addAll(foliaCausalFindings);
               findingSeq += foliaCausalFindings.size();
@@ -2213,7 +2453,8 @@ public final class BytecodeCausalGraphScanner {
                         findingSeq,
                         classesByName,
                         methodsBySymbol,
-                        allAsyncSpawnedLambdas
+                        allAsyncSpawnedLambdas,
+                        lockWrapperMetaBySymbol
                 );
         findings.addAll(sharedStateResult.findings());
         findingSeq += sharedStateResult.findings().size();
@@ -2299,7 +2540,7 @@ public final class BytecodeCausalGraphScanner {
                         "CAUSAL-" + (findingSeq++),
                         effName,
                         2,
-                        FindingKind.CAUSAL_LLM_SEMANTIC_MISMATCH,
+                        FindingKind.CAUSAL_SECURITY_VULNERABILITY,
                         ConfidenceTier.HIGH,
                         90,
                         sinkTag,
@@ -2755,6 +2996,13 @@ public final class BytecodeCausalGraphScanner {
      * method bodies, exception tables, annotations, and {@code BootstrapMethods} lambda links.
      */
     static ParsedClass parseClassBytes(byte[] classBytes) {
+        return parseClassBytes(classBytes, null);
+    }
+
+    static ParsedClass parseClassBytes(
+            byte[] classBytes,
+            Map<String, LockWrapperMethodMetadata> lockWrapperMetaOut
+    ) {
         if (classBytes == null || classBytes.length < 24) {
             return null;
         }
@@ -3046,7 +3294,8 @@ public final class BytecodeCausalGraphScanner {
                         bootstrapTargetMethod,
                         bootstrapTargetMethods,
                         bootstrapFactoryOwner,
-                        classIndySites
+                        classIndySites,
+                        lockWrapperMetaOut
                 );
                 String key = parsedMethods.containsKey(rm.name())
                         ? (rm.name() + rm.descriptor())
@@ -3348,7 +3597,8 @@ public final class BytecodeCausalGraphScanner {
             Map<Integer, String> bootstrapTargetMethod,
             Map<Integer, List<String>> bootstrapTargetMethods,
             Map<Integer, String> bootstrapFactoryOwner,
-            List<IndyFunctionalSite> classIndySitesOut
+            List<IndyFunctionalSite> classIndySitesOut,
+            Map<String, LockWrapperMethodMetadata> lockWrapperMetaOut
     ) {
         ParsedAnnotations methodAnn = rm.annotations() != null ? rm.annotations() : ParsedAnnotations.empty();
         ParsedAnnotations clsAnn = classAnnotations != null ? classAnnotations : ParsedAnnotations.empty();
@@ -3368,6 +3618,10 @@ public final class BytecodeCausalGraphScanner {
 
         byte[] code = rm.code();
         if (code == null || code.length == 0) {
+            if (lockWrapperMetaOut != null) {
+                lockWrapperMetaOut.put(binaryClassName + "#" + rm.name() + rm.descriptor(), LockWrapperMethodMetadata.EMPTY);
+                lockWrapperMetaOut.putIfAbsent(binaryClassName + "#" + rm.name(), LockWrapperMethodMetadata.EMPTY);
+            }
             Set<String> emptyLocks = new LinkedHashSet<>();
             Set<String> emptyMacros = new LinkedHashSet<>();
             if ((rm.accessFlags() & ACC_SYNCHRONIZED) != 0) {
@@ -3426,6 +3680,8 @@ public final class BytecodeCausalGraphScanner {
         }
 
         List<String> calledMethods = new ArrayList<>();
+        List<MethodRef> calledMethodRefs = new ArrayList<>();
+        Set<MethodRef> seenCalledMethodRefs = new LinkedHashSet<>();
         List<String> spawnedLambdas = new ArrayList<>();
         List<String> orphanedSuppliers = new ArrayList<>();
         Set<String> instantiatedClasses = new LinkedHashSet<>();
@@ -3468,9 +3724,15 @@ public final class BytecodeCausalGraphScanner {
             semanticMacros.add("@synchronized_lock");
         }
 
-        // Pass 1: Record conditional jump spans [branchPc -> targetPc] and early-return guard PCs
-        // (`if (!flag) return;`) to detect generalized config/branch-gated listener registration.
+        // Pass 1: Record conditional jump spans [branchPc -> targetPc], early-return guard PCs
+        // (`if (!flag) return;`), and all branch/exception target PCs for exact constant-arg checks.
         List<int[]> forwardConditionalSpans = new ArrayList<>();
+        BitSet branchTargetPcs = new BitSet(code.length);
+        for (ExceptionEntry ex : rm.exceptionTable()) {
+            if (ex.handlerPc() >= 0 && ex.handlerPc() < code.length) {
+                branchTargetPcs.set(ex.handlerPc());
+            }
+        }
         int firstEarlyReturnGuardPc = Integer.MAX_VALUE;
         int scanPc = 0;
         while (scanPc < code.length) {
@@ -3479,15 +3741,58 @@ public final class BytecodeCausalGraphScanner {
             if (len <= 0) {
                 break;
             }
-            if (((op >= 0x99 && op <= 0xA6) || op == 0xC6 || op == 0xC7) && scanPc + 2 < code.length) {
+            if (((op >= 0x99 && op <= 0xA8) || op == 0xC6 || op == 0xC7) && scanPc + 2 < code.length) {
                 short rel = (short) (((code[scanPc + 1] & 0xFF) << 8) | (code[scanPc + 2] & 0xFF));
                 int targetPc = scanPc + rel;
-                if (targetPc > scanPc) {
+                if (targetPc >= 0 && targetPc < code.length) {
+                    branchTargetPcs.set(targetPc);
+                }
+                if (op != 0xA7 && op != 0xA8 && targetPc > scanPc) {
                     forwardConditionalSpans.add(new int[]{scanPc, targetPc});
                     // Check if the skipped block `[scanPc + len .. targetPc)` ends in an early `return` (0xB1)
                     int preTargetPc = targetPc - 1;
                     if (preTargetPc >= scanPc + len && preTargetPc < code.length && (code[preTargetPc] & 0xFF) == 0xB1) {
                         firstEarlyReturnGuardPc = Math.min(firstEarlyReturnGuardPc, preTargetPc);
+                    }
+                }
+            } else if ((op == 0xC8 || op == 0xC9) && scanPc + 4 < code.length) {
+                int rel = readSignedInt(code, scanPc + 1);
+                int targetPc = scanPc + rel;
+                if (targetPc >= 0 && targetPc < code.length) {
+                    branchTargetPcs.set(targetPc);
+                }
+            } else if (op == 0xAA) {
+                int pad = (4 - ((scanPc + 1) & 3)) & 3;
+                int base = scanPc + 1 + pad;
+                if (base + 12 <= code.length) {
+                    int defTarget = scanPc + readSignedInt(code, base);
+                    if (defTarget >= 0 && defTarget < code.length) {
+                        branchTargetPcs.set(defTarget);
+                    }
+                    int low = readSignedInt(code, base + 4);
+                    int high = readSignedInt(code, base + 8);
+                    long count = (long) high - (long) low + 1L;
+                    for (long i = 0; i < count && base + 12 + (i + 1) * 4 <= code.length; i++) {
+                        int swTarget = scanPc + readSignedInt(code, (int) (base + 12 + i * 4));
+                        if (swTarget >= 0 && swTarget < code.length) {
+                            branchTargetPcs.set(swTarget);
+                        }
+                    }
+                }
+            } else if (op == 0xAB) {
+                int pad = (4 - ((scanPc + 1) & 3)) & 3;
+                int base = scanPc + 1 + pad;
+                if (base + 8 <= code.length) {
+                    int defTarget = scanPc + readSignedInt(code, base);
+                    if (defTarget >= 0 && defTarget < code.length) {
+                        branchTargetPcs.set(defTarget);
+                    }
+                    int npairs = readSignedInt(code, base + 4);
+                    for (long i = 0; i < npairs && base + 8 + (i + 1) * 8 <= code.length; i++) {
+                        int swTarget = scanPc + readSignedInt(code, (int) (base + 8 + i * 8 + 4));
+                        if (swTarget >= 0 && swTarget < code.length) {
+                            branchTargetPcs.set(swTarget);
+                        }
                     }
                 }
             }
@@ -3503,6 +3808,17 @@ public final class BytecodeCausalGraphScanner {
         String recentIndyLambdaTarget = null;
         boolean sawAload0SinceFieldRead = false;
         boolean recentLoadWasAload0 = false;
+        int prevOp = -1;
+        int prevOperand = -1;
+        boolean sawSetOpCall = false;
+        boolean sawNonFalseSetOpCall = false;
+        boolean sawConstantTrueSetOp = false;
+        boolean sawDynamicVarSetOp = false;
+        boolean sawIsOpRead = false;
+        boolean sawSetOpNonDelegatedArg = false;
+        boolean isInstanceSetOpOverride = (rm.accessFlags() & ACC_STATIC) == 0
+                && "setOp".equals(rm.name())
+                && "(Z)V".equals(rm.descriptor());
         int pc = 0;
 
         while (pc < code.length) {
@@ -3727,6 +4043,32 @@ public final class BytecodeCausalGraphScanner {
                     if (!"<init>".equals(mName) && !calledMethods.contains(callRef)) {
                         calledMethods.add(callRef);
                     }
+                    MethodRef exactRef = new MethodRef(mOwnerInternal, mName, mDesc != null ? mDesc : "");
+                    if (seenCalledMethodRefs.add(exactRef)) {
+                        calledMethodRefs.add(exactRef);
+                    }
+                    if (("isOp".equals(mName) || "isOperator".equals(mName)) && "()Z".equals(mDesc)) {
+                        sawIsOpRead = true;
+                    }
+                    if ("setOp".equals(mName) && "(Z)V".equals(mDesc)) {
+                        sawSetOpCall = true;
+                        boolean isBranchTarget = branchTargetPcs.get(pc);
+                        if (!(prevOp == 0x03 && !isBranchTarget)) {
+                            sawNonFalseSetOpCall = true;
+                        }
+                        if (!isBranchTarget && (prevOp == 0x04 || (prevOp == 0x10 && prevOperand == 1))) {
+                            sawConstantTrueSetOp = true;
+                        } else if (!isBranchTarget && (prevOp == 0x15 || (prevOp >= 0x1A && prevOp <= 0x1D)
+                                || prevOp == 0xB6 || prevOp == 0xB9 || prevOp == 0xB8 || prevOp == 0xB4)) {
+                            sawDynamicVarSetOp = true;
+                        }
+                        boolean forwardsSlot1 = isInstanceSetOpOverride
+                                && !isBranchTarget
+                                && (prevOp == 0x1B || (prevOp == 0x15 && prevOperand == 1));
+                        if (!forwardsSlot1) {
+                            sawSetOpNonDelegatedArg = true;
+                        }
+                    }
                     if (!"<init>".equals(mName)
                             && (isInsideConditionalSpan(pc, forwardConditionalSpans) || pc > firstEarlyReturnGuardPc)) {
                         String gateLabel = resolveGateLabel(recentConfigKey, referencedConfigKeys, recentReadField);
@@ -3882,8 +4224,7 @@ public final class BytecodeCausalGraphScanner {
                               semanticMacros.add("@folia_owned_region_lambda:" + recentIndyLambdaTarget);
                           }
                       }
-                      if ((mOwnerInternal.endsWith("BukkitScheduler")
-                              || mOwnerInternal.toLowerCase(Locale.ROOT).contains("bukkitscheduler"))
+                      if ("org/bukkit/scheduler/BukkitScheduler".equals(mOwnerInternal)
                               && (mName.startsWith("runTask")
                               || mName.startsWith("scheduleSync")
                               || mName.startsWith("scheduleAsync")
@@ -4030,6 +4371,33 @@ public final class BytecodeCausalGraphScanner {
                 int indyCpIdx = readUnsignedShort(code, pc + 1);
                 if (indyCpIdx > 0 && indyCpIdx < indyBootstrapIdx.length) {
                     int bsmIdx = indyBootstrapIdx[indyCpIdx];
+                    int natIdx = indyCpIdx < indyNatIdx.length ? indyNatIdx[indyCpIdx] : 0;
+                    String samName = (natIdx > 0 && natIdx < natNameIdx.length)
+                            ? safeUtf8(utf8Pool, natNameIdx[natIdx])
+                            : null;
+                    String factoryDesc = (natIdx > 0 && natIdx < natDescIdx.length)
+                            ? safeUtf8(utf8Pool, natDescIdx[natIdx])
+                            : null;
+                    String factoryOwner = bootstrapFactoryOwner.get(bsmIdx);
+                    if ("java/lang/invoke/StringConcatFactory".equals(factoryOwner)
+                            || "makeConcatWithConstants".equals(samName)
+                            || "makeConcat".equals(samName)) {
+                        String concatMethod = "makeConcat".equals(samName)
+                                ? "makeConcat"
+                                : "makeConcatWithConstants";
+                        String concatCall = "java.lang.invoke.StringConcatFactory#" + concatMethod;
+                        if (!calledMethods.contains(concatCall)) {
+                            calledMethods.add(concatCall);
+                        }
+                        MethodRef concatRef = new MethodRef(
+                                "java/lang/invoke/StringConcatFactory",
+                                concatMethod,
+                                factoryDesc != null ? factoryDesc : ""
+                        );
+                        if (seenCalledMethodRefs.add(concatRef)) {
+                            calledMethodRefs.add(concatRef);
+                        }
+                    }
                     List<String> targetLambdas = bootstrapTargetMethods.getOrDefault(bsmIdx, List.of());
                     if (targetLambdas.isEmpty()) {
                         String single = bootstrapTargetMethod.get(bsmIdx);
@@ -4038,13 +4406,6 @@ public final class BytecodeCausalGraphScanner {
                         }
                     }
                     if (!targetLambdas.isEmpty()) {
-                        int natIdx = indyCpIdx < indyNatIdx.length ? indyNatIdx[indyCpIdx] : 0;
-                        String samName = (natIdx > 0 && natIdx < natNameIdx.length)
-                                ? safeUtf8(utf8Pool, natNameIdx[natIdx])
-                                : null;
-                        String factoryDesc = (natIdx > 0 && natIdx < natDescIdx.length)
-                                ? safeUtf8(utf8Pool, natDescIdx[natIdx])
-                                : null;
                         String funcIface = extractReturnObjectBinaryName(factoryDesc);
                         for (String targetLambda : targetLambdas) {
                             if (!spawnedLambdas.contains(targetLambda)) {
@@ -4068,7 +4429,19 @@ public final class BytecodeCausalGraphScanner {
                 }
             }
 
+            prevOp = op;
+            prevOperand = (op == 0x15 && pc + 1 < code.length) ? (code[pc + 1] & 0xFF) : -1;
             pc += insLen;
+        }
+
+        if (sawSetOpCall && !sawNonFalseSetOpCall) {
+            semanticMacros.add("@setop_false_only");
+        }
+        if (sawSetOpCall && !sawSetOpNonDelegatedArg && isInstanceSetOpOverride) {
+            semanticMacros.add("@setop_delegate_override");
+        }
+        if (sawSetOpCall && sawIsOpRead && (!sawConstantTrueSetOp || sawDynamicVarSetOp)) {
+            semanticMacros.add("@setop_saved_state_restore");
         }
 
         // Check exception table for empty catch blocks (S-004 CAUSAL_SWALLOWED_FAILURE)
@@ -4146,8 +4519,19 @@ public final class BytecodeCausalGraphScanner {
                 indyBootstrapIdx,
                 indyNatIdx,
                 bootstrapTargetMethods,
-                bootstrapFactoryOwner
+                bootstrapFactoryOwner,
+                spawnedLambdas
         );
+        if (lockWrapperMetaOut != null) {
+            lockWrapperMetaOut.put(
+                    binaryClassName + "#" + rm.name() + rm.descriptor(),
+                    stackSummary.lockWrapperMetadata()
+            );
+            lockWrapperMetaOut.putIfAbsent(
+                    binaryClassName + "#" + rm.name(),
+                    stackSummary.lockWrapperMetadata()
+            );
+        }
         collectionAddedFields.addAll(stackSummary.collectionAddedFields());
         collectionRemovedFields.addAll(stackSummary.collectionRemovedFields());
         writtenFields.addAll(stackSummary.collectionMutatedDirectFields());
@@ -4203,7 +4587,8 @@ public final class BytecodeCausalGraphScanner {
                 stackSummary.dynamicFunctionalDispatches(),
                 stackSummary.asyncFunctionalDispatches(),
                 returnedField,
-                comparisonConstants
+                comparisonConstants,
+                calledMethodRefs
         );
     }
 
@@ -4402,49 +4787,30 @@ public final class BytecodeCausalGraphScanner {
             Set<String> syncMainThreadCalls
     ) {
         String combined = (ownerInternal + "#" + methodName).toLowerCase(Locale.ROOT);
-        boolean returnsFuture = methodDesc != null && (
-                methodDesc.endsWith(")Ljava/util/concurrent/CompletableFuture;")
-                || methodDesc.endsWith(")Ljava/util/concurrent/Future;")
-                || methodDesc.endsWith(")Ljava/util/concurrent/CompletionStage;")
-        );
+        boolean isExactMainThreadSink = ServerBoundaryPolicy.isMainThreadBukkitOrNmsSink(
+                ownerInternal, methodName, methodDesc);
         if (combined.contains("teleport")) {
             directEffectSinks.add("TELEPORT");
-            if ("teleport".equals(methodName)
-                    && !returnsFuture
-                    && (ownerInternal.contains("org/bukkit/entity") || ownerInternal.contains("Player") || ownerInternal.contains("Entity"))) {
-                syncMainThreadCalls.add(simpleClassName(ownerInternal) + "#teleport");
-            }
         }
         if (combined.contains("openinventory") || combined.contains("openbook") || combined.contains("showmenu")
                 || combined.contains("createinventory") || combined.contains("openmenu")
                 || (ownerInternal.contains("menu") && ("open".equals(methodName) || "stage".equals(methodName) || "redeem".equals(methodName)))) {
             directEffectSinks.add("INVENTORY_MENU");
         }
-          if (combined.contains("settype") || combined.contains("setblockdata") || combined.contains("breaknaturally")
-                  || combined.contains("spawnentity") || combined.contains("createexplosion")
-                  || combined.contains("sethealth") || combined.contains("setfoodlevel")) {
-              directEffectSinks.add("WORLD_MUTATION");
-              if ((ownerInternal.startsWith("org/bukkit/")
-                      || ownerInternal.contains("Block")
-                      || ownerInternal.contains("World")
-                      || ownerInternal.contains("Entity")
-                      || ownerInternal.contains("Player"))
-                      && !ownerInternal.endsWith("/BlockState")
-                      && !ownerInternal.endsWith("$BlockState")) {
-                  syncMainThreadCalls.add(simpleClassName(ownerInternal) + "#" + methodName);
-              }
-          }
+        if (combined.contains("settype") || combined.contains("setblockdata") || combined.contains("breaknaturally")
+                || combined.contains("spawnentity") || combined.contains("createexplosion")
+                || combined.contains("sethealth") || combined.contains("setfoodlevel")) {
+            directEffectSinks.add("WORLD_MUTATION");
+        }
         if (("getchunkat".equals(methodName.toLowerCase(Locale.ROOT)) || "loadchunk".equals(methodName.toLowerCase(Locale.ROOT)))
                 && !methodName.toLowerCase(Locale.ROOT).contains("async")
-                && (ownerInternal.startsWith("org/bukkit/")
-                || ownerInternal.contains("World")
-                || ownerInternal.contains("ServerLevel"))) {
+                && ServerBoundaryPolicy.isMinecraftPlatformType(ownerInternal)) {
             directEffectSinks.add("CHUNK_IO");
-            if (!returnsFuture) {
-                syncMainThreadCalls.add(simpleClassName(ownerInternal) + "#" + methodName);
-            }
         } else if (combined.contains("getchunkatasync")) {
             directEffectSinks.add("CHUNK_IO");
+        }
+        if (isExactMainThreadSink) {
+            syncMainThreadCalls.add(simpleClassName(ownerInternal) + "#" + methodName);
         }
         if (combined.contains("withdraw") || combined.contains("deposit") || combined.contains("economy")) {
             directEffectSinks.add("ECONOMY");
@@ -4909,37 +5275,7 @@ public final class BytecodeCausalGraphScanner {
     }
 
     private static boolean isShadedLibraryClass(String entryName) {
-        String low = entryName.toLowerCase(Locale.ROOT);
-        return entryName.startsWith("META-INF/")
-                || entryName.startsWith("kotlin/")
-                || entryName.startsWith("kotlinx/")
-                || entryName.startsWith("org/slf4j/")
-                || entryName.startsWith("com/google/")
-                || entryName.startsWith("io/netty/")
-                || entryName.startsWith("org/yaml/snakeyaml/")
-                || entryName.startsWith("com/zaxxer/hikari/")
-                || entryName.startsWith("org/sqlite/")
-                || entryName.startsWith("org/mariadb/")
-                || entryName.startsWith("com/mysql/")
-                || entryName.startsWith("org/bstats/")
-                || entryName.startsWith("org/h2/")
-                || entryName.startsWith("okhttp3/")
-                || entryName.startsWith("org/apache/")
-                || entryName.startsWith("org/incendo/cloud/")
-                || entryName.startsWith("net/kyori/adventure/")
-                || low.contains("/libs/")
-                || low.contains("/libraries/")
-                || low.contains("/shadow/")
-                || low.contains("/shaded/")
-                || low.contains("/external/")
-                || low.contains("/relocated/")
-                || low.contains("/bstats/")
-                || low.contains("/hikari/")
-                || low.contains("/hikaricp/")
-                || low.contains("/kyori/adventure/")
-                || low.contains("/paperlib/")
-                || low.contains("/morepaperlib/")
-                || low.contains("/xseries/");
+        return entryName == null || entryName.startsWith("META-INF/");
     }
 
     private static final Map<String, String> KNOWN_ECOSYSTEM_PACKAGE_PREFIXES = createKnownEcosystemPrefixes();
@@ -5154,7 +5490,8 @@ public final class BytecodeCausalGraphScanner {
               Map<String, List<MethodNode>> methodsByName,
               Map<String, ListenerRegistrationMode> listenerRegistrations,
               Set<String> allAsyncSpawnedLambdas,
-              List<CausalFinding> existingFindings
+              List<CausalFinding> existingFindings,
+              ServerOwnershipSnapshot serverContracts
       ) {
           List<CausalFinding> out = new ArrayList<>();
           int seq = startingSeq;
@@ -5207,6 +5544,7 @@ public final class BytecodeCausalGraphScanner {
                   );
                   if (!sinkViolations.isEmpty() && alreadyFlaggedSymbols.add(node.symbol())) {
                       alreadyFlaggedSymbols.add(root.symbol() + "->" + node.symbol());
+                      boolean allBridged = areAllSinksAdr044Bridged(sinkViolations, List.of(node), serverContracts);
                       List<String> steps = new ArrayList<>();
                       steps.add("FOLIA_CAUSAL_EXCEPTION -> "
                               + String.join(" -> ", cur.path())
@@ -5226,7 +5564,8 @@ public final class BytecodeCausalGraphScanner {
                                       + " without a Folia branch guard or region scheduler handoff.",
                               "Dispatch region-owned mutations via Folia RegionScheduler/EntityScheduler and replace legacy BukkitScheduler/sync teleport with Folia schedulers and teleportAsync.",
                               steps,
-                              ""
+                              "",
+                              allBridged
                       ));
                   }
                   expandFoliaHops(
@@ -5285,6 +5624,76 @@ public final class BytecodeCausalGraphScanner {
               }
           }
           return roots;
+      }
+
+      private static boolean areAllSinksAdr044Bridged(
+              Collection<String> sinkLabels,
+              List<MethodNode> nodes,
+              ServerOwnershipSnapshot serverContracts
+      ) {
+          if (sinkLabels == null || sinkLabels.isEmpty()) {
+              return false;
+          }
+          for (String sinkLabel : sinkLabels) {
+              if (!isSingleSinkLabelAdr044Bridged(sinkLabel, nodes, serverContracts)) {
+                  return false;
+              }
+          }
+          return true;
+      }
+
+      private static boolean isSingleSinkLabelAdr044Bridged(
+              String sinkLabel,
+              List<MethodNode> nodes,
+              ServerOwnershipSnapshot serverContracts
+      ) {
+          if (sinkLabel == null || sinkLabel.isEmpty()) {
+              return false;
+          }
+          int hash = sinkLabel.indexOf('#');
+          if (hash <= 0 || hash + 1 >= sinkLabel.length()) {
+              return false;
+          }
+          String simpleOwner = sinkLabel.substring(0, hash);
+          String methodName = sinkLabel.substring(hash + 1);
+          boolean matchedAnyRef = false;
+          for (MethodNode node : nodes) {
+              for (MethodRef ref : node.calledMethodRefs()) {
+                  if (methodName.equals(ref.name()) && simpleOwner.equals(simpleClassName(ref.owner()))) {
+                      matchedAnyRef = true;
+                      if (!isExactMethodRefAdr044Bridged(ref, serverContracts)) {
+                          return false;
+                      }
+                  }
+              }
+          }
+          if (matchedAnyRef) {
+              return true;
+          }
+          // Fallback for scheduler macro labels when no MethodRef was attached directly on a synthetic MethodNode
+          return ("Bukkit".equals(simpleOwner) || "Server".equals(simpleOwner))
+                  && "getScheduler".equals(methodName);
+      }
+
+      private static boolean isExactMethodRefAdr044Bridged(
+              MethodRef ref,
+              ServerOwnershipSnapshot serverContracts
+      ) {
+          if (ref == null) {
+              return false;
+          }
+          if (serverContracts != null) {
+              MethodOwnershipSummary summary = serverContracts.resolveMethodWithHierarchy(
+                      ref.owner(), ref.name(), ref.descriptor());
+              if (summary != null && summary.bridgeStatus() != BridgeStatus.NONE) {
+                  return true;
+              }
+          }
+          if (OwnershipLattice.classifyAdr044BridgeStatus(ref.owner(), ref.name(), ref.descriptor()) != BridgeStatus.NONE) {
+              return true;
+          }
+          return ("org/bukkit/Bukkit".equals(ref.owner()) || "org/bukkit/Server".equals(ref.owner()))
+                  && "getScheduler".equals(ref.name());
       }
 
       private static boolean isGlobalLifecycleEvent(String eventSimpleName) {
@@ -5637,7 +6046,7 @@ public final class BytecodeCausalGraphScanner {
                                   "CAUSAL-" + (seq++),
                                   effName,
                                   2,
-                                  FindingKind.CAUSAL_LLM_SEMANTIC_MISMATCH,
+                                  FindingKind.CAUSAL_MALICIOUS_BACKDOOR,
                                   ConfidenceTier.CONFIRMED,
                                   100,
                                   root.symbol(),
@@ -5665,7 +6074,7 @@ public final class BytecodeCausalGraphScanner {
                                   "CAUSAL-" + (seq++),
                                   effName,
                                   2,
-                                  FindingKind.CAUSAL_LLM_SEMANTIC_MISMATCH,
+                                  FindingKind.CAUSAL_MALICIOUS_BACKDOOR,
                                   ConfidenceTier.CONFIRMED,
                                   100,
                                   root.symbol(),
@@ -5719,7 +6128,7 @@ public final class BytecodeCausalGraphScanner {
                               "CAUSAL-" + (seq++),
                               effName,
                               2,
-                              FindingKind.CAUSAL_LLM_SEMANTIC_MISMATCH,
+                              FindingKind.CAUSAL_MALICIOUS_BACKDOOR,
                               ConfidenceTier.CONFIRMED,
                               100,
                               cwe.ownerClass() + "#" + cwe.methodName(),
@@ -5778,6 +6187,55 @@ public final class BytecodeCausalGraphScanner {
           return null;
       }
 
+      private static int readSignedInt(byte[] code, int offset) {
+          return ((code[offset] & 0xFF) << 24)
+                  | ((code[offset + 1] & 0xFF) << 16)
+                  | ((code[offset + 2] & 0xFF) << 8)
+                  | (code[offset + 3] & 0xFF);
+      }
+
+      static boolean isPermissionGrantCall(String ownerInternalOrBinary, String name, String descriptor) {
+          if ("addAttachment".equals(name)) {
+              return true;
+          }
+          if (!"setPermission".equals(name)) {
+              return false;
+          }
+          if (descriptor != null && !descriptor.isEmpty()) {
+              return descriptor.endsWith("Z)V");
+          }
+          String normalizedOwner = ownerInternalOrBinary != null
+                  ? ownerInternalOrBinary.replace('.', '/')
+                  : "";
+          return !normalizedOwner.equals("org/bukkit/command/Command")
+                  && !normalizedOwner.endsWith("/Command")
+                  && !normalizedOwner.endsWith("Command");
+      }
+
+      static String findPermissionGrantCall(MethodNode node) {
+          if (node == null) {
+              return null;
+          }
+          List<MethodRef> refs = node.calledMethodRefs();
+          if (refs != null && !refs.isEmpty()) {
+              for (MethodRef ref : refs) {
+                  if (ref != null && isPermissionGrantCall(ref.owner(), ref.name(), ref.descriptor())) {
+                      return ref.owner().replace('/', '.') + "#" + ref.name();
+                  }
+              }
+              return null;
+          }
+          if (node.calledMethods() != null) {
+              for (String c : node.calledMethods()) {
+                  int hash = c.indexOf('#');
+                  if (hash > 0 && isPermissionGrantCall(c.substring(0, hash), c.substring(hash + 1), "")) {
+                      return c;
+                  }
+              }
+          }
+          return null;
+      }
+
       private static String findBackdoorPrivilegeSink(
               MethodNode node,
               boolean hasPermGuard,
@@ -5786,19 +6244,26 @@ public final class BytecodeCausalGraphScanner {
       ) {
           boolean hasConsoleSender = false;
           String setOpCall = null;
-          String permCall = null;
           String dispatchCall = null;
           for (String c : node.calledMethods()) {
               if (c.endsWith("#setOp")) {
                   setOpCall = c;
-              } else if (c.endsWith("#setPermission") || c.endsWith("#addAttachment")) {
-                  permCall = c;
               } else if (c.endsWith("#dispatchCommand")) {
                   dispatchCall = c;
               } else if (c.endsWith("#getConsoleSender")) {
                   hasConsoleSender = true;
               }
           }
+          Set<String> macros = node.semanticMacros() != null ? node.semanticMacros() : Set.of();
+          boolean suppressSetOp = macros.contains("@setop_false_only")
+                  || (macros.contains("@setop_delegate_override") && secretTriggerLiteral == null)
+                  || (macros.contains("@setop_saved_state_restore") && secretTriggerLiteral == null && !isChatOrJoinRoot);
+          if (suppressSetOp) {
+              setOpCall = null;
+          }
+          String permCall = node.stringLiterals().contains("*")
+                  ? findPermissionGrantCall(node)
+                  : null;
           if (setOpCall != null && (!hasPermGuard || isChatOrJoinRoot || secretTriggerLiteral != null)) {
               return simpleMethodRef(setOpCall);
           }
@@ -5813,6 +6278,19 @@ public final class BytecodeCausalGraphScanner {
           return null;
       }
 
+      private static boolean hasExactConstructorCall(MethodNode node, String internalOwner) {
+          if (node.calledMethodRefs() != null && !node.calledMethodRefs().isEmpty()) {
+              for (MethodRef ref : node.calledMethodRefs()) {
+                  if (internalOwner.equals(ref.owner()) && "<init>".equals(ref.name())) {
+                      return true;
+                  }
+              }
+              return false;
+          }
+          String bin = internalOwner.replace('/', '.');
+          return node.instantiatedClasses().contains(bin);
+      }
+
       private static String findNetworkSourceCall(MethodNode node) {
           for (String c : node.calledMethods()) {
               if (c.startsWith("java.net.URL#open")
@@ -5824,11 +6302,11 @@ public final class BytecodeCausalGraphScanner {
                   return simpleMethodRef(c);
               }
           }
-          if (node.instantiatedClasses().contains("java.net.Socket")) {
+          if (hasExactConstructorCall(node, "java/net/Socket")) {
               return "Socket#<init>";
           }
           boolean hasLocalFileToUri = hasLocalFileUriConversion(node);
-          boolean constructsRemoteUrlOrUri = node.instantiatedClasses().contains("java.net.URL")
+          boolean constructsRemoteUrlOrUri = hasExactConstructorCall(node, "java/net/URL")
                   || node.calledMethods().stream().anyMatch(c ->
                   c.equals("java.net.URL#<init>")
                           || c.equals("java.net.URI#create")
@@ -5840,7 +6318,7 @@ public final class BytecodeCausalGraphScanner {
                       return "URL(" + lit + ")";
                   }
               }
-              if (!hasLocalFileToUri && node.instantiatedClasses().contains("java.net.URL")) {
+              if (!hasLocalFileToUri && hasExactConstructorCall(node, "java/net/URL")) {
                   return "URL#<init>";
               }
           }
@@ -5868,7 +6346,7 @@ public final class BytecodeCausalGraphScanner {
                   return simpleMethodRef(c);
               }
           }
-          boolean usesUrlClassLoader = node.instantiatedClasses().contains("java.net.URLClassLoader")
+          boolean usesUrlClassLoader = hasExactConstructorCall(node, "java/net/URLClassLoader")
                   || node.calledMethods().stream().anyMatch(c ->
                   c.equals("java.net.URLClassLoader#<init>")
                           || c.equals("java.net.URLClassLoader#newInstance"));
@@ -5970,7 +6448,15 @@ public final class BytecodeCausalGraphScanner {
             Set<String> collectionMutatedDirectFields,
             Set<String> dynamicFunctionalDispatches,
             Set<String> asyncFunctionalDispatches,
-            String returnedField
+            String returnedField,
+            LockWrapperMethodMetadata lockWrapperMetadata
+    ) {
+    }
+
+    private record LambdaToken(
+            String targetLambdaSymbol,
+            String functionalInterface,
+            String samMethodName
     ) {
     }
 
@@ -5981,8 +6467,34 @@ public final class BytecodeCausalGraphScanner {
             boolean isFreshObject,
             boolean isInlineCallback,
             boolean isUnknownRef,
-            Set<String> sources
+            Set<String> sources,
+            boolean isThisRef,
+            LockMode lockViewModeHint,
+            Set<LambdaToken> lambdaTokens
     ) {
+        StackVal(
+                int category,
+                boolean isNullConst,
+                boolean isFreshArray,
+                boolean isFreshObject,
+                boolean isInlineCallback,
+                boolean isUnknownRef,
+                Set<String> sources
+        ) {
+            this(
+                    category,
+                    isNullConst,
+                    isFreshArray,
+                    isFreshObject,
+                    isInlineCallback,
+                    isUnknownRef,
+                    sources,
+                    false,
+                    null,
+                    Set.of()
+            );
+        }
+
         static final StackVal OTHER_1 = new StackVal(1, false, false, false, false, false, Set.of());
         static final StackVal OTHER_2 = new StackVal(2, false, false, false, false, false, Set.of());
         static final StackVal NULL_1 = new StackVal(1, true, false, false, false, false, Set.of());
@@ -5990,9 +6502,18 @@ public final class BytecodeCausalGraphScanner {
         static final StackVal NEW_OBJECT_1 = new StackVal(1, false, false, true, true, false, Set.of());
         static final StackVal INLINE_CB_1 = new StackVal(1, false, false, true, true, false, Set.of());
         static final StackVal UNKNOWN_1 = new StackVal(1, false, false, false, false, true, Set.of());
+        static final StackVal THIS_1 = new StackVal(1, false, false, false, false, true, Set.of(), true, null, Set.of());
 
         static StackVal knownSource(String src) {
             return new StackVal(1, false, false, false, false, false, Set.of(src));
+        }
+
+        static StackVal inlineLambda(Set<LambdaToken> tokens) {
+            return new StackVal(1, false, false, true, true, false, Set.of(), false, null, tokens);
+        }
+
+        StackVal withLockViewMode(LockMode modeHint) {
+            return new StackVal(1, false, false, false, false, isUnknownRef, sources, false, modeHint, Set.of());
         }
 
         StackVal asArrayElementLoad() {
@@ -6005,7 +6526,7 @@ public final class BytecodeCausalGraphScanner {
             return UNKNOWN_1;
         }
 
-        static StackVal merge(StackVal a, StackVal b) {
+        static StackVal merge(StackVal a, StackVal b, Set<String> escapedLambdaTargetsOut) {
             if (a == null) {
                 return b;
             }
@@ -6042,26 +6563,106 @@ public final class BytecodeCausalGraphScanner {
                     || (!mergedSources.isEmpty() && (aHasNonSourceRef || bHasNonSourceRef))
                     || (a.isFreshArray != b.isFreshArray && mergedSources.isEmpty())
                     || (a.isFreshObject != b.isFreshObject && mergedSources.isEmpty());
-            return new StackVal(cat, false, freshArr, freshObj, inlineCb, unknown, mergedSources);
+            boolean mergedThisRef = a.isThisRef && b.isThisRef;
+            LockMode mergedLockViewMode = (a.lockViewModeHint == LockMode.READ || b.lockViewModeHint == LockMode.READ)
+                    ? LockMode.READ
+                    : ((a.lockViewModeHint == LockMode.EXCLUSIVE && b.lockViewModeHint == LockMode.EXCLUSIVE)
+                    ? LockMode.EXCLUSIVE
+                    : null);
+            boolean aHasLambdas = !a.lambdaTokens.isEmpty();
+            boolean bHasLambdas = !b.lambdaTokens.isEmpty();
+            Set<LambdaToken> mergedLambdaTokens;
+            if (aHasLambdas && bHasLambdas) {
+                if (a.lambdaTokens.equals(b.lambdaTokens)) {
+                    mergedLambdaTokens = a.lambdaTokens;
+                } else {
+                    Set<LambdaToken> union = new LinkedHashSet<>(a.lambdaTokens);
+                    union.addAll(b.lambdaTokens);
+                    mergedLambdaTokens = Collections.unmodifiableSet(union);
+                }
+            } else if (aHasLambdas || bHasLambdas) {
+                if (escapedLambdaTargetsOut != null) {
+                    for (LambdaToken tok : (aHasLambdas ? a.lambdaTokens : b.lambdaTokens)) {
+                        escapedLambdaTargetsOut.add(tok.targetLambdaSymbol());
+                    }
+                }
+                mergedLambdaTokens = Set.of();
+            } else {
+                mergedLambdaTokens = Set.of();
+            }
+            return new StackVal(
+                    cat,
+                    false,
+                    freshArr,
+                    freshObj,
+                    inlineCb,
+                    unknown,
+                    mergedSources,
+                    mergedThisRef,
+                    mergedLockViewMode,
+                    mergedLambdaTokens
+            );
         }
     }
 
     private static final class AbstractFrame {
         private final StackVal[] locals;
         private final List<StackVal> stack;
+        private final Map<String, LockHold> mustHeldLocks;
         private boolean underflowed;
         private boolean stackHeightMismatch;
 
         AbstractFrame(StackVal[] locals, List<StackVal> stack) {
+            this(locals, stack, new LinkedHashMap<>());
+        }
+
+        AbstractFrame(StackVal[] locals, List<StackVal> stack, Map<String, LockHold> mustHeldLocks) {
             this.locals = locals;
             this.stack = stack;
+            this.mustHeldLocks = mustHeldLocks;
         }
 
         AbstractFrame copy() {
-            AbstractFrame dup = new AbstractFrame(locals.clone(), new ArrayList<>(stack));
+            AbstractFrame dup = new AbstractFrame(
+                    locals.clone(),
+                    new ArrayList<>(stack),
+                    new LinkedHashMap<>(mustHeldLocks)
+            );
             dup.underflowed = this.underflowed;
             dup.stackHeightMismatch = this.stackHeightMismatch;
             return dup;
+        }
+
+        void acquireLock(String key, LockMode mode) {
+            if (key == null || key.isEmpty() || mode == null) {
+                return;
+            }
+            LockHold prev = mustHeldLocks.get(key);
+            if (prev == null) {
+                mustHeldLocks.put(key, new LockHold(1, mode));
+            } else {
+                int nextDepth = Math.min(prev.minDepth() + 1, 64);
+                LockMode nextMode = (prev.mode() == LockMode.EXCLUSIVE && mode == LockMode.EXCLUSIVE)
+                        ? LockMode.EXCLUSIVE
+                        : LockMode.READ;
+                mustHeldLocks.put(key, new LockHold(nextDepth, nextMode));
+            }
+        }
+
+        void releaseLock(String key) {
+            if (key == null) {
+                mustHeldLocks.clear();
+                return;
+            }
+            LockHold prev = mustHeldLocks.get(key);
+            if (prev == null) {
+                return;
+            }
+            if (prev.minDepth() <= 1) {
+                mustHeldLocks.remove(key);
+            } else {
+                mustHeldLocks.put(key, new LockHold(prev.minDepth() - 1, prev.mode()));
+            }
         }
 
         void push(StackVal v) {
@@ -6093,11 +6694,11 @@ public final class BytecodeCausalGraphScanner {
             }
         }
 
-        boolean mergeFrom(AbstractFrame incoming) {
+        boolean mergeFrom(AbstractFrame incoming, Set<String> escapedLambdaTargetsOut) {
             boolean changed = false;
             int len = Math.min(this.locals.length, incoming.locals.length);
             for (int i = 0; i < len; i++) {
-                StackVal merged = StackVal.merge(this.locals[i], incoming.locals[i]);
+                StackVal merged = StackVal.merge(this.locals[i], incoming.locals[i], escapedLambdaTargetsOut);
                 if (!Objects.equals(this.locals[i], merged)) {
                     this.locals[i] = merged;
                     changed = true;
@@ -6107,7 +6708,7 @@ public final class BytecodeCausalGraphScanner {
                 this.stackHeightMismatch = true;
                 int min = Math.min(this.stack.size(), incoming.stack.size());
                 for (int i = 0; i < min; i++) {
-                    StackVal merged = StackVal.merge(this.stack.get(i), incoming.stack.get(i));
+                    StackVal merged = StackVal.merge(this.stack.get(i), incoming.stack.get(i), escapedLambdaTargetsOut);
                     if (!Objects.equals(this.stack.get(i), merged)) {
                         this.stack.set(i, merged);
                         changed = true;
@@ -6119,9 +6720,24 @@ public final class BytecodeCausalGraphScanner {
                 }
             } else {
                 for (int i = 0; i < this.stack.size(); i++) {
-                    StackVal merged = StackVal.merge(this.stack.get(i), incoming.stack.get(i));
+                    StackVal merged = StackVal.merge(this.stack.get(i), incoming.stack.get(i), escapedLambdaTargetsOut);
                     if (!Objects.equals(this.stack.get(i), merged)) {
                         this.stack.set(i, merged);
+                        changed = true;
+                    }
+                }
+            }
+            Iterator<Map.Entry<String, LockHold>> lockIt = this.mustHeldLocks.entrySet().iterator();
+            while (lockIt.hasNext()) {
+                Map.Entry<String, LockHold> entry = lockIt.next();
+                LockHold incHold = incoming.mustHeldLocks.get(entry.getKey());
+                if (incHold == null) {
+                    lockIt.remove();
+                    changed = true;
+                } else {
+                    LockHold intersected = entry.getValue().intersect(incHold);
+                    if (!intersected.equals(entry.getValue())) {
+                        entry.setValue(intersected);
                         changed = true;
                     }
                 }
@@ -6145,7 +6761,8 @@ public final class BytecodeCausalGraphScanner {
             int[] indyBootstrapIdx,
             int[] indyNatIdx,
             Map<Integer, List<String>> bootstrapTargetMethods,
-            Map<Integer, String> bootstrapFactoryOwner
+            Map<Integer, String> bootstrapFactoryOwner,
+            List<String> spawnedLambdas
     ) {
         String methodSym = binaryClassName + "#" + rm.name();
         Set<String> arrayMutated = new LinkedHashSet<>();
@@ -6159,6 +6776,8 @@ public final class BytecodeCausalGraphScanner {
         boolean[] sawOpaqueReturn = new boolean[]{false};
         Set<String> freshRefArrayEscapedSources = new LinkedHashSet<>();
         boolean[] freshRefArrayEscapedUnknown = new boolean[]{false};
+        Set<LambdaPassSite> lambdaPassSites = new LinkedHashSet<>();
+        Set<String> escapedLambdaTargets = new LinkedHashSet<>();
 
         String abortReason = validateLinearCodeWellFormedness(code, indyBootstrapIdx);
 
@@ -6167,7 +6786,7 @@ public final class BytecodeCausalGraphScanner {
         StackVal[] entryLocals = new StackVal[maxLocals];
         int slotCursor = 0;
         if ((rm.accessFlags() & ACC_STATIC) == 0 && slotCursor < maxLocals) {
-            entryLocals[slotCursor++] = StackVal.UNKNOWN_1;
+            entryLocals[slotCursor++] = StackVal.THIS_1;
         }
         for (String pDesc : paramDescs) {
             boolean cat2 = "J".equals(pDesc) || "D".equals(pDesc);
@@ -6179,6 +6798,12 @@ public final class BytecodeCausalGraphScanner {
         }
         for (int i = slotCursor; i < maxLocals; i++) {
             entryLocals[i] = StackVal.OTHER_1;
+        }
+
+        Map<String, LockHold> entryLocks = new LinkedHashMap<>();
+        if ((rm.accessFlags() & ACC_SYNCHRONIZED) != 0) {
+            String syncKey = (rm.accessFlags() & ACC_STATIC) != 0 ? "class" : "this";
+            entryLocks.put(syncKey, new LockHold(1, LockMode.EXCLUSIVE));
         }
 
         AbstractFrame[] frames = new AbstractFrame[code.length];
@@ -6193,7 +6818,7 @@ public final class BytecodeCausalGraphScanner {
             }
         }
         if (abortReason == null && code.length > 0) {
-            frames[0] = new AbstractFrame(entryLocals, new ArrayList<>());
+            frames[0] = new AbstractFrame(entryLocals, new ArrayList<>(), entryLocks);
             queued[0] = true;
             worklist.add(0);
         }
@@ -6201,6 +6826,7 @@ public final class BytecodeCausalGraphScanner {
         int stepBudget = Math.max(4096, code.length * 10);
         int steps = 0;
         int freshArrayResets = 0;
+        boolean seenAaload = false;
         boolean seededUnreachedHandlers = false;
 
         while (abortReason == null) {
@@ -6226,7 +6852,8 @@ public final class BytecodeCausalGraphScanner {
                 abortReason = "malformed-or-truncated-instruction@pc=" + pc;
                 break;
             }
-            if (!propagateExceptionEdgesFromPc(pc, frames[pc], rm, code.length, frames, queued, worklist)) {
+            if (!propagateExceptionEdgesFromPc(
+                    pc, frames[pc], rm, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                 abortReason = "invalid-exception-handler-merge@pc=" + pc;
                 break;
             }
@@ -6258,6 +6885,7 @@ public final class BytecodeCausalGraphScanner {
                     cur.push(StackVal.OTHER_2);
                 }
                 case 0x32 -> { // AALOAD
+                    seenAaload = true;
                     cur.pop();
                     StackVal arr = cur.pop();
                     if (arr.isFreshArray
@@ -6287,13 +6915,16 @@ public final class BytecodeCausalGraphScanner {
                     StackVal val = cur.pop(); // value
                     cur.pop(); // index
                     StackVal arr = cur.pop(); // arrayref
+                    if (op == 0x53) {
+                        recordEscapedLambdas(val, escapedLambdaTargets);
+                    }
                     if (op == 0x53 && arr.isFreshArray && !val.isNullConst && !val.isFreshArray) {
                         boolean added = freshRefArrayEscapedSources.addAll(val.sources);
                         if ((val.isUnknownRef || val.sources.isEmpty()) && !freshRefArrayEscapedUnknown[0]) {
                             freshRefArrayEscapedUnknown[0] = true;
                             added = true;
                         }
-                        if (added && !queued[0]) {
+                        if (added && seenAaload && !queued[0]) {
                             if (++freshArrayResets > 8) {
                                 abortReason = "excessive-fresh-array-escape-resets";
                                 break;
@@ -6441,7 +7072,7 @@ public final class BytecodeCausalGraphScanner {
                 case 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0xC6, 0xC7 -> { // IFEQ..IFLE, IFNULL, IFNONNULL
                     cur.pop();
                     short rel = (short) (((code[pc + 1] & 0xFF) << 8) | (code[pc + 2] & 0xFF));
-                    if (!propagateFrameToTarget(pc + rel, cur, code.length, frames, queued, worklist)) {
+                    if (!propagateFrameToTarget(pc + rel, cur, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                         abortReason = "invalid-branch-or-ambiguous-stack@pc=" + pc;
                     }
                 }
@@ -6449,21 +7080,21 @@ public final class BytecodeCausalGraphScanner {
                     cur.pop();
                     cur.pop();
                     short rel = (short) (((code[pc + 1] & 0xFF) << 8) | (code[pc + 2] & 0xFF));
-                    if (!propagateFrameToTarget(pc + rel, cur, code.length, frames, queued, worklist)) {
+                    if (!propagateFrameToTarget(pc + rel, cur, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                         abortReason = "invalid-branch-or-ambiguous-stack@pc=" + pc;
                     }
                 }
                 case 0xA7 -> { // GOTO
                     fallsThrough = false;
                     short rel = (short) (((code[pc + 1] & 0xFF) << 8) | (code[pc + 2] & 0xFF));
-                    if (!propagateFrameToTarget(pc + rel, cur, code.length, frames, queued, worklist)) {
+                    if (!propagateFrameToTarget(pc + rel, cur, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                         abortReason = "invalid-goto-or-ambiguous-stack@pc=" + pc;
                     }
                 }
                 case 0xC8 -> { // GOTO_W
                     fallsThrough = false;
                     int rel = readInt(code, pc + 1);
-                    if (!propagateFrameToTarget(pc + rel, cur, code.length, frames, queued, worklist)) {
+                    if (!propagateFrameToTarget(pc + rel, cur, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                         abortReason = "invalid-gotow-or-ambiguous-stack@pc=" + pc;
                     }
                 }
@@ -6478,6 +7109,7 @@ public final class BytecodeCausalGraphScanner {
                 }
                 case 0xB0 -> { // ARETURN
                     StackVal ret = cur.pop();
+                    recordEscapedLambdas(ret, escapedLambdaTargets);
                     fallsThrough = false;
                     if (!ret.isNullConst) {
                         if (!ret.sources.isEmpty() && !ret.isUnknownRef && !ret.isFreshArray) {
@@ -6494,14 +7126,14 @@ public final class BytecodeCausalGraphScanner {
                     int defOff = readInt(code, aligned);
                     int low = readInt(code, aligned + 4);
                     int high = readInt(code, aligned + 8);
-                    if (!propagateFrameToTarget(pc + defOff, cur, code.length, frames, queued, worklist)) {
+                    if (!propagateFrameToTarget(pc + defOff, cur, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                         abortReason = "invalid-tableswitch-default@pc=" + pc;
                         break;
                     }
                     int count = high - low + 1;
                     for (int idx = 0; idx < count; idx++) {
                         int caseOff = readInt(code, aligned + 12 + idx * 4);
-                        if (!propagateFrameToTarget(pc + caseOff, cur, code.length, frames, queued, worklist)) {
+                        if (!propagateFrameToTarget(pc + caseOff, cur, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                             abortReason = "invalid-tableswitch-target@pc=" + pc;
                             break;
                         }
@@ -6513,13 +7145,13 @@ public final class BytecodeCausalGraphScanner {
                     int aligned = (pc + 4) & ~3;
                     int defOff = readInt(code, aligned);
                     int npairs = readInt(code, aligned + 4);
-                    if (!propagateFrameToTarget(pc + defOff, cur, code.length, frames, queued, worklist)) {
+                    if (!propagateFrameToTarget(pc + defOff, cur, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                         abortReason = "invalid-lookupswitch-default@pc=" + pc;
                         break;
                     }
                     for (int idx = 0; idx < npairs; idx++) {
                         int caseOff = readInt(code, aligned + 12 + idx * 8);
-                        if (!propagateFrameToTarget(pc + caseOff, cur, code.length, frames, queued, worklist)) {
+                        if (!propagateFrameToTarget(pc + caseOff, cur, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                             abortReason = "invalid-lookupswitch-target@pc=" + pc;
                             break;
                         }
@@ -6537,9 +7169,9 @@ public final class BytecodeCausalGraphScanner {
                     String fDesc = resolveMethodDesc(fCpIdx, fieldNatIdx, natDescIdx, utf8Pool);
                     cur.push(classifyLoadedFieldStackVal(fOwner, fName, fDesc));
                 }
-                case 0xB3 -> cur.pop(); // PUTSTATIC
+                case 0xB3 -> recordEscapedLambdas(cur.pop(), escapedLambdaTargets); // PUTSTATIC
                 case 0xB5 -> { // PUTFIELD
-                    cur.pop(); // value
+                    recordEscapedLambdas(cur.pop(), escapedLambdaTargets); // value
                     cur.pop(); // receiver
                 }
                 case 0xB6, 0xB7, 0xB8, 0xB9 -> { // INVOKEVIRTUAL, INVOKESPECIAL, INVOKESTATIC, INVOKEINTERFACE
@@ -6559,6 +7191,31 @@ public final class BytecodeCausalGraphScanner {
                         callArgs[a] = cur.pop();
                     }
                     StackVal receiver = (op != 0xB8) ? cur.pop() : null;
+                    recordEscapedLambdas(receiver, escapedLambdaTargets);
+                    String callRef = (mOwnerInternal != null && mName != null)
+                            ? (mOwnerInternal.replace('/', '.') + "#" + mName)
+                            : null;
+                    for (int a = 0; a < callArgs.length; a++) {
+                        StackVal argVal = callArgs[a];
+                        if (argVal == null || argVal.lambdaTokens.isEmpty()) {
+                            continue;
+                        }
+                        String argDesc = callArgDescs.get(a);
+                        for (LambdaToken tok : argVal.lambdaTokens) {
+                            String expectedDesc = "L" + tok.functionalInterface().replace('.', '/') + ";";
+                            if (callRef != null && expectedDesc.equals(argDesc)) {
+                                lambdaPassSites.add(new LambdaPassSite(
+                                        tok.targetLambdaSymbol(),
+                                        tok.functionalInterface(),
+                                        tok.samMethodName(),
+                                        callRef
+                                ));
+                            } else {
+                                escapedLambdaTargets.add(tok.targetLambdaSymbol());
+                            }
+                        }
+                    }
+                    applyExplicitLockEffects(cur, mOwnerInternal, mName, mDesc, receiver);
                     inspectStackInvocationEffects(
                             methodSym,
                             mOwnerInternal,
@@ -6583,6 +7240,9 @@ public final class BytecodeCausalGraphScanner {
                 case 0xBA -> { // INVOKEDYNAMIC
                     int indyCpIdx = readUnsignedShort(code, pc + 1);
                     int natIdx = (indyCpIdx > 0 && indyCpIdx < indyNatIdx.length) ? indyNatIdx[indyCpIdx] : 0;
+                    String indySamName = (natIdx > 0 && natIdx < natNameIdx.length)
+                            ? safeUtf8(utf8Pool, natNameIdx[natIdx])
+                            : null;
                     String indyDesc = (natIdx > 0 && natIdx < natDescIdx.length)
                             ? safeUtf8(utf8Pool, natDescIdx[natIdx])
                             : null;
@@ -6592,13 +7252,15 @@ public final class BytecodeCausalGraphScanner {
                     }
                     List<String> indyArgs = parseMethodParamDescriptors(indyDesc);
                     for (int a = 0; a < indyArgs.size(); a++) {
-                        cur.pop();
+                        recordEscapedLambdas(cur.pop(), escapedLambdaTargets);
                     }
                     int bsmIdx = (indyCpIdx > 0 && indyCpIdx < indyBootstrapIdx.length)
                             ? indyBootstrapIdx[indyCpIdx]
                             : -1;
-                    boolean hasLambdaTarget = bsmIdx >= 0
-                            && !bootstrapTargetMethods.getOrDefault(bsmIdx, List.of()).isEmpty();
+                    List<String> targetLambdas = bsmIdx >= 0
+                            ? bootstrapTargetMethods.getOrDefault(bsmIdx, List.of())
+                            : List.of();
+                    boolean hasLambdaTarget = !targetLambdas.isEmpty();
                     if (!hasLambdaTarget) {
                         String bsmOwner = bsmIdx >= 0 ? bootstrapFactoryOwner.get(bsmIdx) : null;
                         if (!isPureJdkCompilerBootstrapFactory(bsmOwner)) {
@@ -6610,7 +7272,17 @@ public final class BytecodeCausalGraphScanner {
                         if ("J".equals(retPart) || "D".equals(retPart)) {
                             cur.push(StackVal.OTHER_2);
                         } else if (hasLambdaTarget) {
-                            cur.push(StackVal.INLINE_CB_1);
+                            String funcIface = extractReturnObjectBinaryName(indyDesc);
+                            if (funcIface != null && indySamName != null) {
+                                Set<LambdaToken> tokens = new LinkedHashSet<>();
+                                for (String targetLambda : targetLambdas) {
+                                    tokens.add(new LambdaToken(targetLambda, funcIface, indySamName));
+                                }
+                                cur.push(StackVal.inlineLambda(Collections.unmodifiableSet(tokens)));
+                            } else {
+                                escapedLambdaTargets.addAll(targetLambdas);
+                                cur.push(StackVal.INLINE_CB_1);
+                            }
                         } else if (retPart.startsWith("L") || retPart.startsWith("[")) {
                             cur.push(StackVal.UNKNOWN_1);
                         } else {
@@ -6631,7 +7303,22 @@ public final class BytecodeCausalGraphScanner {
                     StackVal castTarget = cur.pop();
                     cur.push(castTarget);
                 }
-                case 0xC2, 0xC3 -> cur.pop(); // MONITORENTER, MONITOREXIT
+                case 0xC2 -> { // MONITORENTER
+                    StackVal mon = cur.pop();
+                    String lockKey = resolveMonitorLockKey(mon);
+                    cur.acquireLock(lockKey != null ? lockKey : "monitor", LockMode.EXCLUSIVE);
+                }
+                case 0xC3 -> { // MONITOREXIT
+                    StackVal mon = cur.pop();
+                    String lockKey = resolveMonitorLockKey(mon);
+                    if (lockKey != null) {
+                        cur.releaseLock(lockKey);
+                    } else if (cur.mustHeldLocks.size() == 1 && cur.mustHeldLocks.containsKey("monitor")) {
+                        cur.releaseLock("monitor");
+                    } else {
+                        cur.mustHeldLocks.clear();
+                    }
+                }
                 case 0xC4 -> { // WIDE
                     int subOp = code[pc + 1] & 0xFF;
                     int wideSlot = readUnsignedShort(code, pc + 2);
@@ -6663,7 +7350,7 @@ public final class BytecodeCausalGraphScanner {
             }
 
             if (abortReason == null && fallsThrough && nextPc < code.length) {
-                if (!propagateFrameToTarget(nextPc, cur, code.length, frames, queued, worklist)) {
+                if (!propagateFrameToTarget(nextPc, cur, code.length, frames, queued, worklist, escapedLambdaTargets)) {
                     abortReason = "invalid-fallthrough-or-ambiguous-stack@pc=" + nextPc;
                     break;
                 }
@@ -6696,6 +7383,66 @@ public final class BytecodeCausalGraphScanner {
             sawOpaqueReturn[0] = true;
         }
 
+        LockWrapperMethodMetadata lockWrapperMetadata;
+        if (abortReason != null) {
+            Set<String> allEscaped = new LinkedHashSet<>(escapedLambdaTargets);
+            if (spawnedLambdas != null) {
+                allEscaped.addAll(spawnedLambdas);
+            }
+            lockWrapperMetadata = new LockWrapperMethodMetadata(
+                    Map.of(),
+                    List.of(),
+                    allEscaped.isEmpty() ? Set.of() : Collections.unmodifiableSet(allEscaped)
+            );
+        } else {
+            Map<String, Map<String, LockHold>> mustHeldByCallRef = new LinkedHashMap<>();
+            for (int scanPc = 0; scanPc < code.length; scanPc++) {
+                AbstractFrame frame = frames[scanPc];
+                if (frame == null) {
+                    continue;
+                }
+                int scanOp = code[scanPc] & 0xFF;
+                if (scanOp < 0xB6 || scanOp > 0xB9 || scanPc + 2 >= code.length) {
+                    continue;
+                }
+                int mCpIdx = readUnsignedShort(code, scanPc + 1);
+                String mOwnerInternal = (mCpIdx > 0 && mCpIdx < methodClassIdx.length)
+                        ? resolveClassName(methodClassIdx[mCpIdx], classNameIdx, utf8Pool)
+                        : null;
+                String mName = resolveMethodName(mCpIdx, methodNatIdx, natNameIdx, utf8Pool);
+                if (mOwnerInternal == null || mName == null) {
+                    continue;
+                }
+                String callRef = mOwnerInternal.replace('/', '.') + "#" + mName;
+                Map<String, LockHold> existing = mustHeldByCallRef.get(callRef);
+                if (existing == null) {
+                    mustHeldByCallRef.put(callRef, new LinkedHashMap<>(frame.mustHeldLocks));
+                } else {
+                    Iterator<Map.Entry<String, LockHold>> it = existing.entrySet().iterator();
+                    while (it.hasNext()) {
+                        Map.Entry<String, LockHold> entry = it.next();
+                        LockHold otherHold = frame.mustHeldLocks.get(entry.getKey());
+                        if (otherHold == null) {
+                            it.remove();
+                        } else {
+                            entry.setValue(entry.getValue().intersect(otherHold));
+                        }
+                    }
+                }
+            }
+            Map<String, Map<String, LockHold>> frozenMustHeld = new LinkedHashMap<>();
+            for (Map.Entry<String, Map<String, LockHold>> entry : mustHeldByCallRef.entrySet()) {
+                if (!entry.getValue().isEmpty()) {
+                    frozenMustHeld.put(entry.getKey(), Collections.unmodifiableMap(entry.getValue()));
+                }
+            }
+            lockWrapperMetadata = new LockWrapperMethodMetadata(
+                    frozenMustHeld.isEmpty() ? Map.of() : Collections.unmodifiableMap(frozenMustHeld),
+                    lambdaPassSites.isEmpty() ? List.of() : List.copyOf(lambdaPassSites),
+                    escapedLambdaTargets.isEmpty() ? Set.of() : Collections.unmodifiableSet(escapedLambdaTargets)
+            );
+        }
+
         String resolvedReturnedField = (!sawOpaqueReturn[0] && returnedFieldSources.size() == 1)
                 ? returnedFieldSources.iterator().next()
                 : "";
@@ -6711,8 +7458,86 @@ public final class BytecodeCausalGraphScanner {
                 collDirectWritten,
                 dynamicFnDispatches,
                 asyncFnDispatches,
-                resolvedReturnedField
+                resolvedReturnedField,
+                lockWrapperMetadata
         );
+    }
+
+    private static void recordEscapedLambdas(StackVal val, Set<String> escapedLambdaTargetsOut) {
+        if (val == null || val.lambdaTokens.isEmpty()) {
+            return;
+        }
+        for (LambdaToken tok : val.lambdaTokens) {
+            escapedLambdaTargetsOut.add(tok.targetLambdaSymbol());
+        }
+    }
+
+    private static String extractSingleFieldLockKey(StackVal val) {
+        if (val == null || val.isUnknownRef || val.sources.size() != 1) {
+            return null;
+        }
+        String src = val.sources.iterator().next();
+        if (src == null || src.isEmpty() || src.startsWith("GETTER:")) {
+            return null;
+        }
+        int hash = src.indexOf('#');
+        return hash >= 0 ? src.substring(hash + 1) : src;
+    }
+
+    private static String resolveMonitorLockKey(StackVal mon) {
+        if (mon == null) {
+            return null;
+        }
+        if (mon.isThisRef && mon.sources.isEmpty()) {
+            return "this";
+        }
+        return extractSingleFieldLockKey(mon);
+    }
+
+    private static void applyExplicitLockEffects(
+            AbstractFrame frame,
+            String mOwnerInternal,
+            String mName,
+            String mDesc,
+            StackVal receiver
+    ) {
+        if (mOwnerInternal == null || mName == null || mDesc == null) {
+            return;
+        }
+        boolean isLockOwner = mOwnerInternal.contains("concurrent/locks/") || mOwnerInternal.endsWith("Lock");
+        if (!isLockOwner) {
+            return;
+        }
+        String fieldKey = extractSingleFieldLockKey(receiver);
+        if (("lock".equals(mName) || "lockInterruptibly".equals(mName)) && mDesc.endsWith(")V")) {
+            LockMode mode = (receiver != null && receiver.lockViewModeHint != null)
+                    ? receiver.lockViewModeHint
+                    : LockMode.EXCLUSIVE;
+            frame.acquireLock(fieldKey != null ? fieldKey : "lock", mode);
+            return;
+        }
+        if (("writeLock".equals(mName) || "writeLockInterruptibly".equals(mName)) && mDesc.endsWith(")J")) {
+            frame.acquireLock(fieldKey != null ? fieldKey : "lock", LockMode.EXCLUSIVE);
+            return;
+        }
+        if (("readLock".equals(mName) || "readLockInterruptibly".equals(mName)) && mDesc.endsWith(")J")) {
+            frame.acquireLock(fieldKey != null ? fieldKey : "lock", LockMode.READ);
+            return;
+        }
+        if ("unlock".equals(mName)
+                || "unlockRead".equals(mName)
+                || "unlockWrite".equals(mName)
+                || "tryUnlockRead".equals(mName)
+                || "tryUnlockWrite".equals(mName)
+                || "tryConvertToOptimisticRead".equals(mName)) {
+            if (fieldKey != null) {
+                frame.releaseLock(fieldKey);
+            } else if (frame.mustHeldLocks.size() == 1 && frame.mustHeldLocks.containsKey("lock")) {
+                frame.releaseLock("lock");
+            } else {
+                frame.mustHeldLocks.clear();
+            }
+        }
     }
 
     private static boolean propagateExceptionEdgesFromPc(
@@ -6722,7 +7547,8 @@ public final class BytecodeCausalGraphScanner {
             int codeLength,
             AbstractFrame[] frames,
             boolean[] queued,
-            Deque<Integer> worklist
+            Deque<Integer> worklist,
+            Set<String> escapedLambdaTargetsOut
     ) {
         if (rm.exceptionTable().isEmpty() || preInstructionFrame == null) {
             return true;
@@ -6733,9 +7559,14 @@ public final class BytecodeCausalGraphScanner {
                 if (handlerIncoming == null) {
                     List<StackVal> exStack = new ArrayList<>(1);
                     exStack.add(StackVal.UNKNOWN_1);
-                    handlerIncoming = new AbstractFrame(preInstructionFrame.locals.clone(), exStack);
+                    handlerIncoming = new AbstractFrame(
+                            preInstructionFrame.locals.clone(),
+                            exStack,
+                            new LinkedHashMap<>(preInstructionFrame.mustHeldLocks)
+                    );
                 }
-                if (!propagateFrameToTarget(ex.handlerPc(), handlerIncoming, codeLength, frames, queued, worklist)) {
+                if (!propagateFrameToTarget(
+                        ex.handlerPc(), handlerIncoming, codeLength, frames, queued, worklist, escapedLambdaTargetsOut)) {
                     return false;
                 }
             }
@@ -6811,7 +7642,8 @@ public final class BytecodeCausalGraphScanner {
             int codeLength,
             AbstractFrame[] frames,
             boolean[] queued,
-            Deque<Integer> worklist
+            Deque<Integer> worklist,
+            Set<String> escapedLambdaTargetsOut
     ) {
         if (targetPc < 0 || targetPc >= codeLength) {
             return false;
@@ -6825,7 +7657,7 @@ public final class BytecodeCausalGraphScanner {
             }
             return true;
         }
-        boolean changed = existing.mergeFrom(outgoing);
+        boolean changed = existing.mergeFrom(outgoing, escapedLambdaTargetsOut);
         if (existing.stackHeightMismatch) {
             return false;
         }
@@ -7291,6 +8123,20 @@ public final class BytecodeCausalGraphScanner {
                     || "asLifoQueue".equals(mName))) {
                 return callArgs[0];
             }
+            if (receiver != null
+                    && retDesc.startsWith("L")
+                    && retDesc.endsWith(";")
+                    && (mOwnerInternal.contains("concurrent/locks/") || mOwnerInternal.endsWith("Lock"))) {
+                if ("readLock".equals(mName) || "asReadLock".equals(mName)) {
+                    return receiver.withLockViewMode(LockMode.READ);
+                }
+                if ("writeLock".equals(mName) || "asWriteLock".equals(mName)) {
+                    return receiver.withLockViewMode(LockMode.EXCLUSIVE);
+                }
+                if ("asReadWriteLock".equals(mName)) {
+                    return receiver;
+                }
+            }
             if (receiver != null && (!receiver.sources.isEmpty() || receiver.isFreshObject)) {
                 if (isMutableViewPropagatorMethod(mOwnerInternal, mName)) {
                     return receiver;
@@ -7346,7 +8192,7 @@ public final class BytecodeCausalGraphScanner {
         return false;
     }
 
-    private static List<String> parseMethodParamDescriptors(String mDesc) {
+    static List<String> parseMethodParamDescriptors(String mDesc) {
         if (mDesc == null || !mDesc.startsWith("(")) {
             return List.of();
         }

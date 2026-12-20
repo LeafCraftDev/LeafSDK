@@ -232,9 +232,35 @@ flowchart LR
 4. **`analysis`:** (`full` scope only)
    - Unpacks every `reports-<set>` artifact, then runs `scripts/diff-coverage.py` against the PR base (`origin/V3`) or the previous commit, enforcing the 80% changed-line threshold.
    - Runs SonarCloud (when `SONAR_TOKEN` is present) on the unpacked coverage, PMD reports and classes without re-running tests. When not every set ran, the missing classes are compiled first (`classes testClasses`).
-5. **`ci-ok`:**
+5. **`diff-mutation` & `pr-fuzz-smoke` (PRs only):**
+   - When a PR modifies classes in mutation-gated modules (`:rtp-core`, `:predict-api`, `:proxy:proxy-common`), `diff-mutation` runs PIT strictly on the changed classes (`-PmutationPackages=<fqcn>* -PmutationTests=<pkg>.*`) to catch assertion-free or theatrical tests.
+   - When a PR modifies fuzzable modules (`:anvil-api`, `:proxy:proxy-common`, `:yaml-api`, `:tags-api`, `:rtp-core`, `:bukkit:bukkit-common`), `pr-fuzz-smoke` runs short (`20s`/target) Jazzer smoke fuzzing on the affected targets.
+6. **`ci-ok`:**
    - Always runs and fails if any job failed or was cancelled; skipped jobs count as passing.
    - The only job branch protection needs to require; the job split can change without touching branch protection. `pull_request` has no `paths-ignore`, so `ci-ok` reports on docs-only PRs too.
+   - On PRs, uploads `pr-gate-summary.json` consumed by `.github/workflows/pr-review-gate.yml`.
+
+### Pre-Human-Review Gate, Honeypot Routing & Owner Bypass
+
+To keep unverified or speculative PRs out of the human review queue before maintainers spend time reading them, PRs pass through a 3-stage funnel:
+
+1. **Stage 0 (`pr-intake`, `< 5 s`, before Gradle):** Runs `scripts/pr_intake_gate.py` against the PR diff, commits, and `.github/PULL_REQUEST_TEMPLATE.md` body:
+   - `INTAKE-001`: Non-empty manifest, verification command receipts (`Gate 8`), and empirical runtime evidence for bug-fix, performance, or `"confirmed root cause"` claims (`Rule D-012`).
+   - `INTAKE-002`: Production code diffs must include a test-file delta (`Gate 1`; docs/CI-only PRs exempt).
+   - `INTAKE-003`: Zero test weakening (`@Disabled`, `@Ignore`, `-x test`, or net test-method deletion; `Gate 9`).
+   - `INTAKE-004`: Zero AI attribution trailers, temporary process shorthand (numbered slice/phase labels or checklist filenames), debug/blocking calls (`System.out`, `printStackTrace`, `Thread.sleep`), or unjustified `LinkedHashMap#removeEldestEntry` LRU caches (`Rule D-011`).
+   - `INTAKE-005`: Cross-module or large (`>= 8` prod files) diffs must link an issue, `REQ-*`, `ADR-*`, or `Rule D-005` proposal.
+2. **Stage 1 (Heavy CI):** Runs `checks`, affected set builds/tests (`-Pcoverage -PstaticAnalysis`), `japicmp`, `diff-coverage.py --min 0.80`, `diff-mutation`, and `pr-fuzz-smoke`, rolling up into `ci-ok`.
+3. **Stage 2 (`pr-review-gate.yml`, fork-safe `workflow_run`):** Consumes only JSON verdict artifacts (never checks out fork code under write tokens) and routes labels + one deterministic checklist comment (`<!-- pr-review-gate -->`):
+   - **Standard / honest AI-assisted PR passing all gates:** receives `ready-for-human-review` (plus `ai-assisted` when AI disclosure is checked — AI tooling is routed, not banned).
+   - **Undisclosed template honeypot hit:** receives `needs-triage-automated` (held out of `ready-for-human-review` until the author confirms they reviewed the diff, ran verification, and disclosed tooling — never hard-banned or auto-closed).
+   - **Any failed gate:** removes `ready-for-human-review`, applies `needs-ci-or-evidence`, and lists exact failed jobs and `INTAKE-00x` clearing conditions.
+   - Human reviewers filter the PR queue to `is:pr is:open label:ready-for-human-review`.
+
+**Owner & Maintainer Bypasses (nothing locks out the owner):**
+- **Labels:** `ci-intake-bypass` skips Stage 0 blocking; `ci-heavy-bypass` skips `diff-mutation` and `pr-fuzz-smoke`; `maintainer-approved` bypasses both.
+- **Owner inline tags:** PRs authored by the repository `OWNER` can include `[skip-intake]` or `[skip-heavy-ci]` in the PR title or body.
+- **GitHub Branch Ruleset:** Require status check `ci-ok` on `V3`/`main` and configure **Repository Admin / Owner** in the Ruleset **Bypass list** so the owner can always override directly in GitHub.
 
 ### Auxiliary Workflows
 

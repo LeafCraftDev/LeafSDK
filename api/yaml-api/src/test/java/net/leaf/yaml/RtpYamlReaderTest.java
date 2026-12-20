@@ -484,4 +484,60 @@ class RtpYamlReaderTest {
         );
         assertTrue(paperGlobal.getString("messages.no-permission", "").contains("Please contact the server administrators"));
     }
+
+    @Test
+    @DisplayName("Lenient YAML 1.2 mode parses JSON flow mappings, multiline flow sequences, and multiline quoted scalars")
+    void lenientModeParsesThirdPartyPluginDescriptors() {
+        String jsonPaperDescriptor = """
+                {
+                  "name": "armor-stand-arms",
+                  "version": "1-v2.7.3",
+                  "authors": [
+                    "Jodek"
+                  ],
+                  "main": "dev.jodek.dpshim.PackPlugin",
+                  "api-version": "1.21.4"
+                }
+                """;
+        io.github.dailystruggle.yaml.YamlConfig jsonCfg = io.github.dailystruggle.yaml.YamlConfig.parseLenient(jsonPaperDescriptor);
+        assertEquals("armor-stand-arms", jsonCfg.getString("name"));
+        assertEquals(java.util.List.of("Jodek"), jsonCfg.getStringList("authors"));
+
+        String multilineFlowDescriptor = """
+                name: DiscordSRV
+                version: 1.30.5
+                loadbefore: [
+                  StaffPlus # comment inside multiline flow sequence
+                ]
+                softdepend: [
+                  Essentials, Vault,
+                  PlaceholderAPI, LuckPerms
+                ]
+                commands:
+                  discord:
+                    aliases: [ d,
+                               disc ]
+                """;
+        io.github.dailystruggle.yaml.YamlConfig flowCfg = io.github.dailystruggle.yaml.YamlConfig.parseLenient(multilineFlowDescriptor);
+        assertEquals("DiscordSRV", flowCfg.getString("name"));
+        assertEquals(java.util.List.of("StaffPlus"), flowCfg.getStringList("loadbefore"));
+        assertEquals(java.util.List.of("Essentials", "Vault", "PlaceholderAPI", "LuckPerms"),
+                flowCfg.getStringList("softdepend"));
+        assertEquals(java.util.List.of("d", "disc"), flowCfg.getStringList("commands.discord.aliases"));
+
+        String multilineQuotedDescriptor = """
+                name: GrimAC
+                description: "Libre simulation anticheat designed for 26.3,\\
+                  \\ powered by PacketEvents 2.0."
+                notes: "First line
+                Second line
+
+                Fourth line"
+                """;
+        io.github.dailystruggle.yaml.YamlConfig quoteCfg = io.github.dailystruggle.yaml.YamlConfig.parseLenient(multilineQuotedDescriptor);
+        assertEquals("GrimAC", quoteCfg.getString("name"));
+        assertTrue(quoteCfg.getString("description", "").contains("powered by PacketEvents 2.0."));
+        assertTrue(quoteCfg.getString("notes", "").contains("Second line"));
+        assertTrue(quoteCfg.getString("notes", "").contains("Fourth line"));
+    }
 }

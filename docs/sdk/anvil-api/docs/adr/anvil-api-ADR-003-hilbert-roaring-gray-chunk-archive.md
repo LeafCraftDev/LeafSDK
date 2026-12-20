@@ -75,7 +75,7 @@ Indexed by `chunkIdx = (rx & 31) | ((rz & 31) << 5)`. Each 64-bit word is read a
 $$\underbrace{\mathtt{slabOffset35}}_{\text{bits } 63..29} \;\big|\; \underbrace{\mathtt{codec1}}_{\text{bit } 28} \;\big|\; \underbrace{\mathtt{exactByteLen20}}_{\text{bits } 27..8} \;\big|\; \underbrace{\mathtt{generation8}}_{\text{bits } 7..0}$$
 
 - **`slabOffset35` (bits `63..29`, 35 bits):** Starting file offset in `256-byte` sub-slabs (`actualByteOffset = slabOffset35 << 8`), addressing up to $8\text{ TiB}$ per region file. `0` indicates an ungenerated/absent chunk.
-- **`codec1` (bit `28`, 1 bit):** `0 = Mode A (Uncompressed Section Payload)`, `1 = Mode B (Uncompressed ChunkFrame Header + SEC-DED Parity + Continuous Atomic Region Dictionary LCD2 0x4C44 Body)`.
+- **`codec1` (bit `28`, 1 bit):** `0 = Mode A (Uncompressed Section Payload)`, `1 = Mode B (Uncompressed ChunkFrame Header + SEC-DED Parity + Continuous Atomic Region Dictionary LCD2 0x4C44 Body)`. *[Removed by `anvil-api-ADR-008`: bit 28 is reserved `0`; non-zero fails closed under `CBIT T3`.]*
 - **`exactByteLen20` (bits `27..8`, 20 bits):** Exact payload byte length ($1\text{ B} .. 1,048,575\text{ B}$). Allocated slab capacity is `allocatedSlabs = (exactByteLen20 + 255) >>> 8`. Uncompressed chunk materialization is bounded by `MAX_CHUNK_UNCOMPRESSED_BYTES = 16 MiB` (`CBIT T4`).
 - **`generation8` (bits `7..0`, 8 bits):** Monotonically incrementing wrapping save counter (`0..255`). Serves as an ABA concurrency guard for lock-free readers and an $O(1)$ cache-invalidation token for `LeafRTP` and map readers.
 
@@ -211,7 +211,9 @@ byte[]  residualNbtPayload         // Optional Mojang TAG_Compound up to residua
   - `Bit 14` (`0x4000`, `HAS_CHUNK_PATCH_TAIL`): Length-prefixed `ChunkPatchTail` (`VarInt patchTailByteLen` + `byte[patchTailByteLen]`) placed immediately before `Bit 10` (`residualNbtPayload`), containing appended Slab-Local Micro-Palette entries (`Part A` + `Part B` for `localIdx >= K`), per-section voxel delta lists (`(uint16 yzx12, VarInt dictId)`), optional replacement section offset overrides, optional `SkyLight`/`BlockLight` section patches, and a 1-byte Extended Hamming `(72, 64)` `patchParity8` syndrome trailer.
 - Decoded in `LcaSectionCodec.unpackResidualSectionAndNbt` and `LcaSectionCodec.locateAndDecodeChunkPatchTail` without injecting synthetic marker keys into the returned NBT map.
 
-#### 4.4 Mode B (`codec1 = 1`): Inline Header `SEC-DED` & Continuous Atomic Region Dictionary (`LCD2` `0x4C44`)
+#### 4.4 Mode B (`codec1 = 1`): Inline Header `SEC-DED` & Continuous Atomic Region Dictionary (`LCD2` `0x4C44`) [Removed by `anvil-api-ADR-008`]
+> **[Removed by `anvil-api-ADR-008`]:** On-disk Mode B (`codec1 = 1`), `dictPatternArena`, and per-chunk on-disk `LCD2` wrapping were removed to preserve single-format `Disk = Memory` direct random access. Stateless `LCD2` framing remains exclusively on network streams (`LcaRemoteStreamCodec`).
+
 While **Mode A (`codec1 = 0`)** writes the post-header chunk body uncompressed (`0-LZ`) for sub-microsecond section slicing, **Mode B (`codec1 = 1`, default when `lcd2-level >= 1`)** achieves whole-region dictionary compression ratios without `.linear`'s whole-region read/write amplification or native JNI dependencies (`LcaSectionCodec.encodeModeBChunkFrameWithAtomicDict` / `decodeAtomicDictBody`):
 1. **Uncompressed Header + Inline `(72, 64)` `SEC-DED` Syndromes (`CBIT T3c`):** Bytes `[0 .. headerLen)` remain uncompressed so `selfTagAndDataVersion`, timestamps, `chunkStatusOrdinal`, and `uint16[sectionCount]` `sectionOffsets` can be inspected or probed without decompressing the body (`0`-body uniform chunks omit the `LCD2` frame altogether when `exactByteLen20 == headerLen + headerWords`). Immediately following the header, `headerWords = (headerLen + 7) >>> 3` bytes store Extended Hamming `(72, 64)` syndromes over each big-endian 64-bit header word (right-padded with `0x00` on trailing partial words).
 2. **`LCD2` (`0x4C44` `"LD"`) 3-Stream Body Frame (`CBIT T8`):** Non-empty chunk bodies (`[headerLen .. chunkFrame.length)`) are encoded behind a `9-byte` header (`uint16 magic = 0x4C44`, `uint8 frameFlags8`, `uint24BE compFrameLen` inclusive of the `9 B` header, `uint24BE uncompBodyLen`). Incompressible payloads set `RAW_PASSTHROUGH` (`0x04`); otherwise the payload splits into `litStream`, `cmdStream`, and `offStream`, each independently entropy-coded with MSB-first 12-bit length-limited Canonical Huffman tables (`frameFlags8` bits `0`, `1`, `3`) stored once per region at `dictPatternArena[0 .. 383]`.
@@ -357,6 +359,8 @@ Minecraft `26.4` (`DataVersion = 5131`) increases per-section biome granularity 
   - Direct view/probe paths (`readChunkView`, `readColumnProbe`, `readTerrainProbe`) continue returning `null` for `0xFD` proto-chunks and decoding `0xFE` full chunks, while `readChunk`, `readChunkNbtBytes`, and `transcodeToMca` preserve exact `"Status"` vs `"status"` key casing without synthesizing duplicate keys.
 
 ## Benchmarks (`1_21_R1` & `overworld_mountain_r.0.0.mca`, `LcaRegionCodecTest`)
+
+> **Historical note (`anvil-api-ADR-008`):** The `Mode B: LCD2` columns below record pre-`ADR-008` historical measurements; on-disk Mode B has been removed in favor of the single uncompressed on-disk format.
 
 Measured in `LcaRegionCodecTest` with bit-exact voxel, biome, heightmap, and light round-trip parity across `.mca` fixtures (`1.20.4`, `1.21.4`, `26.1`, `26.3`, `26.4`) and random/sequential whole-region sweeps on the 64-chunk `1_21_R1` (`532,480 B` `.mca`) and `overworld_mountain_r.0.0.mca` (`495,616 B` `.mca`) benchmarks:
 

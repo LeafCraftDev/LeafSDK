@@ -47,6 +47,10 @@ public final class YamlConfig extends RtpYamlConfig {
         return new YamlConfig(null, RtpYamlReader.parse(source));
     }
 
+    public static YamlConfig parseLenient(String source) {
+        return new YamlConfig(null, RtpYamlReader.parseLenient(source));
+    }
+
     public static YamlConfig empty(File file) {
         return new YamlConfig(file, new RtpYamlMapping());
     }

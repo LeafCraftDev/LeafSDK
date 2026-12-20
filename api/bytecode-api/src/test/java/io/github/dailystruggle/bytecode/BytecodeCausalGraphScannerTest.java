@@ -21,7 +21,10 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -240,7 +243,7 @@ class BytecodeCausalGraphScannerTest {
     @Test
     @DisplayName("Order 1 & Order 2: Detects unregistered listener, dead config key, unwired command, unread field, unit mismatch, orphaned supplier, S-004 swallowed exception, S-005 async chunk load, and hollow command while respecting config-gated listeners")
     void detectsFirstAndSecondOrderBugsAndRespectsConfigGatedListeners() throws IOException {
-        List<byte[]> classes = List.of(
+        List<byte[]> classes = new ArrayList<>(List.of(
                 readClassBytes(UnregisteredMoveCancelListener.class),
                 readClassBytes(ActiveJoinListener.class),
                 readClassBytes(InlineConfigGatedListener.class),
@@ -248,7 +251,18 @@ class BytecodeCausalGraphScannerTest {
                 readClassBytes(HelperMethodConfigGatedListener.class),
                 readClassBytes(SyntheticVibecodedPlugin.class),
                 readClassBytes(HollowOrphanedWildCommand.class)
-        );
+        ));
+        classes.addAll(compileDynamicFixtures(Map.of(
+                "org/bukkit/World.java",
+                "package org.bukkit; public interface World { Object getChunkAt(int x, int z); }\n",
+                "sample/AsyncChunkLoadFixture.java",
+                "package sample;\n"
+                        + "import org.bukkit.World;\n"
+                        + "public final class AsyncChunkLoadFixture {\n"
+                        + "  private static void runTaskAsynchronously(Runnable r) { r.run(); }\n"
+                        + "  public void loadOffThread(World world) { runTaskAsynchronously(() -> world.getChunkAt(0, 0)); }\n"
+                        + "}\n"
+        )).values());
 
         List<JarConfigScanner.CommandDescriptor> commands = List.of(
                 new JarConfigScanner.CommandDescriptor(
@@ -791,12 +805,22 @@ class BytecodeCausalGraphScannerTest {
     @Test
     @DisplayName("Descriptor-aware bytecode checks: Distinguishes CompletableFuture getChunkAt from sync getChunkAt, flags POP-ped futures, and audits folia-supported declarations")
     void distinguishesAsyncFutureChunkDescriptorFlagsPoppedFuturesAndAuditsFoliaSupport() throws IOException {
-        List<byte[]> classes = List.of(
+        List<byte[]> classes = new ArrayList<>(List.of(
                 readClassBytes(AsyncRtpWorld.class),
                 readClassBytes(FakeWorld.class),
                 readClassBytes(FakePlayer.class),
                 readClassBytes(DescriptorAwareChunkAndFoliaFixture.class)
-        );
+        ));
+        classes.addAll(compileDynamicFixtures(Map.of(
+                "org/bukkit/World.java",
+                "package org.bukkit; public interface World { Object getChunkAt(int x, int z); }\n",
+                "sample/SyncChunkInFoliaFixture.java",
+                "package sample;\n"
+                        + "import org.bukkit.World;\n"
+                        + "public final class SyncChunkInFoliaFixture {\n"
+                        + "  public void syncChunkInFoliaDeclaredPlugin(World syncWorld) { syncWorld.getChunkAt(0, 0); }\n"
+                        + "}\n"
+        )).values());
 
         CausalGraphReport report = BytecodeCausalGraphScanner.analyzeClasses(
                 "plugin:foliatest",
@@ -1764,19 +1788,35 @@ class BytecodeCausalGraphScannerTest {
           );
 
           // 2. Broken hybrid Folia plugin: uses GlobalRegionScheduler in onEnable (so JAR references Folia),
-          //    but mutates a region block inside GlobalRegionScheduler callback AND invokes sync Player#teleport in onCommand
-          List<byte[]> brokenFoliaClasses = List.of(
-                  readClassBytes(FakeRegionBlock.class),
-                  readClassBytes(FakeGlobalRegionScheduler.class),
-                  readClassBytes(FakeBukkitScheduler.class),
-                  readClassBytes(FakeBukkitApi.class),
-                  readClassBytes(SyncTeleportPlayer.class),
-                  readClassBytes(BrokenFoliaHybridFixture.class)
-          );
+          //    but mutates a real org.bukkit.block.Block inside GlobalRegionScheduler callback AND invokes sync Player#teleport in onCommand
+          Map<String, byte[]> brokenDynamic = compileDynamicFixtures(Map.of(
+                  "org/bukkit/block/Block.java",
+                  "package org.bukkit.block; public interface Block { void setType(String m); }\n",
+                  "org/bukkit/entity/Player.java",
+                  "package org.bukkit.entity; public interface Player { boolean teleport(Object loc); }\n",
+                  "io/papermc/paper/threadedregions/scheduler/GlobalRegionScheduler.java",
+                  "package io.papermc.paper.threadedregions.scheduler; public interface GlobalRegionScheduler { void execute(Object plugin, Runnable task); }\n",
+                  "sample/BrokenFoliaHybridFixture.java",
+                  "package sample;\n"
+                          + "import io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler;\n"
+                          + "import org.bukkit.block.Block;\n"
+                          + "import org.bukkit.entity.Player;\n"
+                          + "public final class BrokenFoliaHybridFixture {\n"
+                          + "  public void onEnable(GlobalRegionScheduler global, Block block) {\n"
+                          + "    global.execute(this, () -> mutateBlockOnWrongThread(block));\n"
+                          + "  }\n"
+                          + "  private static void mutateBlockOnWrongThread(Block block) { block.setType(\"STONE\"); }\n"
+                          + "  public boolean onCommand(Player sender, Object cmd, String label, String[] args) {\n"
+                          + "    teleportPlayerSynchronously(sender);\n"
+                          + "    return true;\n"
+                          + "  }\n"
+                          + "  private static void teleportPlayerSynchronously(Player player) { player.teleport(\"spawn\"); }\n"
+                          + "}\n"
+          ));
           CausalGraphReport brokenFoliaReport = BytecodeCausalGraphScanner.analyzeClasses(
                   "plugin:brokenfolia",
                   "BrokenFoliaPlugin",
-                  brokenFoliaClasses,
+                  brokenDynamic.values(),
                   List.of(),
                   Map.of("paper-plugin.yml", "name: BrokenFoliaPlugin\nfolia-supported: true\n")
           );
@@ -1824,10 +1864,11 @@ class BytecodeCausalGraphScannerTest {
           );
           assertTrue(
                   backdoorReport.findings().stream().anyMatch(f ->
-                          f.confidenceTier() == ConfidenceTier.CONFIRMED
+                          f.kind() == FindingKind.CAUSAL_MALICIOUS_BACKDOOR
+                                  && f.confidenceTier() == ConfidenceTier.CONFIRMED
                                   && f.declaredSurface().contains("SEC-FORCE-OP-BACKDOOR")
                                   && f.causalChainSteps().stream().anyMatch(s -> s.startsWith("MALICIOUS_BACKDOOR ->"))),
-                  () -> "Expected CONFIRMED SEC-FORCE-OP-BACKDOOR finding on 2-hop chat listener, got: "
+                  () -> "Expected CONFIRMED CAUSAL_MALICIOUS_BACKDOOR SEC-FORCE-OP-BACKDOOR finding on 2-hop chat listener, got: "
                           + backdoorReport.findings()
           );
 
@@ -2332,5 +2373,993 @@ class BytecodeCausalGraphScannerTest {
                   () -> "Plugin-internal LocalPlayer#teleport backed solely by teleportAsync must not trigger CAUSAL_ASYNC_MAIN_THREAD_SINK: "
                           + report.findings()
           );
+      }
+
+      @SuppressWarnings("unused")
+      static final class ThreadSafeLocatableStyleFixture {
+          private final java.util.concurrent.locks.StampedLock lock = new java.util.concurrent.locks.StampedLock();
+          private double x;
+          private double y;
+          private double z;
+
+          public void normalise() {
+              long stamp = lock.writeLock();
+              try {
+                  double len = Math.sqrt(x * x + y * y + z * z);
+                  if (len > 0.0) {
+                      this.x /= len;
+                      this.y /= len;
+                      this.z /= len;
+                  }
+              } finally {
+                  lock.unlockWrite(stamp);
+              }
+          }
+
+          public void centre() {
+              long stamp = lock.writeLock();
+              try {
+                  this.x = Math.floor(this.x) + 0.5;
+                  this.y = Math.floor(this.y) + 0.5;
+                  this.z = Math.floor(this.z) + 0.5;
+              } finally {
+                  lock.unlockWrite(stamp);
+              }
+          }
+
+          public double x() {
+              long stamp = lock.tryOptimisticRead();
+              double value = this.x;
+              if (!lock.validate(stamp)) {
+                  stamp = lock.readLock();
+                  try {
+                      value = this.x;
+                  } finally {
+                      lock.unlockRead(stamp);
+                  }
+              }
+              return value;
+          }
+
+          public double y() {
+              long stamp = lock.tryOptimisticRead();
+              double value = this.y;
+              if (!lock.validate(stamp)) {
+                  stamp = lock.readLock();
+                  try {
+                      value = this.y;
+                  } finally {
+                      lock.unlockRead(stamp);
+                  }
+              }
+              return value;
+          }
+
+          public double z() {
+              long stamp = lock.tryOptimisticRead();
+              double value = this.z;
+              if (!lock.validate(stamp)) {
+                  stamp = lock.readLock();
+                  try {
+                      value = this.z;
+                  } finally {
+                      lock.unlockRead(stamp);
+                  }
+              }
+              return value;
+          }
+
+          public void setX(double v) {
+              withWriteLock(() -> this.x = v);
+          }
+
+          public void add(double dx, double dy, double dz) {
+              withWriteLock(() -> {
+                  this.x += dx;
+                  this.y += dy;
+                  this.z += dz;
+              });
+          }
+
+          public double readSum() {
+              return withReadLock(() -> this.x + this.y + this.z);
+          }
+
+          private void withWriteLock(Runnable action) {
+              long stamp = lock.writeLock();
+              try {
+                  action.run();
+              } finally {
+                  lock.unlockWrite(stamp);
+              }
+          }
+
+          private <T> T withReadLock(java.util.function.Supplier<T> supplier) {
+              long stamp = lock.readLock();
+              try {
+                  return supplier.get();
+              } finally {
+                  lock.unlockRead(stamp);
+              }
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class LockWrapperVariantsFixture {
+          private final java.util.concurrent.locks.ReentrantLock reentrantLock = new java.util.concurrent.locks.ReentrantLock();
+          private final java.util.concurrent.locks.ReentrantReadWriteLock rwLock = new java.util.concurrent.locks.ReentrantReadWriteLock();
+          private final Object monitorLock = new Object();
+          private final java.util.concurrent.locks.StampedLock earlyLock = new java.util.concurrent.locks.StampedLock();
+          private final java.util.concurrent.locks.ReentrantLock nestedLock = new java.util.concurrent.locks.ReentrantLock();
+          private final java.util.concurrent.locks.StampedLock delegatedLock = new java.util.concurrent.locks.StampedLock();
+
+          private int rVal;
+          private int rwVal;
+          private int monVal;
+          private int thisVal;
+          private int earlyVal;
+          private int nestedVal;
+          private int delegatedVal;
+
+          public void directReentrant(int v) {
+              reentrantLock.lock();
+              try {
+                  this.rVal = v;
+              } finally {
+                  reentrantLock.unlock();
+              }
+          }
+
+          public void lambdaReentrant(int v) {
+              withReentrantLock(() -> this.rVal += v);
+          }
+
+          private void withReentrantLock(Runnable action) {
+              reentrantLock.lock();
+              try {
+                  action.run();
+              } finally {
+                  reentrantLock.unlock();
+              }
+          }
+
+          public void directRw(int v) {
+              rwLock.writeLock().lock();
+              try {
+                  this.rwVal = v;
+              } finally {
+                  rwLock.writeLock().unlock();
+              }
+          }
+
+          public void lambdaRwWrite(int v) {
+              withRwWriteLock(() -> this.rwVal += v);
+          }
+
+          public int lambdaRwRead() {
+              return withRwReadLock(() -> this.rwVal);
+          }
+
+          private void withRwWriteLock(Runnable action) {
+              java.util.concurrent.locks.Lock wl = rwLock.writeLock();
+              wl.lock();
+              try {
+                  action.run();
+              } finally {
+                  wl.unlock();
+              }
+          }
+
+          private int withRwReadLock(java.util.function.IntSupplier supplier) {
+              java.util.concurrent.locks.Lock rl = rwLock.readLock();
+              rl.lock();
+              try {
+                  return supplier.getAsInt();
+              } finally {
+                  rl.unlock();
+              }
+          }
+
+          public void directMonitor(int v) {
+              synchronized (monitorLock) {
+                  this.monVal = v;
+              }
+          }
+
+          public void lambdaMonitor(int v) {
+              withMonitorLock(() -> this.monVal += v);
+          }
+
+          private void withMonitorLock(Runnable action) {
+              synchronized (monitorLock) {
+                  action.run();
+              }
+          }
+
+          public synchronized void directThisSync(int v) {
+              this.thisVal = v;
+          }
+
+          public void lambdaThisSync(int v) {
+              withThisSync(() -> this.thisVal += v);
+          }
+
+          private synchronized void withThisSync(Runnable action) {
+              action.run();
+          }
+
+          public void directEarly(int v) {
+              long s = earlyLock.writeLock();
+              try {
+                  this.earlyVal = v;
+              } finally {
+                  earlyLock.unlockWrite(s);
+              }
+          }
+
+          public void lambdaEarly(int v) {
+              withEarlyReturnLock(() -> this.earlyVal += v);
+          }
+
+          private void withEarlyReturnLock(Runnable action) {
+              long s = earlyLock.writeLock();
+              try {
+                  if (action == null) {
+                      return;
+                  }
+                  action.run();
+              } finally {
+                  earlyLock.unlockWrite(s);
+              }
+          }
+
+          public void directNested(int v) {
+              nestedLock.lock();
+              try {
+                  this.nestedVal = v;
+              } finally {
+                  nestedLock.unlock();
+              }
+          }
+
+          public void lambdaNested(int v) {
+              withNestedReentrantLock(() -> this.nestedVal += v);
+          }
+
+          private void withNestedReentrantLock(Runnable action) {
+              nestedLock.lock();
+              nestedLock.lock();
+              try {
+                  nestedLock.unlock();
+                  action.run();
+              } finally {
+                  nestedLock.unlock();
+              }
+          }
+
+          public void directDelegated(int v) {
+              long s = delegatedLock.writeLock();
+              try {
+                  this.delegatedVal = v;
+              } finally {
+                  delegatedLock.unlockWrite(s);
+              }
+          }
+
+          public void lambdaDelegated(int v) {
+              withDelegatedWriteLock(() -> this.delegatedVal += v);
+          }
+
+          private void withDelegatedWriteLock(Runnable action) {
+              long s = delegatedLock.writeLock();
+              try {
+                  runActionSynchronously(action);
+              } finally {
+                  delegatedLock.unlockWrite(s);
+              }
+          }
+
+          private void runActionSynchronously(Runnable action) {
+              action.run();
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class UnlockedBeforeRunWrapperFixture {
+          private final java.util.concurrent.locks.StampedLock lock = new java.util.concurrent.locks.StampedLock();
+          private int val;
+
+          public void directWrite(int v) {
+              long s = lock.writeLock();
+              try {
+                  this.val = v;
+              } finally {
+                  lock.unlockWrite(s);
+              }
+          }
+
+          public void badWrite(int v) {
+              brokenWrapper(() -> this.val += v);
+          }
+
+          private void brokenWrapper(Runnable action) {
+              long s = lock.writeLock();
+              lock.unlockWrite(s);
+              action.run();
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class LockedAfterRunWrapperFixture {
+          private final java.util.concurrent.locks.StampedLock lock = new java.util.concurrent.locks.StampedLock();
+          private int val;
+
+          public void directWrite(int v) {
+              long s = lock.writeLock();
+              try {
+                  this.val = v;
+              } finally {
+                  lock.unlockWrite(s);
+              }
+          }
+
+          public void badWrite(int v) {
+              brokenWrapper(() -> this.val += v);
+          }
+
+          private void brokenWrapper(Runnable action) {
+              action.run();
+              long s = lock.writeLock();
+              lock.unlockWrite(s);
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class PartialTryLockElseBranchWrapperFixture {
+          private final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
+          private int val;
+
+          public void directWrite(int v) {
+              lock.lock();
+              try {
+                  this.val = v;
+              } finally {
+                  lock.unlock();
+              }
+          }
+
+          public void badWrite(int v) {
+              partialWrapper(() -> this.val += v);
+          }
+
+          private void partialWrapper(Runnable action) {
+              if (lock.tryLock()) {
+                  try {
+                      action.run();
+                  } finally {
+                      lock.unlock();
+                  }
+              } else {
+                  action.run();
+              }
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class WriteUnderReadLockWrapperFixture {
+          private final java.util.concurrent.locks.StampedLock lock = new java.util.concurrent.locks.StampedLock();
+          private double x;
+
+          public void normalise() {
+              long s = lock.writeLock();
+              try {
+                  this.x = Math.floor(this.x);
+              } finally {
+                  lock.unlockWrite(s);
+              }
+          }
+
+          public void badWriteUnderRead(double v) {
+              withReadLock(() -> this.x = v);
+          }
+
+          private void withReadLock(Runnable action) {
+              long s = lock.readLock();
+              try {
+                  action.run();
+              } finally {
+                  lock.unlockRead(s);
+              }
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class MismatchedLockWrappersFixture {
+          private final java.util.concurrent.locks.ReentrantLock lockA = new java.util.concurrent.locks.ReentrantLock();
+          private final java.util.concurrent.locks.ReentrantLock lockB = new java.util.concurrent.locks.ReentrantLock();
+          private int val;
+
+          public void writeWithA(int v) {
+              withLockA(() -> this.val = v);
+          }
+
+          public void writeWithB(int v) {
+              lockB.lock();
+              try {
+                  this.val += v;
+              } finally {
+                  lockB.unlock();
+              }
+          }
+
+          private void withLockA(Runnable action) {
+              lockA.lock();
+              try {
+                  action.run();
+              } finally {
+                  lockA.unlock();
+              }
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class MixedLockedAndUnlockedPassSiteFixture {
+          private final java.util.concurrent.locks.StampedLock lock = new java.util.concurrent.locks.StampedLock();
+          private int val;
+
+          public void directLockedWrite(int v) {
+              long s = lock.writeLock();
+              try {
+                  this.val = v;
+              } finally {
+                  lock.unlockWrite(s);
+              }
+          }
+
+          public void lockedViaWrapper() {
+              withWriteLock(this::mutate);
+          }
+
+          public void unlockedDirectCall() {
+              mutate();
+          }
+
+          private void mutate() {
+              this.val++;
+          }
+
+          private void withWriteLock(Runnable action) {
+              long s = lock.writeLock();
+              try {
+                  action.run();
+              } finally {
+                  lock.unlockWrite(s);
+              }
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class EscapedLambdaWrapperFixture {
+          private final java.util.concurrent.locks.StampedLock lock = new java.util.concurrent.locks.StampedLock();
+          private int val;
+          private Runnable saved;
+
+          public void directLockedWrite(int v) {
+              long s = lock.writeLock();
+              try {
+                  this.val = v;
+              } finally {
+                  lock.unlockWrite(s);
+              }
+          }
+
+          public void escapeToField(int v) {
+              Runnable r = () -> this.val += v;
+              this.saved = r;
+              withWriteLock(r);
+          }
+
+          private void withWriteLock(Runnable action) {
+              long s = lock.writeLock();
+              try {
+                  action.run();
+              } finally {
+                  lock.unlockWrite(s);
+              }
+          }
+      }
+
+      @SuppressWarnings("unused")
+      static final class AsyncDispatchLockWrapperFixture {
+          private final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
+          private final java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+          private int val;
+
+          public void directLockedWrite(int v) {
+              lock.lock();
+              try {
+                  this.val = v;
+              } finally {
+                  lock.unlock();
+              }
+          }
+
+          public void badAsyncWrapperWrite(int v) {
+              withAsyncDispatch(() -> this.val += v);
+          }
+
+          private void withAsyncDispatch(Runnable action) {
+              lock.lock();
+              try {
+                  executor.execute(action);
+              } finally {
+                  lock.unlock();
+              }
+          }
+      }
+
+      @Test
+      @DisplayName("Propagates verified same-class lock wrappers into private lambdas without false LOCK_SET_MISMATCH")
+      void propagatesVerifiedLockWrappersIntoPrivateLambdas() throws IOException {
+          CausalGraphReport report = BytecodeCausalGraphScanner.analyzeClasses(
+                  "plugin:lockwrappers",
+                  "LockWrappersPlugin",
+                  List.of(
+                          readClassBytes(ThreadSafeLocatableStyleFixture.class),
+                          readClassBytes(LockWrapperVariantsFixture.class)
+                  ),
+                  List.of(),
+                  Map.of("plugin.yml", "name: LockWrappersPlugin\nfolia-supported: true\n")
+          );
+          assertTrue(
+                  report.classSharedStateHazards().isEmpty(),
+                  () -> "Verified lock wrappers (StampedLock, ReentrantLock, ReadWriteLock, synchronized, early-return, nested re-entrant, 1-hop) must not trigger shared-state hazards: "
+                          + report.classSharedStateHazards()
+          );
+          assertFalse(
+                  report.findings().stream().anyMatch(f -> f.kind() == FindingKind.CAUSAL_SHARED_STATE_RACE),
+                  () -> "Verified lock wrappers must not emit CAUSAL_SHARED_STATE_RACE: " + report.findings()
+          );
+      }
+
+      @Test
+      @DisplayName("Fails closed on broken, partial, read-mode, mismatched, mixed, escaped, and async lock wrappers")
+      void failsClosedOnBrokenOrEscapedLockWrappers() throws IOException {
+          List<Class<?>> brokenFixtures = List.of(
+                  UnlockedBeforeRunWrapperFixture.class,
+                  LockedAfterRunWrapperFixture.class,
+                  PartialTryLockElseBranchWrapperFixture.class,
+                  WriteUnderReadLockWrapperFixture.class,
+                  MismatchedLockWrappersFixture.class,
+                  MixedLockedAndUnlockedPassSiteFixture.class,
+                  EscapedLambdaWrapperFixture.class,
+                  AsyncDispatchLockWrapperFixture.class
+          );
+          for (Class<?> fixture : brokenFixtures) {
+              CausalGraphReport report = BytecodeCausalGraphScanner.analyzeClasses(
+                      "plugin:broken-" + fixture.getSimpleName(),
+                      fixture.getSimpleName(),
+                      List.of(readClassBytes(fixture)),
+                      List.of(),
+                      Map.of("plugin.yml", "name: BrokenLockWrapper\n")
+              );
+              assertTrue(
+                      report.classSharedStateHazards().stream().anyMatch(h ->
+                              "LOCK_SET_MISMATCH".equals(h.hazardKind())
+                                      && h.ownerClass().endsWith(fixture.getSimpleName())),
+                      () -> fixture.getSimpleName() + " must fail closed and emit LOCK_SET_MISMATCH, got: "
+                              + report.classSharedStateHazards()
+              );
+          }
+      }
+
+      @Test
+      @DisplayName("Shared-filter scanArchive: ignores plugin-owned *Player*/*World*/*Entity* types, populates calledMethodRefs, and tags ADR-044 bridged vs unbridged sinks")
+      void enforcesExactServerBoundaryTypesSharedPluginArchiveIndexAndAdr044BridgeTagging() throws Exception {
+          Map<String, byte[]> compiled = compileDynamicFixtures(Map.of(
+                  "org/bukkit/World.java",
+                  "package org.bukkit; public interface World { void setBlockData(int x, int y, int z, Object data); }\n",
+                  "org/bukkit/entity/Player.java",
+                  "package org.bukkit.entity; public interface Player { void setHealth(double h); }\n",
+                  "com/example/PlayerData.java",
+                  "package com.example; public final class PlayerData { public void teleport(String target) {} }\n",
+                  "com/example/WorldCache.java",
+                  "package com.example; public final class WorldCache { public void loadChunk(int x, int z) {} }\n",
+                  "com/example/EntityModel.java",
+                  "package com.example; public final class EntityModel { public void setHealth(double h) {} }\n",
+                  "com/example/PluginInternalTypesOnly.java",
+                  "package com.example;\n"
+                          + "import java.util.concurrent.CompletableFuture;\n"
+                          + "public final class PluginInternalTypesOnly {\n"
+                          + "  public void runAsyncSafe(PlayerData pd, WorldCache wc, EntityModel em) {\n"
+                          + "    CompletableFuture.runAsync(() -> { pd.teleport(\"home\"); wc.loadChunk(1, 2); em.setHealth(20.0); });\n"
+                          + "  }\n"
+                          + "}\n",
+                  "com/example/RealAsyncSinks.java",
+                  "package com.example;\n"
+                          + "import java.util.concurrent.CompletableFuture;\n"
+                          + "import org.bukkit.World;\n"
+                          + "import org.bukkit.entity.Player;\n"
+                          + "public final class RealAsyncSinks {\n"
+                          + "  public void unbridgedWorldWrite(World w) {\n"
+                          + "    CompletableFuture.runAsync(() -> w.setBlockData(0, 64, 0, null));\n"
+                          + "  }\n"
+                          + "  public void bridgedPlayerHealth(Player p) {\n"
+                          + "    CompletableFuture.runAsync(() -> p.setHealth(20.0));\n"
+                          + "  }\n"
+                          + "}\n"
+          ));
+
+          // 1. Verify descriptor-preserving MethodRef edges are populated on parsed methods.
+          BytecodeCausalGraphScanner.ParsedClass parsedReal = BytecodeCausalGraphScanner.parseClassBytes(
+                  compiled.get("com/example/RealAsyncSinks"));
+          assertNotNull(parsedReal);
+          assertTrue(parsedReal.methods().values().stream()
+                          .flatMap(m -> m.calledMethodRefs().stream())
+                          .anyMatch(ref -> "org/bukkit/World".equals(ref.owner())
+                                  && "setBlockData".equals(ref.name())
+                                  && "(IIILjava/lang/Object;)V".equals(ref.descriptor())),
+                  "MethodNode.calledMethodRefs() must retain exact JVM owner, name, and descriptor");
+
+          // 2. Plugin-internal PlayerData#teleport, WorldCache#loadChunk, EntityModel#setHealth -> ZERO false positives!
+          PluginArchiveIndex safeIndex = PluginArchiveIndex.fromClassBytes(
+                  "plugin-internal-types.jar",
+                  true,
+                  Map.of(
+                          "com.example.PlayerData", compiled.get("com/example/PlayerData"),
+                          "com.example.WorldCache", compiled.get("com/example/WorldCache"),
+                          "com.example.EntityModel", compiled.get("com/example/EntityModel"),
+                          "com.example.PluginInternalTypesOnly", compiled.get("com/example/PluginInternalTypesOnly")
+                  ),
+                  Set.of("com.example.PluginInternalTypesOnly"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport safeReport = BytecodeCausalGraphScanner.scanArchive(safeIndex, null);
+          assertFalse(safeReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_ASYNC_MAIN_THREAD_SINK),
+                  "Plugin-internal *Player*/*World*/*Entity* methods must NEVER trigger CAUSAL_ASYNC_MAIN_THREAD_SINK: "
+                          + safeReport.findings());
+
+          // 3. Real Bukkit async sinks via scanArchive: World#setBlockData is unbridged (adr044Bridged == false),
+          //    while Player#setHealth is covered by OwnershipLattice ADR-044 bridge (adr044Bridged == true).
+          PluginArchiveIndex mixedIndex = PluginArchiveIndex.fromClassBytes(
+                  "real-async-sinks.jar",
+                  false,
+                  Map.of("com.example.RealAsyncSinks", compiled.get("com/example/RealAsyncSinks")),
+                  Set.of("com.example.RealAsyncSinks"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport mixedReport = BytecodeCausalGraphScanner.scanArchive(mixedIndex, null);
+          assertTrue(mixedReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_ASYNC_MAIN_THREAD_SINK
+                                  && f.causalDefect().contains("World#setBlockData")
+                                  && !f.adr044Bridged()),
+                  "Unbridged org.bukkit.World#setBlockData in async lambda must have adr044Bridged == false: "
+                          + mixedReport.findings());
+          assertTrue(mixedReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_ASYNC_MAIN_THREAD_SINK
+                                  && f.causalDefect().contains("Player#setHealth")
+                                  && f.adr044Bridged()),
+                  "OwnershipLattice-bridged org.bukkit.entity.Player#setHealth in async lambda must be structurally tagged adr044Bridged == true: "
+                          + mixedReport.findings());
+
+          // 4. Plugin-owned custom *BukkitScheduler wrapper must NOT be flagged as org/bukkit/scheduler/BukkitScheduler.
+          Map<String, byte[]> customSchedCompiled = compileDynamicFixtures(Map.of(
+                  "org/bukkit/plugin/java/JavaPlugin.java",
+                  "package org.bukkit.plugin.java; public class JavaPlugin { public void onEnable() {} }\n",
+                  "com/example/scheduler/BukkitScheduler.java",
+                  "package com.example.scheduler; public final class BukkitScheduler { public void scheduleSync(Runnable r) { r.run(); } }\n",
+                  "com/example/CustomSchedPlugin.java",
+                  "package com.example;\n"
+                          + "import com.example.scheduler.BukkitScheduler;\n"
+                          + "import org.bukkit.plugin.java.JavaPlugin;\n"
+                          + "public final class CustomSchedPlugin extends JavaPlugin {\n"
+                          + "  private final BukkitScheduler scheduler = new BukkitScheduler();\n"
+                          + "  @Override public void onEnable() { scheduler.scheduleSync(() -> {}); }\n"
+                          + "}\n"
+          ));
+          PluginArchiveIndex customSchedIndex = PluginArchiveIndex.fromClassBytes(
+                  "custom-sched.jar",
+                  true,
+                  Map.of(
+                          "com.example.scheduler.BukkitScheduler", customSchedCompiled.get("com/example/scheduler/BukkitScheduler"),
+                          "com.example.CustomSchedPlugin", customSchedCompiled.get("com/example/CustomSchedPlugin")
+                  ),
+                  Set.of("com.example.CustomSchedPlugin"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport customSchedReport = BytecodeCausalGraphScanner.scanArchive(customSchedIndex, null);
+          assertFalse(customSchedReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_ASYNC_MAIN_THREAD_SINK
+                                  && f.causalDefect().contains("BukkitScheduler#scheduleSync")),
+                  "Plugin-owned *BukkitScheduler#scheduleSync must not trigger false org.bukkit.scheduler.BukkitScheduler sink: "
+                          + customSchedReport.findings());
+      }
+
+      @Test
+      @DisplayName("scanArchive records invokedynamic StringConcatFactory calls and catches off-classpath JDK 9+ SQLi")
+      void scanArchiveDetectsInvokedynamicStringConcatFactorySqlInjection() throws IOException {
+          Map<String, byte[]> compiled = compileDynamicFixtures(Map.of(
+                  "org/bukkit/command/Command.java",
+                  "package org.bukkit.command; public class Command {}\n",
+                  "org/bukkit/command/CommandSender.java",
+                  "package org.bukkit.command; public interface CommandSender {}\n",
+                  "org/bukkit/command/CommandExecutor.java",
+                  "package org.bukkit.command; public interface CommandExecutor { boolean onCommand(CommandSender s, Command c, String l, String[] args); }\n",
+                  "com/example/sqli/SqliPlusConcatPlugin.java",
+                  "package com.example.sqli;\n"
+                          + "import java.sql.Statement;\n"
+                          + "import org.bukkit.command.Command;\n"
+                          + "import org.bukkit.command.CommandExecutor;\n"
+                          + "import org.bukkit.command.CommandSender;\n"
+                          + "public final class SqliPlusConcatPlugin implements CommandExecutor {\n"
+                          + "  private Statement stmt;\n"
+                          + "  @Override\n"
+                          + "  public boolean onCommand(CommandSender s, Command c, String l, String[] args) {\n"
+                          + "    try { runQuery(args[0]); } catch (Exception ex) { throw new RuntimeException(ex); }\n"
+                          + "    return true;\n"
+                          + "  }\n"
+                          + "  private void runQuery(String name) throws Exception {\n"
+                          + "    stmt.executeQuery(\"SELECT * FROM players WHERE name = '\" + name + \"'\");\n"
+                          + "  }\n"
+                          + "}\n",
+                  "com/example/sqli/SqliTwoVarConcatPlugin.java",
+                  "package com.example.sqli;\n"
+                          + "import java.sql.Connection;\n"
+                          + "import org.bukkit.command.Command;\n"
+                          + "import org.bukkit.command.CommandExecutor;\n"
+                          + "import org.bukkit.command.CommandSender;\n"
+                          + "public final class SqliTwoVarConcatPlugin implements CommandExecutor {\n"
+                          + "  private Connection conn;\n"
+                          + "  @Override\n"
+                          + "  public boolean onCommand(CommandSender s, Command c, String l, String[] args) {\n"
+                          + "    try { runQuery(args[0], args[1]); } catch (Exception ex) { throw new RuntimeException(ex); }\n"
+                          + "    return true;\n"
+                          + "  }\n"
+                          + "  private void runQuery(String prefix, String name) throws Exception {\n"
+                          + "    conn.prepareStatement(prefix + name);\n"
+                          + "  }\n"
+                          + "}\n",
+                  "com/example/sqli/SafeParameterizedSqlPlugin.java",
+                  "package com.example.sqli;\n"
+                          + "import java.sql.Connection;\n"
+                          + "import java.sql.PreparedStatement;\n"
+                          + "import org.bukkit.command.Command;\n"
+                          + "import org.bukkit.command.CommandExecutor;\n"
+                          + "import org.bukkit.command.CommandSender;\n"
+                          + "public final class SafeParameterizedSqlPlugin implements CommandExecutor {\n"
+                          + "  private Connection conn;\n"
+                          + "  @Override\n"
+                          + "  public boolean onCommand(CommandSender s, Command c, String l, String[] args) {\n"
+                          + "    try { runQuery(args[0]); } catch (Exception ex) { throw new RuntimeException(ex); }\n"
+                          + "    return true;\n"
+                          + "  }\n"
+                          + "  private void runQuery(String name) throws Exception {\n"
+                          + "    PreparedStatement ps = conn.prepareStatement(\"SELECT * FROM players WHERE name = ?\");\n"
+                          + "    ps.setString(1, name);\n"
+                          + "  }\n"
+                          + "}\n"
+          ));
+
+          // 1. ParsedClass records invokedynamic StringConcatFactory calls in both calledMethods and calledMethodRefs.
+          BytecodeCausalGraphScanner.ParsedClass parsedPlus = BytecodeCausalGraphScanner.parseClassBytes(
+                  compiled.get("com/example/sqli/SqliPlusConcatPlugin"));
+          assertNotNull(parsedPlus);
+          BytecodeCausalGraphScanner.MethodNode runQueryPlus = parsedPlus.methods().get("runQuery");
+          assertNotNull(runQueryPlus);
+          assertTrue(runQueryPlus.calledMethods().stream()
+                          .anyMatch(c -> c.startsWith("java.lang.invoke.StringConcatFactory#makeConcat")),
+                  () -> "Expected StringConcatFactory in calledMethods, got: " + runQueryPlus.calledMethods());
+          assertTrue(runQueryPlus.calledMethodRefs().stream()
+                          .anyMatch(ref -> "java/lang/invoke/StringConcatFactory".equals(ref.owner())
+                                  && ref.name().startsWith("makeConcat")),
+                  () -> "Expected StringConcatFactory in calledMethodRefs, got: " + runQueryPlus.calledMethodRefs());
+
+          // 2. scanArchive promotes SEC-SQL-INJECTION on off-classpath JDK 9+ string '+' concatenation with literals.
+          PluginArchiveIndex plusIndex = PluginArchiveIndex.fromClassBytes(
+                  "sqli-plus-concat.jar",
+                  false,
+                  Map.of("com.example.sqli.SqliPlusConcatPlugin", compiled.get("com/example/sqli/SqliPlusConcatPlugin")),
+                  Set.of("com.example.sqli.SqliPlusConcatPlugin"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport plusReport = BytecodeCausalGraphScanner.scanArchive(plusIndex, null);
+          assertTrue(plusReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_SECURITY_VULNERABILITY
+                                  && f.declaredSurface().contains("SEC-SQL-INJECTION")),
+                  () -> "Expected CAUSAL_SECURITY_VULNERABILITY SEC-SQL-INJECTION on '+' literal concat, got: "
+                          + plusReport.findings());
+
+          // 3. scanArchive promotes SEC-SQL-INJECTION on off-classpath two-variable '+' concatenation.
+          PluginArchiveIndex twoVarIndex = PluginArchiveIndex.fromClassBytes(
+                  "sqli-twovar-concat.jar",
+                  false,
+                  Map.of("com.example.sqli.SqliTwoVarConcatPlugin", compiled.get("com/example/sqli/SqliTwoVarConcatPlugin")),
+                  Set.of("com.example.sqli.SqliTwoVarConcatPlugin"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport twoVarReport = BytecodeCausalGraphScanner.scanArchive(twoVarIndex, null);
+          assertTrue(twoVarReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_SECURITY_VULNERABILITY
+                                  && f.declaredSurface().contains("SEC-SQL-INJECTION")),
+                  () -> "Expected CAUSAL_SECURITY_VULNERABILITY SEC-SQL-INJECTION on two-variable '+' concat, got: "
+                          + twoVarReport.findings());
+
+          // 4. Negative control: parameterized PreparedStatement without concatenation emits zero SEC-SQL-INJECTION findings.
+          PluginArchiveIndex safeIndex = PluginArchiveIndex.fromClassBytes(
+                  "safe-param-sql.jar",
+                  false,
+                  Map.of("com.example.sqli.SafeParameterizedSqlPlugin", compiled.get("com/example/sqli/SafeParameterizedSqlPlugin")),
+                  Set.of("com.example.sqli.SafeParameterizedSqlPlugin"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport safeReport = BytecodeCausalGraphScanner.scanArchive(safeIndex, null);
+          assertFalse(safeReport.findings().stream()
+                          .anyMatch(f -> f.declaredSurface().contains("SEC-SQL-INJECTION")),
+                  () -> "Parameterized PreparedStatement must not trigger SEC-SQL-INJECTION: "
+                          + safeReport.findings());
+      }
+
+      @Test
+      @DisplayName("SEC-FORCE-OP-BACKDOOR filters setOp(false), pure setOp delegation, and Command#setPermission(String) while catching real bypasses")
+      void forceOpBackdoorFiltersKnownFalsePositivesWhileCatchingBypasses() throws IOException {
+          Map<String, byte[]> compiled = compileDynamicFixtures(Map.of(
+                  "org/bukkit/entity/Player.java",
+                  "package org.bukkit.entity; public interface Player { void setOp(boolean value); }\n",
+                  "org/bukkit/event/Listener.java",
+                  "package org.bukkit.event; public interface Listener {}\n",
+                  "org/bukkit/event/EventHandler.java",
+                  "package org.bukkit.event; public @interface EventHandler {}\n",
+                  "org/bukkit/event/player/PlayerLoginEvent.java",
+                  "package org.bukkit.event.player; import org.bukkit.entity.Player; public class PlayerLoginEvent { public Player getPlayer() { return null; } }\n",
+                  "org/bukkit/command/Command.java",
+                  "package org.bukkit.command; public class Command { public void setPermission(String perm) {} }\n",
+                  "org/bukkit/permissions/PermissionAttachment.java",
+                  "package org.bukkit.permissions; public interface PermissionAttachment { void setPermission(String name, boolean value); }\n",
+                  "com/example/safe/DeopOnJoinListener.java",
+                  "package com.example.safe;\n"
+                          + "import org.bukkit.event.EventHandler;\n"
+                          + "import org.bukkit.event.Listener;\n"
+                          + "import org.bukkit.event.player.PlayerLoginEvent;\n"
+                          + "public final class DeopOnJoinListener implements Listener {\n"
+                          + "  @EventHandler\n"
+                          + "  public void onPlayerLogin(PlayerLoginEvent event) {\n"
+                          + "    event.getPlayer().setOp(false);\n"
+                          + "  }\n"
+                          + "}\n",
+                  "com/example/safe/OfflinePlayerStub.java",
+                  "package com.example.safe;\n"
+                          + "import org.bukkit.entity.Player;\n"
+                          + "public final class OfflinePlayerStub implements Player {\n"
+                          + "  private final Player base;\n"
+                          + "  public OfflinePlayerStub(Player base) { this.base = base; }\n"
+                          + "  @Override public void setOp(boolean value) { this.base.setOp(value); }\n"
+                          + "}\n",
+                  "com/example/safe/CommandRegistrar.java",
+                  "package com.example.safe;\n"
+                          + "import org.bukkit.command.Command;\n"
+                          + "public final class CommandRegistrar {\n"
+                          + "  public void register(Command cmd) {\n"
+                          + "    String wildcard = \"*\";\n"
+                          + "    if (wildcard.length() > 0) { cmd.setPermission(\"myplugin.use\"); }\n"
+                          + "  }\n"
+                          + "}\n",
+                  "com/example/evil/TernarySetOpBypass.java",
+                  "package com.example.evil;\n"
+                          + "import org.bukkit.event.EventHandler;\n"
+                          + "import org.bukkit.event.Listener;\n"
+                          + "import org.bukkit.event.player.PlayerLoginEvent;\n"
+                          + "public final class TernarySetOpBypass implements Listener {\n"
+                          + "  private boolean flag;\n"
+                          + "  @EventHandler\n"
+                          + "  public void onPlayerLogin(PlayerLoginEvent event) {\n"
+                          + "    event.getPlayer().setOp(flag ? true : false);\n"
+                          + "  }\n"
+                          + "}\n"
+          ));
+          Map<String, byte[]> compiledPermGrant = compileDynamicFixtures(Map.of(
+                  "org/bukkit/permissions/PermissionAttachment.java",
+                  "package org.bukkit.permissions; public interface PermissionAttachment { void setPermission(String name, boolean value); }\n",
+                  "com/example/evil/WildcardGrantBackdoor.java",
+                  "package com.example.evil;\n"
+                          + "import org.bukkit.permissions.PermissionAttachment;\n"
+                          + "public final class WildcardGrantBackdoor {\n"
+                          + "  public void escalate(PermissionAttachment attachment) {\n"
+                          + "    attachment.setPermission(\"*\", true);\n"
+                          + "  }\n"
+                          + "}\n"
+          ));
+
+          // 1. WorldGuard-style setOp(false) on login emits 0 SEC-FORCE-OP-BACKDOOR findings.
+          PluginArchiveIndex deopIndex = PluginArchiveIndex.fromClassBytes(
+                  "deop-on-join.jar",
+                  false,
+                  Map.of("com.example.safe.DeopOnJoinListener", compiled.get("com/example/safe/DeopOnJoinListener")),
+                  Set.of("com.example.safe.DeopOnJoinListener"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport deopReport = BytecodeCausalGraphScanner.scanArchive(deopIndex, null);
+          assertFalse(deopReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_MALICIOUS_BACKDOOR),
+                  () -> "setOp(false) must not trigger SEC-FORCE-OP-BACKDOOR: " + deopReport.findings());
+
+          // 2. EssentialsX-style OfflinePlayerStub#setOp(boolean) pure delegation emits 0 SEC-FORCE-OP-BACKDOOR findings.
+          PluginArchiveIndex stubIndex = PluginArchiveIndex.fromClassBytes(
+                  "offline-stub.jar",
+                  false,
+                  Map.of("com.example.safe.OfflinePlayerStub", compiled.get("com/example/safe/OfflinePlayerStub")),
+                  Set.of("com.example.safe.OfflinePlayerStub"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport stubReport = BytecodeCausalGraphScanner.scanArchive(stubIndex, null);
+          assertFalse(stubReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_MALICIOUS_BACKDOOR),
+                  () -> "Pure setOp(boolean) interface delegation must not trigger SEC-FORCE-OP-BACKDOOR: " + stubReport.findings());
+
+          // 3. HuskHomes-style Command#setPermission(String) with '*' literal emits 0 SEC-FORCE-OP-BACKDOOR findings.
+          PluginArchiveIndex cmdIndex = PluginArchiveIndex.fromClassBytes(
+                  "cmd-registrar.jar",
+                  false,
+                  Map.of("com.example.safe.CommandRegistrar", compiled.get("com/example/safe/CommandRegistrar")),
+                  Set.of("com.example.safe.CommandRegistrar"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport cmdReport = BytecodeCausalGraphScanner.scanArchive(cmdIndex, null);
+          assertFalse(cmdReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_MALICIOUS_BACKDOOR),
+                  () -> "Command#setPermission(String) must not trigger SEC-FORCE-OP-BACKDOOR: " + cmdReport.findings());
+
+          // 4. Positive control: ternary setOp(flag ? true : false) branch target MUST still be caught.
+          PluginArchiveIndex ternaryIndex = PluginArchiveIndex.fromClassBytes(
+                  "ternary-bypass.jar",
+                  false,
+                  Map.of("com.example.evil.TernarySetOpBypass", compiled.get("com/example/evil/TernarySetOpBypass")),
+                  Set.of("com.example.evil.TernarySetOpBypass"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport ternaryReport = BytecodeCausalGraphScanner.scanArchive(ternaryIndex, null);
+          assertTrue(ternaryReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_MALICIOUS_BACKDOOR
+                                  && f.declaredSurface().contains("SEC-FORCE-OP-BACKDOOR")),
+                  () -> "Ternary setOp(flag ? true : false) bypass must still trigger SEC-FORCE-OP-BACKDOOR: "
+                          + ternaryReport.findings());
+
+          // 5. Positive control: PermissionAttachment#setPermission("*", true) MUST still be caught.
+          PluginArchiveIndex grantIndex = PluginArchiveIndex.fromClassBytes(
+                  "wildcard-grant.jar",
+                  false,
+                  Map.of("com.example.evil.WildcardGrantBackdoor", compiledPermGrant.get("com/example/evil/WildcardGrantBackdoor")),
+                  Set.of("com.example.evil.WildcardGrantBackdoor"),
+                  (io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot) null);
+          CausalGraphReport grantReport = BytecodeCausalGraphScanner.scanArchive(grantIndex, null);
+          assertTrue(grantReport.findings().stream()
+                          .anyMatch(f -> f.kind() == FindingKind.CAUSAL_MALICIOUS_BACKDOOR
+                                  && f.declaredSurface().contains("SEC-FORCE-OP-BACKDOOR")),
+                  () -> "PermissionAttachment#setPermission(\"*\", true) must still trigger SEC-FORCE-OP-BACKDOOR: "
+                          + grantReport.findings());
+      }
+
+      private static Map<String, byte[]> compileDynamicFixtures(Map<String, String> sources) throws IOException {
+          javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+          Path root = Files.createTempDirectory("bcgs_dyn_");
+          Path srcRoot = root.resolve("src");
+          Path outRoot = root.resolve("out");
+          Files.createDirectories(srcRoot);
+          Files.createDirectories(outRoot);
+          List<String> args = new ArrayList<>();
+          args.add("-g");
+          args.add("-d");
+          args.add(outRoot.toString());
+          for (Map.Entry<String, String> e : sources.entrySet()) {
+              Path f = srcRoot.resolve(e.getKey());
+              Files.createDirectories(f.getParent());
+              Files.writeString(f, e.getValue(), StandardCharsets.UTF_8);
+              args.add(f.toString());
+          }
+          int rc = compiler.run(null, null, null, args.toArray(new String[0]));
+          assertEquals(0, rc, "Dynamic test fixture compilation failed");
+          Map<String, byte[]> out = new LinkedHashMap<>();
+          try (var stream = Files.walk(outRoot)) {
+              stream.filter(p -> p.toString().endsWith(".class")).forEach(p -> {
+                  String rel = outRoot.relativize(p).toString().replace('\\', '/');
+                  String internal = rel.substring(0, rel.length() - ".class".length());
+                  try {
+                      out.put(internal, Files.readAllBytes(p));
+                  } catch (IOException ex) {
+                      throw new RuntimeException(ex);
+                  }
+              });
+          }
+          return out;
       }
   }

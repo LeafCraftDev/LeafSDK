@@ -221,28 +221,4 @@ Entries in the *Open* section are ordered by **priority** (highest first): runti
 - **Impact:** Running `scripts/tests/test_build_front_pages.py` fails 1 of 57 tests on that outdated negative assertion while `build_front_pages.py --all` passes cleanly.
 - **Suggested next step:** Update `test_adr126_release_workflows_and_support_bot_manifest` in `scripts/tests/test_build_front_pages.py` to expect `leafsleuth:` alongside the other published products.
 
-### 2026-12-11 - `Wave2AdrCompletionTest#backpressurePacesGenerationRateWithoutShrinkingSendDistance` flakes when test JVM heap >= 85%
-
-- **Severity:** Low
-- **Status:** Open
-- **Discovered during:** `GoldLeafTestSuite` verification after streaming default promotion
-- **Location:** `GoldLeaf/folia-server/src/test/java/dev/leafcraft/goldleaf/Wave2AdrCompletionTest.java` lines 73–99
-- **Symptom / hypothesis:** `backpressurePacesGenerationRateWithoutShrinkingSendDistance` evaluates `AdaptiveChunkGenBackpressure.DEFAULT` against live test-JVM heap occupancy; if prior tests in the same JUnit worker temporarily push live heap `>= 0.85` (`chunkGenHeapHardRatio`), `evaluateOrDefault` legitimately returns `0L`, tripping `assertTrue(pacedMaxGens >= 1L && pacedMaxGens < 16L)`.
-- **Impact:** Occasional non-deterministic failure in `GoldLeafTestSuite` under heavy JUnit JVM heap usage (passes cleanly on fresh `--rerun-tasks` run).
-- **Suggested next step:** Construct an isolated `AdaptiveChunkGenBackpressure` with a deterministic heap-occupancy supplier (e.g., `() -> 0.50D`) or test against the deterministic constructor instead of live `Runtime` heap in `Wave2AdrCompletionTest`.
-
-### 2026-12-13 - `ThreadingBootstrapRegistrar` resets `EntitySleepSpi` when `ticklessEntityScheduling=false`, disabling `ConfinedMobEpochFolder` fallback
-
-- **Severity:** Medium
-- **Status:** Open
-- **Discovered during:** `goldleaf-ADR-046` Gate 1A regression run (`TicklessEntitySchedulerParityTest#consolidatedEntitySleepSpiFallbackConfinedMobFoldingAndWakeParity`)
-- **Location:** `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/threading/ThreadingBootstrapRegistrar.java` lines 108–112
-- **Symptom / hypothesis:** When `config.entities.ticklessEntityScheduling == false` and `config.entities.confinedMobEpochFolding == true`, `ThreadingBootstrapRegistrar.register` calls `EntitySleepSpi.resetDefault()`, leaving no provider registered to invoke the fallback `ConfinedMobEpochFolder` through `EntitySleepSpi.onPostMobAiStep` / `shouldSkipMobAiStep`.
-- **Impact:** `TicklessEntitySchedulerParityTest#consolidatedEntitySleepSpiFallbackConfinedMobFoldingAndWakeParity` fails at line 798 (`cow.goldleaf$confinedFoldState` remains `null`), and operators who disable tickless scheduling lose `ConfinedMobEpochFolder` fallback folding.
-- **Suggested next step:** Register the `TicklessEntityScheduler` provider even when `ticklessEntityScheduling == false` (with `enabled = false` and `confinedMobEpochFolding` active), or register a lightweight fallback `EntitySleepSpi.Provider` delegating to `ConfinedMobEpochFolder`.
-
 <!-- Append new entries above this comment, ordered by priority (highest severity first). Resolved entries are deleted, not archived. -->
-
-
-
-- **2026-12-14 / GoldLeaf 8-region efficiency harness:** `GoldLeaf/folia-server/src/minecraft/java/net/minecraft/world/ticks/LevelTicks.java:84` (`LevelTicks#split`) — Spawning entities via `RegionScheduler.execute` into 8 un-ticketed chunks simultaneously before any players join triggered `NullPointerException: Cannot read field "allContainers" because Long2ReferenceOpenHashMap.get(long) is null` during immediate Folia region split/unload (`1`-core test). Impact: crashes region scheduler if a plugin populates multiple un-ticketed regions that unload and split immediately. Suggested next step: guard `into == null` / verify chunk-to-region map ownership in `LevelTicks#split` with a targeted Folia region-split unit test.

@@ -300,7 +300,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
         Files.write(lcaFile, crashedWithTail);
 
         // Reopen via openLiveArchive(Path) -> must self-heal the missing footer canary, reconcile chunk (0,0)'s syndrome,
-        // and reconstruct chunk (1,0)'s Mode B/A pointer via Tier-2 Slab Reverse-Scan!
+        // and reconstruct chunk (1,0)'s pointer via Tier-2 Slab Reverse-Scan!
         try (LcaRegionWriter.LcaLiveArchive reopened = LcaRegionWriter.openLiveArchive(lcaFile)) {
             assertEquals(1, reopened.crashFooterRepairs(), "Must detect and repair missing LCA1_END footer canary");
             assertEquals(1, reopened.liveSlabScanReconstructions(), "Must reconstruct chunk (1,0) pointer via Slab Reverse-Scan");
@@ -309,7 +309,7 @@ class LcaFaultInjectionAndEdgeCaseTest {
             AnvilReader.ChunkEntry c00 = reopened.readChunkEntry(0, 0);
             AnvilReader.ChunkEntry c10 = reopened.readChunkEntry(1, 0);
             assertNotNull(c00, "Chunk (0,0) must be readable after torn syndrome reconciliation");
-            assertNotNull(c10, "Chunk (1,0) must be readable after Tier-2 Mode B/A slab reverse-scan");
+            assertNotNull(c10, "Chunk (1,0) must be readable after Tier-2 slab reverse-scan");
             assertEquals(103L, ((Number) c00.root.get("LastUpdate")).longValue());
             assertEquals(105L, ((Number) c10.root.get("LastUpdate")).longValue());
         }

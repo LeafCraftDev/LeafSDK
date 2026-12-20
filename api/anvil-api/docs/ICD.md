@@ -159,7 +159,7 @@ Every `.lca` file covers a $32 \times 32$-chunk ($512 \times 512$-block) region 
 | `0x00..0x07` | `uint64` | `magic` | `0x4C43415F56303031L` (`"LCA_V001"` ASCII) |
 | `0x08..0x09` | `uint16` | `formatVersion` | `0x0003` (Major `3`, Minor `0`; readers also accept legacy `0x0002`) |
 | `0x0A` | `uint8` | `storageKind` | `0` = `REGION_VOXEL` (`region/`), `1` = `ENTITIES` (`entities/`), `2` = `POI` (`poi/`), `3` = `MAP_TILE` |
-| `0x0B` | `uint8` | `flags` | Bitmask:<br>- Bit `0` (`0x01`): `HAS_SHARED_DICT` (always `1`)<br>- Bit `1` (`0x02`): `HAS_LOD_HEADER` (`0` in standard region files; `.dlsh` sidecars used)<br>- Bit `2` (`0x04`): `HAS_TAIL_DELTA_RING` (`0`)<br>- Bit `3` (`0x08`): **Reserved (`0`)** — must be `0`; readers fail closed (`CBIT T1`) if set (`anvil-api-ADR-008`)<br>- Bit `4` (`0x10`): `HAS_SECDED_PARITY` (`1` when `1,024 B` SEC-DED table is present) |
+| `0x0B` | `uint8` | `flags` | Bitmask:<br>- Bit `0` (`0x01`): `HAS_SHARED_DICT` (always `1`)<br>- Bit `1` (`0x02`): `HAS_LOD_HEADER` (`0` in standard region files; `.dlsh` sidecars used)<br>- Bit `2` (`0x04`): `HAS_TAIL_DELTA_RING` (`0`)<br>- Bit `3` (`0x08`): **Reserved (`0`)**: must be `0`; readers fail closed (`CBIT T1`) if set (`anvil-api-ADR-008`)<br>- Bit `4` (`0x10`): `HAS_SECDED_PARITY` (`1` when `1,024 B` SEC-DED table is present) |
 | `0x0C..0x0F` | `int32` | `regionX` | Signed region $X$ coordinate ($\lfloor \text{chunkX} / 32 \rfloor$) |
 | `0x10..0x13` | `int32` | `regionZ` | Signed region $Z$ coordinate ($\lfloor \text{chunkZ} / 32 \rfloor$) |
 | `0x14..0x17` | `int32` | `minSectionY` | Minimum vertical section $Y$ index (e.g. `-4` for Overworld $Y = -64$, `0` for Nether/End $Y = 0$) |
@@ -945,7 +945,7 @@ Archives written with superblock `formatVersion == 0x0003` (`0x08..0x09`) retain
   - `VarInt actualPaletteLen` (`2 .. 4096`, else `CBIT T7`), followed by `VarInt dictIds[actualPaletteLen]`.
 - **Mode `0x01` (`SEC_EXT_RANK_EXCLUDED`):** Each minority container $p \in [1, \text{paletteLen}-1]$ encodes runs over the successively compacted unclaimed domain $D_p = D_{p-1} \setminus S_{p-1}$ (`LcaV3Codec#decodeRankExcludedDeltaRoaringBlocks`) and enforces mandatory `CBIT T6b` (`decodedOctreeMask64 == expectedOctreeMask64`). Opt-in for archival compaction; decoders support it unconditionally.
 - **Mode `0x02` (`SEC_EXT_GRAY_BITPLANES`, `anvil-api-ADR-006`):** Dominant `dictIds[0]` is pinned (preserving `octreeOccupancyMask64` skipping and Tier-3 dominant-stratum recovery), while minority states `dictIds[1 .. actualPaletteLen - 1]` are ordered by local 3D curve adjacency. Immediately after `dictIds[actualPaletteLen]`:
-  - `VarInt payloadByteLen` (`>= ceil(b / 4)` where `b = ceil(log2(actualPaletteLen))`, bounded by section limit -> `CBIT T5`), enabling $O(1)$ `LcaSectionCodec#skipSectionFrame` (`REQ-RTP-S-005`).
+  - `VarInt payloadByteLen` (`>= ceil(b / 4)` where `b = ceil(log2(actualPaletteLen))`, bounded by section limit -> `CBIT T5`) for $O(1)$ `LcaSectionCodec#skipSectionFrame` (`REQ-RTP-S-005`).
   - `byte[ceil(b / 4)] planeModes`: `2` bits per Gray bitplane `j = 0 .. b - 1` (`00 = Const0`, `01 = TieredSubHdr/RLE/CrossPlaneXOR`, `11 = RawPackedBits (ceil(activeVoxels / 8) B)`, `10 = Forbidden -> CBIT T5`; unused tail bits in the final byte must be `0` -> `CBIT T5`).
   - `byte[] planePayloads[0..b-1]`: Reflected Binary Gray bitplanes `g(v) = p(v) ^ (p(v) >>> 1)` over the `activeVoxels` active-octant curve domain.
   - On decode (`LcaV3Codec#decodeGrayBitplaneBlocks`), each active voxel computes `p = invGray(g)`, validates `0 <= p < actualPaletteLen` (`CBIT T6`), and enforces `decodedOctreeMask64 == expectedOctreeMask64` (`CBIT T6b`). Opt-in via `FEATURE_GRAY_BITPLANES` for stratified structures/schematics; decoders support it unconditionally.
@@ -957,12 +957,12 @@ Archives written with superblock `formatVersion == 0x0003` (`0x08..0x09`) retain
     - Bits `3..2`: `predictorSubMode2` (`0 = BlockLight`, `1 = SkyLight open-sky`, `2 = SkyLight top-face seeded`, `3 = reserved -> CBIT T5`)
     - Bits `6..4`: `predictorTableId3` (`0 = LCA_LIGHT_TABLE_V1`; any non-zero value -> `CBIT T5`)
     - Bit `7`: `topSeedMode` (`0 = nibble RLE`, `1 = raw 128 B packed nibbles`; valid only for `subMode == 2`, else `CBIT T5`)
-  - Immediately followed by `VarInt payloadByteLen` (`>= 1`, bounded by section limit -> `CBIT T5`), enabling $O(1)$ `skipLightChannel` (`REQ-RTP-S-005`).
+  - Immediately followed by `VarInt payloadByteLen` (`>= 1`, bounded by section limit -> `CBIT T5`) for $O(1)$ `skipLightChannel` (`REQ-RTP-S-005`).
   - Inside `payloadByteLen`: optional `topFaceSeed` (when `subMode == 2`), `uint8 residualEncodingMode` (`0x00 = B1` `64-bit` octant-bitmask + per-active-octant `64-bit` voxel mask + packed 4-bit non-zero modular residuals `(actual - hatL) & 0x0F`, `lo | (hi << 4)`).
 - **`LCA_LIGHT_TABLE_V1` (`LcaV3Codec#classifyLightV1`):** Frozen static classifier mapping canonical blockstate strings to `(opacity4 << 4) | (emission4 & 0x0F)`, explicitly classifying `minecraft:tinted_glass` as opacity `15` and running bounded 6-connected fixed-point Eikonal relaxation (`int[4096]` circular ring + `long[64]` `inQueue` deduplication). Unconditionally supported on decode and opt-in on write (`FEATURE_EIKONAL_LIGHT`) to preserve live-save latency below `.mca` `Zlib`.
 
 ### 11.3 `boilerplateFlags16` Bit `15` (`0x8000`) Extended O(1) Residual Sub-Streams (`extFlags`)
-- In `formatVersion >= 0x0003`, `boilerplateFlags16` bit `15` (`0x8000`, `HAS_EXTENDED_FLAGS`) appears strictly after `Bit 14` (`ChunkPatchTail`) and strictly before `Bit 10` (`residualNbtSlice`):
+- In `formatVersion >= 0x0003`, `boilerplateFlags16` bit `15` (`0x8000`, `HAS_EXTENDED_FLAGS`) appears immediately after `Bit 14` (`ChunkPatchTail`) and before `Bit 10` (`residualNbtSlice`):
   - `VarInt extFlags`:
     - `bit 0 = 0x01`: `EXT_FLAG_COLUMNAR_BLOCK_TICKS` (`block_ticks`)
     - `bit 1 = 0x02`: `EXT_FLAG_COLUMNAR_FLUID_TICKS` (`fluid_ticks`)

@@ -409,7 +409,7 @@ class LcaV3FormatAndBenchmarkTest {
     }
 
     @Test
-    @DisplayName("Warmed 64-chunk Head-to-Head: .mca Zlib vs .lca v3 (Mode A, Mode B Columnar, Mode B Default) Encode & Decode")
+    @DisplayName("Warmed 64-chunk Head-to-Head: .mca Zlib vs .lca (v2 0-LZ, v3-Default 0-LZ) Encode & Decode")
     void warmedHeadToHead64ChunkEncodeAndDecodeVsMca() throws Exception {
         Path mountainMcaPath = Paths.get("../../resource/LeafRTP/rtp-core/src/test/resources/fixtures/regions/overworld_mountain_r.0.0.mca");
         if (!Files.isRegularFile(mountainMcaPath)) {

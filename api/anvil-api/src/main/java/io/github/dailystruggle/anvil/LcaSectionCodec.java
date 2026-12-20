@@ -1,5 +1,7 @@
 package io.github.dailystruggle.anvil;
 
+import io.github.dailystruggle.anvil.substrate.LeafSubstrateFormat;
+import io.github.dailystruggle.anvil.substrate.LeafVoxelGeometry;
 import java.io.IOException;
 import java.lang.ref.SoftReference;
 import java.nio.ByteBuffer;
@@ -313,15 +315,6 @@ final class LcaSectionCodec {
         LcaSectionBacking.clearThreadLocalScratch();
     }
 
-    /**
-     * Extended Hamming `(72, 64)` SEC-DED syndrome tables (`anvil-api-ADR-003` Section 7.2).
-     * Maps each of the 64 data bits of a chunk pointer word to a unique 7-bit code with popcount >= 2,
-     * plus bit 7 as overall parity, enabling $O(1)$ 1-bit error correction (`SEC`) and 2-bit error
-     * detection (`DED`).
-     */
-    static final int[] SECDED_DATA_MASKS = new int[64];
-    static final int[] SECDED_SYNDROME_TO_BIT = new int[128];
-    static final byte[][] SECDED_BYTE_LUT = new byte[8][256];
     static final int MODERN_PALETTE_DATA_VERSION = 5006;
 
     private static final byte[] MINECRAFT_COLON_UTF8 = "minecraft:".getBytes(StandardCharsets.UTF_8);
@@ -351,28 +344,6 @@ final class LcaSectionCodec {
     static final byte[] AIR_STATE_NBT_BYTES_MODERN = encodeCanonicalStateToNbtCompoundBytes("minecraft:air", true);
 
     static {
-        Arrays.fill(SECDED_SYNDROME_TO_BIT, -1);
-        int bitIdx = 0;
-        for (int code = 3; bitIdx < 64; code++) {
-            if (Integer.bitCount(code) >= 2) {
-                SECDED_DATA_MASKS[bitIdx] = code;
-                SECDED_SYNDROME_TO_BIT[code] = bitIdx;
-                bitIdx++;
-            }
-        }
-        for (int bytePos = 0; bytePos < 8; bytePos++) {
-            int baseBit = bytePos << 3;
-            for (int v = 0; v < 256; v++) {
-                int syn7 = 0;
-                for (int b = 0; b < 8; b++) {
-                    if ((v & (1 << b)) != 0) {
-                        syn7 ^= SECDED_DATA_MASKS[baseBit + b];
-                    }
-                }
-                int overallParity = (Integer.bitCount(v) ^ Integer.bitCount(syn7)) & 1;
-                SECDED_BYTE_LUT[bytePos][v] = (byte) ((overallParity << 7) | syn7);
-            }
-        }
         for (int y = 0; y < 16; y++) {
             for (int z = 0; z < 16; z++) {
                 for (int x = 0; x < 16; x++) {
@@ -469,26 +440,17 @@ final class LcaSectionCodec {
 
         // 1. Heal Word 0 (segStateCount, segBiomeCount, usedPayloadBytes) first using syn[0] at segPayloadLimit - 1
         long word0 = readHeaderWord64BE(segBuf, segBaseOff, 8, 0);
-        int syn0 = segBuf[segPayloadLimit - 1] & 0xFF;
-        int expSyn0 = computeHammingSecDed8(word0);
-        int diff0 = (expSyn0 ^ syn0) & 0xFF;
-        if (diff0 != 0) {
-            int errSyn7 = diff0 & 0x7F;
-            int parity = (Long.bitCount(word0) ^ Integer.bitCount(syn0 & 0x7F) ^ ((syn0 >>> 7) & 1)) & 1;
-            if (parity == 1) {
-                if (Integer.bitCount(errSyn7) <= 1) {
-                    segBuf[segPayloadLimit - 1] = (byte) expSyn0;
-                } else {
-                    int bit = SECDED_SYNDROME_TO_BIT[errSyn7];
-                    if (bit < 0) return -1;
-                    long healed0 = word0 ^ (1L << bit);
-                    writeHeaderWord64BE(segBuf, segBaseOff, 8, 0, healed0);
-                    segBuf[segPayloadLimit - 1] = (byte) computeHammingSecDed8(healed0);
-                    healedWords++;
-                }
-            } else {
-                return -1;
+        byte syn0 = segBuf[segPayloadLimit - 1];
+        LeafSubstrateFormat.SecDedResult res0 = LeafSubstrateFormat.decodeSecDed64(word0, syn0);
+        if (res0.doubleBitError()) {
+            return -1;
+        }
+        if (res0.singleBitRepaired()) {
+            if (res0.value() != word0) {
+                writeHeaderWord64BE(segBuf, segBaseOff, 8, 0, res0.value());
+                healedWords++;
             }
+            segBuf[segPayloadLimit - 1] = LeafSubstrateFormat.encodeSecDedParity8(res0.value());
         }
 
         int usedPayloadBytes = readUint16BE(segBuf, segBaseOff + 6);
@@ -501,29 +463,18 @@ final class LcaSectionCodec {
         for (int w = 1; w < activeWords; w++) {
             long wordW = readHeaderWord64BE(segBuf, segBaseOff, activeBytes, w);
             int synPos = segPayloadLimit - 1 - w;
-            int synW = segBuf[synPos] & 0xFF;
-            int expSynW = computeHammingSecDed8(wordW);
-            int diffW = (expSynW ^ synW) & 0xFF;
-            if (diffW == 0) {
-                continue;
+            LeafSubstrateFormat.SecDedResult resW =
+                    LeafSubstrateFormat.decodeSecDed64(wordW, segBuf[synPos]);
+            if (resW.doubleBitError()) {
+                return -1;
             }
-            int errSyn7 = diffW & 0x7F;
-            int parity = (Long.bitCount(wordW) ^ Integer.bitCount(synW & 0x7F) ^ ((synW >>> 7) & 1)) & 1;
-            if (parity == 1) {
-                if (Integer.bitCount(errSyn7) <= 1) {
-                    segBuf[synPos] = (byte) expSynW;
-                    continue;
-                }
-                int bit = SECDED_SYNDROME_TO_BIT[errSyn7];
-                if (bit >= 0) {
-                    long healedW = wordW ^ (1L << bit);
-                    writeHeaderWord64BE(segBuf, segBaseOff, activeBytes, w, healedW);
-                    segBuf[synPos] = (byte) computeHammingSecDed8(healedW);
+            if (resW.singleBitRepaired()) {
+                if (resW.value() != wordW) {
+                    writeHeaderWord64BE(segBuf, segBaseOff, activeBytes, w, resW.value());
                     healedWords++;
-                    continue;
                 }
+                segBuf[synPos] = LeafSubstrateFormat.encodeSecDedParity8(resW.value());
             }
-            return -1;
         }
         return healedWords;
     }
@@ -584,34 +535,7 @@ final class LcaSectionCodec {
     }
 
     static int xyzToOctreeHilbert12(int x, int y, int z) {
-        int octX = (x >>> 2) & 3;
-        int octY = (y >>> 2) & 3;
-        int octZ = (z >>> 2) & 3;
-        int octant6 = (octY << 4) | xyToHilbert2D4(octX, octZ);
-        int lx = x & 3;
-        int ly = y & 3;
-        int lz = z & 3;
-        int local6 = (ly << 4) | xyToHilbert2D4(lx, lz);
-        return (octant6 << 6) | local6;
-    }
-
-    private static int xyToHilbert2D4(int x, int z) {
-        int d = 0;
-        for (int s = 2; s > 0; s >>= 1) {
-            int rx = (x & s) != 0 ? 1 : 0;
-            int rz = (z & s) != 0 ? 1 : 0;
-            d += s * s * ((3 * rx) ^ rz);
-            if (rz == 0) {
-                if (rx == 1) {
-                    x = s - 1 - x;
-                    z = s - 1 - z;
-                }
-                int t = x;
-                x = z;
-                z = t;
-            }
-        }
-        return d;
+        return LeafVoxelGeometry.xyzToH3(x, y, z);
     }
 
     /**
@@ -879,17 +803,10 @@ final class LcaSectionCodec {
 
     /**
      * Computes the 8-bit Extended Hamming `(72, 64)` SEC-DED syndrome byte for a 64-bit word
-     * (`anvil-api-ADR-003` Section 7.2).
+     * (`SUBSTRATE-ICD-1.0` section 3.1, `anvil-api-ADR-003` Section 7.2).
      */
     static int computeHammingSecDed8(long word64) {
-        return (SECDED_BYTE_LUT[0][(int) (word64 & 0xFFL)]
-                ^ SECDED_BYTE_LUT[1][(int) ((word64 >>> 8) & 0xFFL)]
-                ^ SECDED_BYTE_LUT[2][(int) ((word64 >>> 16) & 0xFFL)]
-                ^ SECDED_BYTE_LUT[3][(int) ((word64 >>> 24) & 0xFFL)]
-                ^ SECDED_BYTE_LUT[4][(int) ((word64 >>> 32) & 0xFFL)]
-                ^ SECDED_BYTE_LUT[5][(int) ((word64 >>> 40) & 0xFFL)]
-                ^ SECDED_BYTE_LUT[6][(int) ((word64 >>> 48) & 0xFFL)]
-                ^ SECDED_BYTE_LUT[7][(int) ((word64 >>> 56) & 0xFFL)]) & 0xFF;
+        return LeafSubstrateFormat.encodeSecDedParity8Unsigned(word64);
     }
 
     /**
@@ -902,24 +819,7 @@ final class LcaSectionCodec {
      * </ul>
      */
     static long healSingleBitFlip64(long word64, int storedSyndrome8) {
-        int expectedSyn8 = computeHammingSecDed8(word64);
-        int diff8 = (expectedSyn8 ^ storedSyndrome8) & 0xFF;
-        if (diff8 == 0) {
-            return word64;
-        }
-        int errSyn7 = diff8 & 0x7F;
-        int totalFlippedParity = (Long.bitCount(word64) ^ Integer.bitCount(storedSyndrome8 & 0x7F) ^ ((storedSyndrome8 >>> 7) & 1)) & 1;
-        if (totalFlippedParity == 1) {
-            if (Integer.bitCount(errSyn7) <= 1) {
-                // Single-bit flip in the stored syndrome byte itself; data word is clean
-                return word64;
-            }
-            int corruptedBit = SECDED_SYNDROME_TO_BIT[errSyn7];
-            if (corruptedBit >= 0) {
-                return word64 ^ (1L << corruptedBit);
-            }
-        }
-        return Long.MIN_VALUE;
+        return LeafSubstrateFormat.healSingleBitFlip64(word64, storedSyndrome8);
     }
 
     static int writeVarIntToBuf(byte[] dst, int pos, int v) {

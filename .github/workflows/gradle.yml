@@ -97,14 +97,65 @@ jobs:
             python3 scripts/ci-scope.py --force-full
           fi
 
+  # Stage 0 deterministic PR intake gate & heavy-test target planner (< 5 s).
+  # Runs only on pull_request before cache warming / compilation so speculative
+  # or testless PRs fail fast without burning Gradle CI minutes.
+  pr-intake:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.intake.outputs.status }}
+      route_tier: ${{ steps.intake.outputs.route_tier }}
+      honeypot_triggered: ${{ steps.intake.outputs.honeypot_triggered }}
+      heavy_bypassed: ${{ steps.intake.outputs.heavy_bypassed }}
+      has_pit: ${{ steps.intake.outputs.has_pit }}
+      pit_plan: ${{ steps.intake.outputs.pit_plan }}
+      has_fuzz: ${{ steps.intake.outputs.has_fuzz }}
+      fuzz_plan: ${{ steps.intake.outputs.fuzz_plan }}
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Run Stage 0 PR intake gate
+        id: intake
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+        run: |
+          python3 scripts/pr_intake_gate.py \
+            --base "$PR_BASE_SHA" \
+            --head HEAD \
+            --pr-body-env PR_BODY \
+            --pr-title "$PR_TITLE" \
+            --pr-labels "$PR_LABELS" \
+            --pr-author "$PR_AUTHOR" \
+            --repo-owner "$REPO_OWNER" \
+            --author-association "$AUTHOR_ASSOCIATION" \
+            --json-out pr-intake-report.json
+
+      - name: Upload PR intake report
+        if: always() && hashFiles('pr-intake-report.json') != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: pr-intake-report
+          path: pr-intake-report.json
+          retention-days: 7
+
   # Upfront dependency cache detector & single-writer warmer.
   # On an exact dependency-fingerprint cache hit this exits in seconds without
   # starting Gradle; on a miss it warms both full (JDK 25 / Loom 1.19.7) and
   # reduced (JDK 21 / Loom 1.15.5) graphs serially with HTTP 429 retry so none
   # of the parallel downstream jobs need to download from upstream repos.
   prepare-cache:
-    needs: changes
-    if: needs.changes.outputs.scope != 'none'
+    needs: [changes, pr-intake]
+    if: ${{ !cancelled() && needs.changes.outputs.scope != 'none' && needs.pr-intake.result != 'failure' && needs.pr-intake.result != 'cancelled' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -381,14 +432,131 @@ jobs:
             ./gradlew classes testClasses sonar -PstaticAnalysis
           fi
 
+  # Diff-scoped PIT mutation testing on PRs touching mutation-gated modules
+  # (:rtp-core, :predict-api, :proxy:proxy-common). Catches assertion-free tests.
+  diff-mutation:
+    needs: [pr-intake, prepare-cache, core, proxy]
+    if: ${{ github.event_name == 'pull_request' && !cancelled() && needs.pr-intake.outputs.has_pit == 'true' && needs.pr-intake.outputs.heavy_bypassed != 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Set up JDK and restore shared Gradle dependency cache
+        uses: ./.github/actions/setup-gradle-deps
+        with:
+          mode: restore
+
+      - name: Run diff-scoped PIT mutation gate
+        env:
+          PIT_PLAN: ${{ needs.pr-intake.outputs.pit_plan }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          plan = json.loads(os.environ.get("PIT_PLAN", "[]"))
+          for entry in plan:
+              cmd = [
+                  "./gradlew",
+                  f"{entry['module']}:pitest",
+                  "-Pmutation",
+                  f"-PmutationPackages={entry['target_classes']}",
+                  f"-PmutationTests={entry['target_tests']}",
+                  f"-PmutationThreshold={entry['threshold']}",
+                  "--no-daemon",
+                  "--console=plain",
+              ]
+              print("Running:", " ".join(cmd), flush=True)
+              rc = subprocess.run(cmd, check=False).returncode
+              if rc != 0:
+                  sys.exit(rc)
+          PY
+
+  # Short (20s/target) Jazzer smoke fuzzing on PRs modifying fuzzable modules.
+  pr-fuzz-smoke:
+    needs: [pr-intake, prepare-cache, core, proxy, bukkit]
+    if: ${{ github.event_name == 'pull_request' && !cancelled() && needs.pr-intake.outputs.has_fuzz == 'true' && needs.pr-intake.outputs.heavy_bypassed != 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Set up Java 25 and restore shared Gradle dependency cache
+        uses: ./.github/actions/setup-gradle-deps
+        with:
+          mode: restore
+          java-version: '25'
+
+      - name: Run PR Jazzer smoke fuzz targets
+        env:
+          FUZZ_PLAN: ${{ needs.pr-intake.outputs.fuzz_plan }}
+          JAZZER_FUZZ: '1'
+          JAZZER_MAX_DURATION: '20s'
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          plan = json.loads(os.environ.get("FUZZ_PLAN", "[]"))
+          for entry in plan:
+              cmd = [
+                  "./gradlew",
+                  entry["project"],
+                  "--tests",
+                  entry["test"],
+                  "--no-daemon",
+                  "--console=plain",
+              ]
+              print(f"Fuzz smoke ({entry['name']}):", " ".join(cmd), flush=True)
+              rc = subprocess.run(cmd, check=False).returncode
+              if rc != 0:
+                  sys.exit(rc)
+          PY
+
   # The single required status check. Fails when any job failed or was
-  # cancelled; skipped jobs count as passing.
+  # cancelled; skipped jobs count as passing. Also emits pr-gate-summary.json
+  # for the fork-safe workflow_run PR review router (.github/workflows/pr-review-gate.yml).
   ci-ok:
-    needs: [changes, prepare-cache, checks, build-reduced-jdk21, core, proxy, bukkit, fabric, neoforge, helpers, addons, plugins, plugin, analysis]
+    needs: [changes, pr-intake, prepare-cache, checks, build-reduced-jdk21, core, proxy, bukkit, fabric, neoforge, helpers, addons, plugins, plugin, analysis, diff-mutation, pr-fuzz-smoke]
     if: always()
     runs-on: ubuntu-latest
 
     steps:
+      - name: Write PR gate summary
+        if: github.event_name == 'pull_request'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          ROUTE_TIER: ${{ needs.pr-intake.outputs.route_tier }}
+          HONEYPOT_TRIGGERED: ${{ needs.pr-intake.outputs.honeypot_triggered }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          jobs = {k: v.get("result", "unknown") for k, v in needs.items()}
+          failed = [k for k, r in jobs.items() if r in {"failure", "cancelled"}]
+          summary = {
+              "pr_number": int(os.environ["PR_NUMBER"]),
+              "head_sha": os.environ["HEAD_SHA"],
+              "overall": "FAIL" if failed else "PASS",
+              "failed_jobs": failed,
+              "jobs": jobs,
+              "route_tier": os.environ.get("ROUTE_TIER") or "standard",
+              "honeypot_triggered": os.environ.get("HONEYPOT_TRIGGERED") == "true",
+          }
+          with open("pr-gate-summary.json", "w", encoding="utf-8") as fh:
+              json.dump(summary, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - name: Upload PR gate summary
+        if: always() && github.event_name == 'pull_request' && hashFiles('pr-gate-summary.json') != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: pr-gate-summary
+          path: pr-gate-summary.json
+          retention-days: 7
+
       - name: Check job results
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}

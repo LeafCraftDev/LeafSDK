@@ -114,6 +114,36 @@ public final class AimdLimiter {
                            boolean anyStale,
                            boolean allNeverSampled,
                            long nowNanos) {
+        return evaluateGraded(modelTarget, breached ? 1.0 : 0.0, maxLagNanos, anyStale, allNeverSampled, nowNanos);
+    }
+
+    /**
+     * Evaluates one control step using a graded breach severity and returns the published effective value.
+     *
+     * <p>Severity semantics:
+     * <ul>
+     *   <li>{@code breachSeverity <= 0.0} (or non-finite): non-breaching sample (additive recovery when fresh).</li>
+     *   <li>{@code breachSeverity in (0.0, 1.0]}: proportional multiplicative cut
+     *       {@code 1.0 - (1.0 - cutFactor) * breachSeverity}, matching {@link #evaluate} at {@code 1.0}.</li>
+     *   <li>{@code breachSeverity > 1.0}: deeper multiplicative cut
+     *       {@code Math.pow(cutFactor, Math.min(2.0, breachSeverity))}, clamped to {@code floor}.</li>
+     * </ul>
+     *
+     * @param modelTarget     unclamped or clamped model target for the knob
+     * @param breachSeverity  graded breach severity ({@code <= 0.0} means non-breached, {@code 1.0} = full cut)
+     * @param maxLagNanos     maximum signal lag {@code L} among breaching/driving signals (nanoseconds)
+     * @param anyStale        {@code true} if any driving signal is {@code STALE}
+     * @param allNeverSampled {@code true} if all driving signals are {@code NEVER_SAMPLED}
+     * @param nowNanos        monotonic clock reading in nanoseconds
+     * @return published effective value in {@code [floor, ceiling]}
+     */
+    public double evaluateGraded(double modelTarget,
+                                 double breachSeverity,
+                                 long maxLagNanos,
+                                 boolean anyStale,
+                                 boolean allNeverSampled,
+                                 long nowNanos) {
+        boolean breached = Double.isFinite(breachSeverity) && breachSeverity > 0.0;
         long lag = Math.max(0L, maxLagNanos);
         if (allNeverSampled && !breached) {
             limit = ceiling;
@@ -140,7 +170,11 @@ public final class AimdLimiter {
             inBreachEpisode = true;
             cleanFreshNanos = 0L;
             if (canCut) {
-                limit = Math.max(floor, limit * cutFactor);
+                double clampedSeverity = Math.min(2.0, breachSeverity);
+                double effectiveCutFactor = (clampedSeverity <= 1.0)
+                        ? (1.0 - (1.0 - cutFactor) * clampedSeverity)
+                        : Math.pow(cutFactor, clampedSeverity);
+                limit = Math.max(floor, limit * effectiveCutFactor);
                 hasCut = true;
                 lastCutNanos = nowNanos;
                 cutCount++;

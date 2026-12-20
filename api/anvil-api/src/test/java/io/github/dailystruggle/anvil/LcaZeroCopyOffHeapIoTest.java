@@ -889,6 +889,86 @@ class LcaZeroCopyOffHeapIoTest {
     }
 
     @Test
+    @DisplayName("Default readDirectOffHeapChunkView binds exact per-chunk direct buffers without pinning full regions (S-002)")
+    void directOffHeapReadsAcrossRegionsAvoidFullRegionDirectBufferPinning(@TempDir Path tempDir) throws Exception {
+        int[] drVoxels = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            drVoxels[i] = (i % 7 == 0) ? 1 : 0;
+        }
+        String[][] palettes = new String[24][];
+        int[][] preIds = new int[24][];
+        LcaBlockSection.DirectSectionRef[] refs = new LcaBlockSection.DirectSectionRef[24];
+        int[][] preBiomes = new int[24][];
+        palettes[0] = new String[] {"minecraft:stone", "minecraft:deepslate"};
+        preIds[0] = new int[] {1, 2};
+        refs[0] = buildDirectDeltaRoaringRef(drVoxels, 2);
+        preBiomes[0] = new int[] {0};
+
+        Map<String, Integer> rt = new HashMap<>();
+        for (int i = 0; i < PRIORITIZED_BLOCKS.length; i++) {
+            rt.put(PRIORITIZED_BLOCKS[i], i);
+        }
+
+        // Write 16 chunks into region (0, 0) so the full region file is >> 1 chunk slab
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(tempDir)) {
+            storage.bindPrioritizedDictionary(PRIORITIZED_BLOCKS, PRIORITIZED_BIOMES);
+            for (int cx = 0; cx < 16; cx++) {
+                storage.writeFreshChunkDirectOffHeap(
+                        cx, 0, 4325, 100L + cx, 5L, "minecraft:full",
+                        palettes, refs, null, null, null, preIds, null, null,
+                        null, null, preBiomes, null, null, null, null,
+                        null
+                );
+            }
+            storage.flush();
+            long regionFileBytes = java.nio.file.Files.size(tempDir.resolve("r.0.0.lca"));
+            assertTrue(regionFileBytes > 8192L, "Expected multi-chunk region file > 8 KiB, got " + regionFileBytes);
+
+            // 1. Hot open-archive read must return an exact per-chunk DirectByteBuffer (never the full region)
+            long copiesBefore = LcaRegionReader.DirectOffHeapChunkView.totalHeapChunkStagingCopies();
+            for (int cx = 0; cx < 8; cx++) {
+                LcaRegionReader.DirectOffHeapChunkView view =
+                        storage.readDirectOffHeapChunkView(cx, 0, buildRuntimeLookup(rt));
+                assertNotNull(view);
+                view.bind();
+                assertTrue(view.isBoundDirectlyOffHeap());
+                LcaBlockSection.OffHeapSectionSlice slice = view.trySliceOffHeapSection(0);
+                assertNotNull(slice);
+                assertTrue(slice.slabBuf().isDirect());
+                assertTrue(
+                        slice.slabBuf().capacity() < regionFileBytes / 2,
+                        "Open-archive direct view must allocate exact chunk buffer, not pin full region ("
+                                + slice.slabBuf().capacity() + " vs region " + regionFileBytes + ")"
+                );
+                assertEquals(586, slice.paletteVoxelCounts()[1]);
+            }
+            assertEquals(copiesBefore, LcaRegionReader.DirectOffHeapChunkView.totalHeapChunkStagingCopies());
+        }
+
+        // 2. Cold read-only storage path must also stay exact per-chunk by default
+        try (LcaRegionFileStorage cold = new LcaRegionFileStorage(tempDir)) {
+            long regionFileBytes = java.nio.file.Files.size(tempDir.resolve("r.0.0.lca"));
+            long copiesBefore = LcaRegionReader.DirectOffHeapChunkView.totalHeapChunkStagingCopies();
+            for (int cx = 0; cx < 8; cx++) {
+                LcaRegionReader.DirectOffHeapChunkView view =
+                        cold.readDirectOffHeapChunkView(cx, 0, buildRuntimeLookup(rt));
+                assertNotNull(view);
+                view.bind();
+                LcaBlockSection.OffHeapSectionSlice slice = view.trySliceOffHeapSection(0);
+                assertNotNull(slice);
+                assertTrue(slice.slabBuf().isDirect());
+                assertTrue(
+                        slice.slabBuf().capacity() < regionFileBytes / 2,
+                        "Cold storage direct view must allocate exact chunk buffer, not pin full region ("
+                                + slice.slabBuf().capacity() + " vs region " + regionFileBytes + ")"
+                );
+                assertEquals(586, slice.paletteVoxelCounts()[1]);
+            }
+            assertEquals(copiesBefore, LcaRegionReader.DirectOffHeapChunkView.totalHeapChunkStagingCopies());
+        }
+    }
+
+    @Test
     @DisplayName("Concurrent prioritized dictionary growth across newly opened regions never throws NPE on null bp palettes")
     void concurrentPrioritizedDictionaryGrowthAcrossNewRegionsNeverThrowsNpe(@TempDir Path tempDir) throws Exception {
         final int threads = 4;

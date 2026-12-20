@@ -27,9 +27,10 @@ Canonical entry point. One-line purpose per doc, plus a task → file(+anchor) r
 | Threading / Folia / chunk I/O | [`DESIGN.md#threading`](../../resource/LeafRTP/docs/dev/DESIGN.md#threading) |
 | Memory lifecycle | [`DESIGN.md#memorytracker`](../../resource/LeafRTP/docs/dev/DESIGN.md#memorytracker) |
 | Domain term meaning | [`GLOSSARY.md`](../../resource/LeafRTP/docs/dev/GLOSSARY.md) |
+| Work classes, defect severities, verification states & release-track gating | [`DEFINITIONS.md`](DEFINITIONS.md) |
 | REQ-* → class → test | [`TRACEABILITY.md`](../../resource/LeafRTP/docs/dev/TRACEABILITY.md) |
 | Prior pitfalls / reproduction notes | [`LESSONS_LEARNED.md`](LESSONS_LEARNED.md) |
-| Requirement-authoring style (`shall`, no temporal framing) | [`RULES.md`](RULES.md) |
+| Requirement-authoring style (`shall`, no temporal framing) & linguistic register (`Rule D-013`) | [`RULES.md`](RULES.md) |
 | Commenting an option in a shipped YAML config | [`CONFIG_COMMENT_STYLE.md`](CONFIG_COMMENT_STYLE.md) |
 | A decision (why something is the way it is) | [`../adr/README.md`](../adr/README.md) |
 | How a developer ought to work in this repo, and why (full lifecycle: intake, planning, read-document-modify, design records, verification, divergence handling, communication, self-maintenance, optional AI tooling) | [`../adr/ADR-000-development-workflow.md`](../adr/ADR-000-development-workflow.md) |
@@ -79,6 +80,7 @@ Canonical entry point. One-line purpose per doc, plus a task → file(+anchor) r
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Module separation and ArchUnit-enforced import boundaries. |
 | [`DESIGN.md`](../../resource/LeafRTP/docs/dev/DESIGN.md) | Threading model, `MemoryTracker` lifecycle, region caching, chunk-reservation flow. |
 | [`GLOSSARY.md`](../../resource/LeafRTP/docs/dev/GLOSSARY.md) | Canonical domain terms; overloaded-word disambiguation. |
+| [`DEFINITIONS.md`](DEFINITIONS.md) | Canonical work classes (PR/Release Blocker vs. Release Task vs. Pending Verification vs. Tracked Debt), severities, and release-track gating. |
 | [`RULES.md`](RULES.md) | Requirement/ADR authoring rules (`shall`, absolute state, no temporal framing) and the document type catalog. |
 | [`../adr/README.md`](../adr/README.md) | ADR index. |
 | `../../rtp-<module>/REQUIREMENTS.md` | Module-level requirement files. |

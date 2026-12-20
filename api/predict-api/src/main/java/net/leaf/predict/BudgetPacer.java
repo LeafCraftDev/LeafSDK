@@ -17,14 +17,19 @@ public final class BudgetPacer {
 
     private final EwmaEstimator estimator;
     private final double safetyMultiplier;
+    private final double stdDevMultiplier;
 
-    private BudgetPacer(EwmaEstimator estimator, double safetyMultiplier) {
+    private BudgetPacer(EwmaEstimator estimator, double safetyMultiplier, double stdDevMultiplier) {
         if (estimator == null) throw new IllegalArgumentException("Estimator cannot be null");
-        if (Double.isNaN(safetyMultiplier) || safetyMultiplier <= 0.0) {
-            throw new IllegalArgumentException("Safety multiplier must be positive, got " + safetyMultiplier);
+        if (!Double.isFinite(safetyMultiplier) || safetyMultiplier <= 0.0) {
+            throw new IllegalArgumentException("Safety multiplier must be positive and finite, got " + safetyMultiplier);
+        }
+        if (!Double.isFinite(stdDevMultiplier) || stdDevMultiplier < 0.0) {
+            throw new IllegalArgumentException("StdDev multiplier must be non-negative and finite, got " + stdDevMultiplier);
         }
         this.estimator = estimator;
         this.safetyMultiplier = safetyMultiplier;
+        this.stdDevMultiplier = stdDevMultiplier;
     }
 
     /**
@@ -34,7 +39,20 @@ public final class BudgetPacer {
      * @return configured budget pacer
      */
     public static BudgetPacer ofTaskPipe(long initialAvgNanos) {
-        return new BudgetPacer(EwmaEstimator.ofTaskPipe(initialAvgNanos), 1.0);
+        return new BudgetPacer(EwmaEstimator.ofTaskPipe(initialAvgNanos), 1.0, 0.0);
+    }
+
+    /**
+     * Creates a budget pacer wrapping the given estimator with a configurable safety margin
+     * and standard-deviation cushion for bimodal or heavy-tailed task durations.
+     *
+     * @param estimator        cost estimator tracking task durations
+     * @param safetyMultiplier safety margin multiplier (&gt; 0.0, e.g. 1.05 or 1.10)
+     * @param stdDevMultiplier non-negative multiplier applied to {@link EwmaEstimator#standardDeviation()}
+     * @return configured budget pacer
+     */
+    public static BudgetPacer ofEstimator(EwmaEstimator estimator, double safetyMultiplier, double stdDevMultiplier) {
+        return new BudgetPacer(estimator, safetyMultiplier, stdDevMultiplier);
     }
 
     /**
@@ -45,7 +63,7 @@ public final class BudgetPacer {
      * @return configured budget pacer
      */
     public static BudgetPacer ofEstimator(EwmaEstimator estimator, double safetyMultiplier) {
-        return new BudgetPacer(estimator, safetyMultiplier);
+        return new BudgetPacer(estimator, safetyMultiplier, 0.0);
     }
 
     /**
@@ -55,7 +73,7 @@ public final class BudgetPacer {
      * @return configured budget pacer
      */
     public static BudgetPacer ofEstimator(EwmaEstimator estimator) {
-        return new BudgetPacer(estimator, 1.0);
+        return new BudgetPacer(estimator, 1.0, 0.0);
     }
 
     /**
@@ -103,10 +121,21 @@ public final class BudgetPacer {
      * @return predicted duration in nanoseconds
      */
     public long predictedCostNanos() {
-        if (safetyMultiplier == 1.0) {
+        if (safetyMultiplier == 1.0 && stdDevMultiplier == 0.0) {
             return estimator.meanNanos();
         }
-        return Math.round(estimator.mean() * safetyMultiplier);
+        double mean = estimator.mean();
+        if (Double.isNaN(mean)) {
+            return 0L;
+        }
+        double predicted = mean * safetyMultiplier;
+        if (stdDevMultiplier > 0.0) {
+            double stdDev = estimator.standardDeviation();
+            if (Double.isFinite(stdDev) && stdDev > 0.0) {
+                predicted += stdDevMultiplier * stdDev;
+            }
+        }
+        return Math.max(0L, Math.round(predicted));
     }
 
     /**
@@ -125,5 +154,14 @@ public final class BudgetPacer {
      */
     public double safetyMultiplier() {
         return safetyMultiplier;
+    }
+
+    /**
+     * Returns the standard-deviation cushion multiplier ({@code 0.0} when mean-only).
+     *
+     * @return standard-deviation multiplier
+     */
+    public double stdDevMultiplier() {
+        return stdDevMultiplier;
     }
 }

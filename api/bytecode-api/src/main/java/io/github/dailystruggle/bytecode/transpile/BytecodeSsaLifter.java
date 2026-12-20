@@ -5031,6 +5031,150 @@ public final class BytecodeSsaLifter {
         return ipdom;
     }
 
+    /**
+     * Computes full forward dominator sets for all blocks reachable from the entry block
+     * (first key in {@code blocks}, typically PC {@code 0}).
+     *
+     * <p>Unreachable dead blocks are excluded so they cannot corrupt dominator intersections.
+     * Uses reverse postorder (RPO) iterative dataflow convergence with an explicit iteration cap.
+     *
+     * @param blocks basic-block CFG keyed by start PC
+     * @return map from reachable block start PC to the set of block start PCs that dominate it
+     */
+    public static Map<Integer, Set<Integer>> computeDominators(
+            NavigableMap<Integer, BasicBlock> blocks) {
+        if (blocks == null || blocks.isEmpty()) {
+            return Map.of();
+        }
+        int entryPc = blocks.containsKey(0) ? 0 : blocks.firstKey();
+        List<Integer> rpo = computeReversePostOrder(blocks, entryPc);
+        Set<Integer> reachable = new HashSet<>(rpo);
+
+        Map<Integer, Set<Integer>> dom = new LinkedHashMap<>(rpo.size() * 2);
+        for (int pc : rpo) {
+            if (pc == entryPc) {
+                Set<Integer> entrySet = new HashSet<>();
+                entrySet.add(entryPc);
+                dom.put(pc, entrySet);
+            } else {
+                dom.put(pc, new HashSet<>(reachable));
+            }
+        }
+
+        int maxIterations = Math.max(64, rpo.size() * 4);
+        boolean changed = true;
+        int iter = 0;
+        while (changed && iter < maxIterations) {
+            changed = false;
+            iter++;
+            for (int u : rpo) {
+                if (u == entryPc) {
+                    continue;
+                }
+                BasicBlock b = blocks.get(u);
+                if (b == null) {
+                    continue;
+                }
+                Set<Integer> nextSet = null;
+                for (int pred : b.predecessors) {
+                    if (!reachable.contains(pred)) {
+                        continue;
+                    }
+                    Set<Integer> predDom = dom.get(pred);
+                    if (predDom == null) {
+                        continue;
+                    }
+                    if (nextSet == null) {
+                        nextSet = new HashSet<>(predDom);
+                    } else {
+                        nextSet.retainAll(predDom);
+                    }
+                }
+                if (nextSet == null) {
+                    nextSet = new HashSet<>();
+                }
+                nextSet.add(u);
+                if (!nextSet.equals(dom.get(u))) {
+                    dom.put(u, nextSet);
+                    changed = true;
+                }
+            }
+        }
+
+        Map<Integer, Set<Integer>> immutable = new LinkedHashMap<>(dom.size() * 2);
+        for (Map.Entry<Integer, Set<Integer>> e : dom.entrySet()) {
+            immutable.put(e.getKey(), Collections.unmodifiableSet(e.getValue()));
+        }
+        return Collections.unmodifiableMap(immutable);
+    }
+
+    /**
+     * Computes immediate forward dominators for every reachable non-entry basic block.
+     *
+     * @param blocks basic-block CFG keyed by start PC
+     * @return map from reachable non-entry block start PC to its immediate dominator start PC
+     */
+    public static Map<Integer, Integer> computeImmediateDominators(
+            NavigableMap<Integer, BasicBlock> blocks) {
+        Map<Integer, Set<Integer>> dom = computeDominators(blocks);
+        if (dom.isEmpty()) {
+            return Map.of();
+        }
+        int entryPc = blocks.containsKey(0) ? 0 : blocks.firstKey();
+        Map<Integer, Integer> idom = new LinkedHashMap<>();
+        for (Map.Entry<Integer, Set<Integer>> entry : dom.entrySet()) {
+            int u = entry.getKey();
+            if (u == entryPc) {
+                continue;
+            }
+            int best = -1;
+            int bestSize = -1;
+            for (int candidate : entry.getValue()) {
+                if (candidate == u) {
+                    continue;
+                }
+                Set<Integer> candDom = dom.get(candidate);
+                int size = candDom != null ? candDom.size() : 0;
+                if (size > bestSize) {
+                    bestSize = size;
+                    best = candidate;
+                }
+            }
+            if (best >= 0) {
+                idom.put(u, best);
+            }
+        }
+        return Collections.unmodifiableMap(idom);
+    }
+
+    private static List<Integer> computeReversePostOrder(
+            NavigableMap<Integer, BasicBlock> blocks,
+            int entryPc) {
+        List<Integer> postOrder = new ArrayList<>();
+        Set<Integer> visited = new HashSet<>();
+        Deque<int[]> stack = new ArrayDeque<>();
+        stack.push(new int[]{entryPc, 0});
+        visited.add(entryPc);
+        while (!stack.isEmpty()) {
+            int[] frame = stack.peek();
+            int pc = frame[0];
+            int idx = frame[1];
+            BasicBlock b = blocks.get(pc);
+            if (b != null && idx < b.successors.size()) {
+                frame[1] = idx + 1;
+                int succ = b.successors.get(idx);
+                if (blocks.containsKey(succ) && visited.add(succ)) {
+                    stack.push(new int[]{succ, 0});
+                }
+            } else {
+                stack.pop();
+                postOrder.add(pc);
+            }
+        }
+        Collections.reverse(postOrder);
+        return postOrder;
+    }
+
     public static ConceptExpr negateBooleanExpr(ConceptExpr expr) {
         if (expr instanceof ConceptExpr.UnaryOp u && u.op() == UnaryOperator.LOGICAL_NOT) {
             return u.operand();
@@ -5246,7 +5390,198 @@ public final class BytecodeSsaLifter {
         return blocks;
     }
 
-    static final class BasicBlock {
+    /**
+     * Builds an exception-aware basic-block CFG that splits blocks at {@code exception_table}
+     * boundaries ({@code startPc}, {@code endPc}, {@code handlerPc}) and wires exceptional
+     * control-flow edges from every block inside {@code [startPc, endPc)} to {@code handlerPc}.
+     *
+     * <p>Existing numeric GPU transpilation uses {@link #buildCfgBlocks(byte[])} unchanged.
+     *
+     * @param code JVM method bytecode array
+     * @param exceptionTable decoded {@code Code.exception_table} entries
+     * @return navigable map of basic blocks keyed by start PC
+     */
+    public static NavigableMap<Integer, BasicBlock> buildExceptionAwareCfgBlocks(
+            byte[] code,
+            List<ExceptionHandlerEntry> exceptionTable) {
+        if (code == null || code.length == 0) {
+            return new TreeMap<>();
+        }
+        TreeSet<Integer> leaders = new TreeSet<>();
+        leaders.add(0);
+        int pc = 0;
+        while (pc < code.length) {
+            int opcode = code[pc] & 0xFF;
+            int len = instructionLength(code, pc);
+            if (len <= 0) {
+                break;
+            }
+            int nextPc = pc + len;
+            if (isConditionalBranch(opcode) || opcode == 0xA7 || opcode == 0xA8) {
+                int target = pc + readSignedShort(code, pc + 1);
+                if (target >= 0 && target < code.length) {
+                    leaders.add(target);
+                }
+                if (nextPc < code.length) {
+                    leaders.add(nextPc);
+                }
+            } else if (opcode == 0xC8 || opcode == 0xC9) {
+                int target = pc + readSignedInt(code, pc + 1);
+                if (target >= 0 && target < code.length) {
+                    leaders.add(target);
+                }
+                if (nextPc < code.length) {
+                    leaders.add(nextPc);
+                }
+            } else if (opcode == 0xAA) {
+                int aligned = (pc + 4) & ~3;
+                int defTarget = pc + readSignedInt(code, aligned);
+                int low = readSignedInt(code, aligned + 4);
+                int high = readSignedInt(code, aligned + 8);
+                if (defTarget >= 0 && defTarget < code.length) {
+                    leaders.add(defTarget);
+                }
+                for (int k = 0; k <= high - low; k++) {
+                    int t = pc + readSignedInt(code, aligned + 12 + k * 4);
+                    if (t >= 0 && t < code.length) {
+                        leaders.add(t);
+                    }
+                }
+                if (nextPc < code.length) {
+                    leaders.add(nextPc);
+                }
+            } else if (opcode == 0xAB) {
+                int aligned = (pc + 4) & ~3;
+                int defTarget = pc + readSignedInt(code, aligned);
+                int npairs = readSignedInt(code, aligned + 4);
+                if (defTarget >= 0 && defTarget < code.length) {
+                    leaders.add(defTarget);
+                }
+                for (int k = 0; k < npairs; k++) {
+                    int t = pc + readSignedInt(code, aligned + 12 + k * 8);
+                    if (t >= 0 && t < code.length) {
+                        leaders.add(t);
+                    }
+                }
+                if (nextPc < code.length) {
+                    leaders.add(nextPc);
+                }
+            } else if (isReturnOrThrow(opcode) || opcode == 0xA9) {
+                if (nextPc < code.length) {
+                    leaders.add(nextPc);
+                }
+            }
+            pc = nextPc;
+        }
+
+        if (exceptionTable != null) {
+            for (ExceptionHandlerEntry ex : exceptionTable) {
+                if (ex.startPc() >= 0 && ex.startPc() < code.length) {
+                    leaders.add(ex.startPc());
+                }
+                if (ex.endPc() > 0 && ex.endPc() < code.length) {
+                    leaders.add(ex.endPc());
+                }
+                if (ex.handlerPc() >= 0 && ex.handlerPc() < code.length) {
+                    leaders.add(ex.handlerPc());
+                }
+            }
+        }
+
+        List<Integer> leaderList = new ArrayList<>(leaders);
+        NavigableMap<Integer, BasicBlock> blocks = new TreeMap<>();
+        for (int i = 0; i < leaderList.size(); i++) {
+            int start = leaderList.get(i);
+            int end = (i + 1 < leaderList.size()) ? leaderList.get(i + 1) : code.length;
+            if (start < end) {
+                blocks.put(start, new BasicBlock(start, end));
+            }
+        }
+
+        for (BasicBlock block : blocks.values()) {
+            int lastPc = findLastInsnPc(code, block.startPc, block.endPc);
+            block.lastInsnPc = lastPc;
+            int opcode = code[lastPc] & 0xFF;
+            if (isConditionalBranch(opcode)) {
+                int target = lastPc + readSignedShort(code, lastPc + 1);
+                int fallthrough = block.endPc;
+                block.branchTargetPc = target;
+                block.fallthroughPc = fallthrough;
+                if (blocks.containsKey(fallthrough)) {
+                    addCfgEdge(blocks, block, fallthrough);
+                }
+                if (blocks.containsKey(target)) {
+                    addCfgEdge(blocks, block, target);
+                }
+            } else if (opcode == 0xA7 || opcode == 0xC8) {
+                int target = opcode == 0xA7
+                        ? lastPc + readSignedShort(code, lastPc + 1)
+                        : lastPc + readSignedInt(code, lastPc + 1);
+                block.unconditionalTargetPc = target;
+                if (blocks.containsKey(target)) {
+                    addCfgEdge(blocks, block, target);
+                }
+            } else if (opcode == 0xAA) {
+                int aligned = (lastPc + 4) & ~3;
+                int defTarget = lastPc + readSignedInt(code, aligned);
+                int low = readSignedInt(code, aligned + 4);
+                int high = readSignedInt(code, aligned + 8);
+                block.switchDefaultPc = defTarget;
+                block.switchCases = new LinkedHashMap<>();
+                for (int k = 0; k <= high - low; k++) {
+                    int t = lastPc + readSignedInt(code, aligned + 12 + k * 4);
+                    block.switchCases.put(low + k, t);
+                    if (blocks.containsKey(t)) {
+                        addCfgEdge(blocks, block, t);
+                    }
+                }
+                if (blocks.containsKey(defTarget)) {
+                    addCfgEdge(blocks, block, defTarget);
+                }
+            } else if (opcode == 0xAB) {
+                int aligned = (lastPc + 4) & ~3;
+                int defTarget = lastPc + readSignedInt(code, aligned);
+                int npairs = readSignedInt(code, aligned + 4);
+                block.switchDefaultPc = defTarget;
+                block.switchCases = new LinkedHashMap<>();
+                for (int k = 0; k < npairs; k++) {
+                    int matchVal = readSignedInt(code, aligned + 8 + k * 8);
+                    int t = lastPc + readSignedInt(code, aligned + 12 + k * 8);
+                    block.switchCases.put(matchVal, t);
+                    if (blocks.containsKey(t)) {
+                        addCfgEdge(blocks, block, t);
+                    }
+                }
+                if (blocks.containsKey(defTarget)) {
+                    addCfgEdge(blocks, block, defTarget);
+                }
+            } else if (isReturnOrThrow(opcode) || opcode == 0xA9) {
+                block.endsWithReturn = true;
+            } else if (block.endPc < code.length && blocks.containsKey(block.endPc)) {
+                block.fallthroughPc = block.endPc;
+                addCfgEdge(blocks, block, block.endPc);
+            }
+        }
+
+        if (exceptionTable != null && !exceptionTable.isEmpty()) {
+            for (ExceptionHandlerEntry ex : exceptionTable) {
+                if (!blocks.containsKey(ex.handlerPc())) {
+                    continue;
+                }
+                BasicBlock handlerBlock = blocks.get(ex.handlerPc());
+                handlerBlock.exceptionHandler = true;
+                if (handlerBlock.caughtExceptionType == null && ex.catchType() != null) {
+                    handlerBlock.caughtExceptionType = ex.catchType();
+                }
+                for (BasicBlock block : blocks.subMap(ex.startPc(), true, ex.endPc(), false).values()) {
+                    addExceptionCfgEdge(blocks, block, ex.handlerPc());
+                }
+            }
+        }
+        return blocks;
+    }
+
+    public static final class BasicBlock {
         final int startPc;
         final int endPc;
         int lastInsnPc;
@@ -5255,9 +5590,13 @@ public final class BytecodeSsaLifter {
         int unconditionalTargetPc = -1;
         boolean endsWithReturn;
         boolean simulated;
+        boolean exceptionHandler;
+        String caughtExceptionType;
 
         final List<Integer> successors = new ArrayList<>();
         final List<Integer> predecessors = new ArrayList<>();
+        final List<Integer> exceptionSuccessors = new ArrayList<>();
+        final List<Integer> exceptionPredecessors = new ArrayList<>();
         List<ConceptExpr> entryStack;
         List<ConceptExpr> exitStack = List.of();
         final List<ConceptStmt> stmts = new ArrayList<>();
@@ -5271,6 +5610,58 @@ public final class BytecodeSsaLifter {
             this.startPc = startPc;
             this.endPc = endPc;
         }
+
+        public int startPc() {
+            return this.startPc;
+        }
+
+        public int endPc() {
+            return this.endPc;
+        }
+
+        public int lastInsnPc() {
+            return this.lastInsnPc;
+        }
+
+        public int fallthroughPc() {
+            return this.fallthroughPc;
+        }
+
+        public int branchTargetPc() {
+            return this.branchTargetPc;
+        }
+
+        public int unconditionalTargetPc() {
+            return this.unconditionalTargetPc;
+        }
+
+        public boolean endsWithReturn() {
+            return this.endsWithReturn;
+        }
+
+        public boolean isExceptionHandler() {
+            return this.exceptionHandler;
+        }
+
+        public String caughtExceptionType() {
+            return this.caughtExceptionType;
+        }
+
+        public List<Integer> successors() {
+            return Collections.unmodifiableList(this.successors);
+        }
+
+        public List<Integer> predecessors() {
+            return Collections.unmodifiableList(this.predecessors);
+        }
+
+        public List<Integer> exceptionSuccessors() {
+            return Collections.unmodifiableList(this.exceptionSuccessors);
+        }
+
+        public List<Integer> exceptionPredecessors() {
+            return Collections.unmodifiableList(this.exceptionPredecessors);
+        }
     }
 
     private static void addCfgEdge(
@@ -5283,6 +5674,20 @@ public final class BytecodeSsaLifter {
         BasicBlock to = blocks.get(targetPc);
         if (to != null && !to.predecessors.contains(from.startPc)) {
             to.predecessors.add(from.startPc);
+        }
+    }
+
+    private static void addExceptionCfgEdge(
+            NavigableMap<Integer, BasicBlock> blocks,
+            BasicBlock from,
+            int handlerPc) {
+        addCfgEdge(blocks, from, handlerPc);
+        if (!from.exceptionSuccessors.contains(handlerPc)) {
+            from.exceptionSuccessors.add(handlerPc);
+        }
+        BasicBlock to = blocks.get(handlerPc);
+        if (to != null && !to.exceptionPredecessors.contains(from.startPc)) {
+            to.exceptionPredecessors.add(from.startPc);
         }
     }
 
@@ -5366,6 +5771,67 @@ public final class BytecodeSsaLifter {
         return ConceptType.fromDescriptorPrefix(descriptor.substring(close + 1));
     }
 
+    /**
+     * Parses JVM parameter descriptors from a method descriptor string (e.g. {@code "(ILjava/lang/String;J)V"}).
+     */
+    public static List<String> parseMethodParamDescriptors(String descriptor) {
+        if (descriptor == null || descriptor.isEmpty() || descriptor.charAt(0) != '(') {
+            return List.of();
+        }
+        List<String> params = new ArrayList<>();
+        int idx = 1;
+        int len = descriptor.length();
+        while (idx < len && descriptor.charAt(idx) != ')') {
+            int start = idx;
+            char c = descriptor.charAt(idx);
+            if (c == 'L') {
+                int semi = descriptor.indexOf(';', idx);
+                if (semi < 0) {
+                    break;
+                }
+                idx = semi + 1;
+            } else if (c == '[') {
+                while (idx < len && descriptor.charAt(idx) == '[') {
+                    idx++;
+                }
+                if (idx < len && descriptor.charAt(idx) == 'L') {
+                    int semi = descriptor.indexOf(';', idx);
+                    if (semi < 0) {
+                        break;
+                    }
+                    idx = semi + 1;
+                } else if (idx < len) {
+                    idx++;
+                }
+            } else {
+                idx++;
+            }
+            params.add(descriptor.substring(start, idx));
+        }
+        return params;
+    }
+
+    /**
+     * Returns the raw JVM return type descriptor from a method descriptor (e.g. {@code "V"}, {@code "Z"}, {@code "Ljava/lang/Object;"}).
+     */
+    public static String parseReturnDescriptor(String descriptor) {
+        if (descriptor == null) {
+            return "V";
+        }
+        int close = descriptor.indexOf(')');
+        if (close < 0 || close + 1 >= descriptor.length()) {
+            return "V";
+        }
+        return descriptor.substring(close + 1);
+    }
+
+    /**
+     * Returns {@code true} if the JVM field/parameter descriptor occupies two stack/local slots ({@code J} or {@code D}).
+     */
+    public static boolean isWideDescriptor(String descriptor) {
+        return "J".equals(descriptor) || "D".equals(descriptor);
+    }
+
     static ConceptExpr constantToExpr(RawClassFile cls, int cpIdx) {
         Object val = resolveConstantValue(cls, cpIdx);
         if (val instanceof Integer i) {
@@ -5418,37 +5884,43 @@ public final class BytecodeSsaLifter {
         };
     }
 
-    static int readUnsignedShort(byte[] bytes, int offset) {
+    public static int readUnsignedShort(byte[] bytes, int offset) {
         return ((bytes[offset] & 0xFF) << 8) | (bytes[offset + 1] & 0xFF);
     }
 
-    static short readSignedShort(byte[] bytes, int offset) {
+    public static short readSignedShort(byte[] bytes, int offset) {
         return (short) (((bytes[offset] & 0xFF) << 8) | (bytes[offset + 1] & 0xFF));
     }
 
-    static int readSignedInt(byte[] bytes, int offset) {
+    public static int readSignedInt(byte[] bytes, int offset) {
         return ((bytes[offset] & 0xFF) << 24)
                 | ((bytes[offset + 1] & 0xFF) << 16)
                 | ((bytes[offset + 2] & 0xFF) << 8)
                 | (bytes[offset + 3] & 0xFF);
     }
 
-    record FieldRef(String owner, String name, String descriptor, int accessFlags) {
-        FieldRef(String owner, String name, String descriptor) {
+    public record FieldRef(String owner, String name, String descriptor, int accessFlags) {
+        public FieldRef(String owner, String name, String descriptor) {
             this(owner, name, descriptor, 0);
         }
     }
 
-    record MethodRef(String owner, String name, String descriptor) {
+    public record MethodRef(String owner, String name, String descriptor) {
     }
 
-    record MethodHandleEntry(int referenceKind, int referenceIndex) {
+    public record MethodHandleEntry(int referenceKind, int referenceIndex) {
     }
 
-    record InvokeDynamicEntry(int bootstrapMethodAttrIndex, String name, String descriptor) {
+    public record InvokeDynamicEntry(int bootstrapMethodAttrIndex, String name, String descriptor) {
     }
 
-    record BootstrapMethodEntry(int methodHandleCpIdx, int[] argumentCpIndices) {
+    public record ExceptionHandlerEntry(int startPc, int endPc, int handlerPc, String catchType) {
+    }
+
+    public record LineNumberEntry(int startPc, int lineNumber) {
+    }
+
+    public record BootstrapMethodEntry(int methodHandleCpIdx, int[] argumentCpIndices) {
         @Override
         public boolean equals(Object o) {
             if (this == o) {
@@ -5477,18 +5949,53 @@ public final class BytecodeSsaLifter {
         }
     }
 
-    record LocalVarEntry(int startPc, int length, String name, String descriptor, int slot) {
+    public record LocalVarEntry(int startPc, int length, String name, String descriptor, int slot) {
     }
 
-    record RawMethod(
+    public record RawMethod(
             int accessFlags,
             String name,
             String descriptor,
             int maxStack,
             int maxLocals,
             byte[] code,
-            List<LocalVarEntry> localVariables
+            List<LocalVarEntry> localVariables,
+            List<ExceptionHandlerEntry> exceptionTable,
+            List<LineNumberEntry> lineNumbers
     ) {
+        public RawMethod(
+                int accessFlags,
+                String name,
+                String descriptor,
+                int maxStack,
+                int maxLocals,
+                byte[] code,
+                List<LocalVarEntry> localVariables) {
+            this(accessFlags, name, descriptor, maxStack, maxLocals, code, localVariables, List.of(), List.of());
+        }
+
+        public RawMethod {
+            localVariables = localVariables == null ? List.of() : List.copyOf(localVariables);
+            exceptionTable = exceptionTable == null ? List.of() : List.copyOf(exceptionTable);
+            lineNumbers = lineNumbers == null ? List.of() : List.copyOf(lineNumbers);
+        }
+
+        /**
+         * Resolves the source line number for the given bytecode offset using {@code LineNumberTable},
+         * or returns {@code -1} if no line number metadata covers {@code pc}.
+         */
+        public int lineNumberForPc(int pc) {
+            int bestStart = -1;
+            int bestLine = -1;
+            for (LineNumberEntry entry : this.lineNumbers) {
+                if (entry.startPc() <= pc && entry.startPc() >= bestStart) {
+                    bestStart = entry.startPc();
+                    bestLine = entry.lineNumber();
+                }
+            }
+            return bestLine;
+        }
+
         @Override
         public boolean equals(Object o) {
             if (this == o) {
@@ -5503,7 +6010,9 @@ public final class BytecodeSsaLifter {
                     && this.maxStack == other.maxStack
                     && this.maxLocals == other.maxLocals
                     && java.util.Arrays.equals(this.code, other.code)
-                    && java.util.Objects.equals(this.localVariables, other.localVariables);
+                    && java.util.Objects.equals(this.localVariables, other.localVariables)
+                    && java.util.Objects.equals(this.exceptionTable, other.exceptionTable)
+                    && java.util.Objects.equals(this.lineNumbers, other.lineNumbers);
         }
 
         @Override
@@ -5516,6 +6025,8 @@ public final class BytecodeSsaLifter {
             result = 31 * result + this.maxLocals;
             result = 31 * result + java.util.Arrays.hashCode(this.code);
             result = 31 * result + java.util.Objects.hashCode(this.localVariables);
+            result = 31 * result + java.util.Objects.hashCode(this.exceptionTable);
+            result = 31 * result + java.util.Objects.hashCode(this.lineNumbers);
             return result;
         }
 
@@ -5528,11 +6039,14 @@ public final class BytecodeSsaLifter {
                     + ", maxLocals=" + this.maxLocals
                     + ", code=" + java.util.Arrays.toString(this.code)
                     + ", localVariables=" + this.localVariables
+                    + ", exceptionTable=" + this.exceptionTable
+                    + ", lineNumbers=" + this.lineNumbers
                     + "]";
         }
     }
 
-    static final class RawClassFile {
+    public static final class RawClassFile {
+        final int accessFlags;
         final String thisClass;
         final String superClass;
         final List<String> interfaces;
@@ -5552,6 +6066,7 @@ public final class BytecodeSsaLifter {
         final List<BootstrapMethodEntry> bootstrapMethods;
 
         RawClassFile(
+                int accessFlags,
                 String thisClass,
                 String superClass,
                 List<String> interfaces,
@@ -5569,6 +6084,7 @@ public final class BytecodeSsaLifter {
                 int[] indyBsmIdx,
                 int[] indyNatIdx,
                 List<BootstrapMethodEntry> bootstrapMethods) {
+            this.accessFlags = accessFlags;
             this.thisClass = thisClass;
             this.superClass = superClass;
             this.interfaces = interfaces == null ? List.of() : List.copyOf(interfaces);
@@ -5579,8 +6095,8 @@ public final class BytecodeSsaLifter {
             this.refNatIdx = refNatIdx;
             this.natNameIdx = natNameIdx;
             this.natDescIdx = natDescIdx;
-            this.declaredFields = declaredFields;
-            this.methods = methods;
+            this.declaredFields = declaredFields == null ? List.of() : List.copyOf(declaredFields);
+            this.methods = methods == null ? List.of() : List.copyOf(methods);
             this.fieldConstants = fieldConstants;
             this.methodHandles = methodHandles;
             this.indyBsmIdx = indyBsmIdx;
@@ -5588,19 +6104,75 @@ public final class BytecodeSsaLifter {
             this.bootstrapMethods = bootstrapMethods == null ? List.of() : List.copyOf(bootstrapMethods);
         }
 
-        FieldRef resolveFieldRef(int cpIdx) {
-            String owner = utf8Pool[classNameIdx[refClassIdx[cpIdx]]];
-            int nat = refNatIdx[cpIdx];
-            return new FieldRef(owner, utf8Pool[natNameIdx[nat]], utf8Pool[natDescIdx[nat]]);
+        public int accessFlags() {
+            return this.accessFlags;
         }
 
-        MethodRef resolveMethodRef(int cpIdx) {
-            String owner = utf8Pool[classNameIdx[refClassIdx[cpIdx]]];
-            int nat = refNatIdx[cpIdx];
-            return new MethodRef(owner, utf8Pool[natNameIdx[nat]], utf8Pool[natDescIdx[nat]]);
+        public String thisClass() {
+            return this.thisClass;
         }
 
-        InvokeDynamicEntry resolveInvokeDynamic(int cpIdx) {
+        public String superClass() {
+            return this.superClass;
+        }
+
+        public List<String> interfaces() {
+            return this.interfaces;
+        }
+
+        public List<FieldRef> declaredFields() {
+            return this.declaredFields;
+        }
+
+        public List<RawMethod> methods() {
+            return this.methods;
+        }
+
+        public List<BootstrapMethodEntry> bootstrapMethods() {
+            return this.bootstrapMethods;
+        }
+
+        public FieldRef resolveFieldRef(int cpIdx) {
+            if (cpIdx <= 0 || cpIdx >= refClassIdx.length) {
+                return null;
+            }
+            int clsIdx = refClassIdx[cpIdx];
+            int nat = refNatIdx[cpIdx];
+            if (clsIdx <= 0 || clsIdx >= classNameIdx.length || nat <= 0 || nat >= natNameIdx.length) {
+                return null;
+            }
+            int ownerU = classNameIdx[clsIdx];
+            int nameU = natNameIdx[nat];
+            int descU = natDescIdx[nat];
+            if (ownerU <= 0 || ownerU >= utf8Pool.length
+                    || nameU <= 0 || nameU >= utf8Pool.length
+                    || descU <= 0 || descU >= utf8Pool.length) {
+                return null;
+            }
+            return new FieldRef(utf8Pool[ownerU], utf8Pool[nameU], utf8Pool[descU]);
+        }
+
+        public MethodRef resolveMethodRef(int cpIdx) {
+            if (cpIdx <= 0 || cpIdx >= refClassIdx.length) {
+                return null;
+            }
+            int clsIdx = refClassIdx[cpIdx];
+            int nat = refNatIdx[cpIdx];
+            if (clsIdx <= 0 || clsIdx >= classNameIdx.length || nat <= 0 || nat >= natNameIdx.length) {
+                return null;
+            }
+            int ownerU = classNameIdx[clsIdx];
+            int nameU = natNameIdx[nat];
+            int descU = natDescIdx[nat];
+            if (ownerU <= 0 || ownerU >= utf8Pool.length
+                    || nameU <= 0 || nameU >= utf8Pool.length
+                    || descU <= 0 || descU >= utf8Pool.length) {
+                return null;
+            }
+            return new MethodRef(utf8Pool[ownerU], utf8Pool[nameU], utf8Pool[descU]);
+        }
+
+        public InvokeDynamicEntry resolveInvokeDynamic(int cpIdx) {
             if (indyBsmIdx == null || cpIdx <= 0 || cpIdx >= indyBsmIdx.length) {
                 return null;
             }
@@ -5611,13 +6183,72 @@ public final class BytecodeSsaLifter {
             return new InvokeDynamicEntry(indyBsmIdx[cpIdx], utf8Pool[natNameIdx[nat]], utf8Pool[natDescIdx[nat]]);
         }
 
-        String resolveClassName(int cpIdx) {
+        public MethodHandleEntry resolveMethodHandle(int cpIdx) {
+            if (methodHandles == null || cpIdx <= 0 || cpIdx >= methodHandles.length) {
+                return null;
+            }
+            return methodHandles[cpIdx];
+        }
+
+        /**
+         * Resolves the implementation {@link MethodRef} of a {@code java/lang/invoke/LambdaMetafactory}
+         * {@code invokedynamic} call site, or {@code null} if the call site is not a lambda metafactory.
+         */
+        public MethodRef resolveLambdaTarget(int invokeDynamicCpIdx) {
+            InvokeDynamicEntry indy = resolveInvokeDynamic(invokeDynamicCpIdx);
+            if (indy == null) {
+                return null;
+            }
+            int bsmIdx = indy.bootstrapMethodAttrIndex();
+            if (bsmIdx < 0 || bsmIdx >= bootstrapMethods.size()) {
+                return null;
+            }
+            BootstrapMethodEntry bsm = bootstrapMethods.get(bsmIdx);
+            MethodHandleEntry bsmHandle = resolveMethodHandle(bsm.methodHandleCpIdx());
+            if (bsmHandle == null) {
+                return null;
+            }
+            MethodRef bsmMethod = resolveMethodRef(bsmHandle.referenceIndex());
+            if (bsmMethod == null || !"java/lang/invoke/LambdaMetafactory".equals(bsmMethod.owner())) {
+                return null;
+            }
+            int[] args = bsm.argumentCpIndices();
+            if (args.length < 2) {
+                return null;
+            }
+            MethodHandleEntry implHandle = resolveMethodHandle(args[1]);
+            if (implHandle == null) {
+                return null;
+            }
+            return resolveMethodRef(implHandle.referenceIndex());
+        }
+
+        public String resolveClassName(int cpIdx) {
             if (cpIdx <= 0 || cpIdx >= classNameIdx.length) {
                 return null;
             }
             int uIdx = classNameIdx[cpIdx];
             return (uIdx > 0 && uIdx < utf8Pool.length) ? utf8Pool[uIdx] : null;
         }
+
+        public Object resolveConstant(int cpIdx) {
+            if (cpConstantValues == null || cpIdx <= 0 || cpIdx >= cpConstantValues.length) {
+                return null;
+            }
+            return cpConstantValues[cpIdx];
+        }
+    }
+
+    /**
+     * Parses raw JVM {@code .class} bytes into a zero-classloading {@link RawClassFile} view
+     * including constant pool, fields, methods, {@code Code.exception_table}, {@code LineNumberTable},
+     * and {@code BootstrapMethods}.
+     *
+     * @param classBytes raw classfile bytes
+     * @return parsed {@link RawClassFile}, or {@code null} if the bytes are not a valid classfile
+     */
+    public static RawClassFile parseRawClassBytes(byte[] classBytes) {
+        return parseClassBytes(classBytes);
     }
 
     static RawClassFile parseClassBytes(byte[] classBytes) {
@@ -5693,7 +6324,7 @@ public final class BytecodeSsaLifter {
                 }
             }
 
-            in.readUnsignedShort(); // access_flags
+            int classAccessFlags = in.readUnsignedShort(); // access_flags
             int thisClassIdx = in.readUnsignedShort();
             String thisClass = utf8Pool[classNameIdx[thisClassIdx]];
             int superClassIdx = in.readUnsignedShort(); // super_class
@@ -5757,6 +6388,8 @@ public final class BytecodeSsaLifter {
                 int maxStack = 0;
                 int maxLocals = 0;
                 List<LocalVarEntry> localVars = new ArrayList<>();
+                List<ExceptionHandlerEntry> exceptionTable = new ArrayList<>();
+                List<LineNumberEntry> lineNumbers = new ArrayList<>();
 
                 for (int a = 0; a < mAttrs; a++) {
                     String attrName = utf8Pool[in.readUnsignedShort()];
@@ -5771,7 +6404,18 @@ public final class BytecodeSsaLifter {
                         code = new byte[codeLen];
                         in.readFully(code);
                         int excLen = in.readUnsignedShort();
-                        in.skipBytes(excLen * 8);
+                        for (int e = 0; e < excLen; e++) {
+                            int exStartPc = in.readUnsignedShort();
+                            int exEndPc = in.readUnsignedShort();
+                            int exHandlerPc = in.readUnsignedShort();
+                            int catchTypeIdx = in.readUnsignedShort();
+                            String catchType = (catchTypeIdx > 0 && catchTypeIdx < classNameIdx.length
+                                    && classNameIdx[catchTypeIdx] > 0)
+                                    ? utf8Pool[classNameIdx[catchTypeIdx]]
+                                    : null;
+                            exceptionTable.add(new ExceptionHandlerEntry(
+                                    exStartPc, exEndPc, exHandlerPc, catchType));
+                        }
                         int subAttrs = in.readUnsignedShort();
                         for (int sa = 0; sa < subAttrs; sa++) {
                             String subName = utf8Pool[in.readUnsignedShort()];
@@ -5786,6 +6430,13 @@ public final class BytecodeSsaLifter {
                                     int slot = in.readUnsignedShort();
                                     localVars.add(new LocalVarEntry(startPc, length, lvName, lvDesc, slot));
                                 }
+                            } else if ("LineNumberTable".equals(subName)) {
+                                int lntCount = in.readUnsignedShort();
+                                for (int l = 0; l < lntCount; l++) {
+                                    int startPc = in.readUnsignedShort();
+                                    int lineNumber = in.readUnsignedShort();
+                                    lineNumbers.add(new LineNumberEntry(startPc, lineNumber));
+                                }
                             } else {
                                 in.skipBytes(subLen);
                             }
@@ -5794,7 +6445,16 @@ public final class BytecodeSsaLifter {
                         in.skipBytes(attrLen);
                     }
                 }
-                methods.add(new RawMethod(mFlags, mName, mDesc, maxStack, maxLocals, code, localVars));
+                methods.add(new RawMethod(
+                        mFlags,
+                        mName,
+                        mDesc,
+                        maxStack,
+                        maxLocals,
+                        code,
+                        localVars,
+                        exceptionTable,
+                        lineNumbers));
             }
 
             List<BootstrapMethodEntry> bootstrapMethods = new ArrayList<>();
@@ -5819,6 +6479,7 @@ public final class BytecodeSsaLifter {
             }
 
             return new RawClassFile(
+                    classAccessFlags,
                     thisClass,
                     superClass,
                     interfaces,

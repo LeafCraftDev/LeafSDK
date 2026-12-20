@@ -8,6 +8,10 @@ import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.EffectFrame;
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.EntryPointKind;
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.FieldDescriptorMeta;
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.FindingKind;
+import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.LambdaPassSite;
+import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.LockHold;
+import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.LockMode;
+import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.LockWrapperMethodMetadata;
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.MethodNode;
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.ParsedClass;
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.ProofObligation;
@@ -75,6 +79,26 @@ final class BytecodeParityAnalyzers {
             Map<String, MethodNode> methodsBySymbol,
             Set<String> allAsyncSpawnedLambdas
     ) {
+        return computeClassSharedStateMatrix(
+                artifactName,
+                startingFindingSeq,
+                classesByName,
+                methodsBySymbol,
+                allAsyncSpawnedLambdas,
+                Map.of()
+        );
+    }
+
+    static SharedStateAnalysisResult computeClassSharedStateMatrix(
+            String artifactName,
+            int startingFindingSeq,
+            Map<String, ParsedClass> classesByName,
+            Map<String, MethodNode> methodsBySymbol,
+            Set<String> allAsyncSpawnedLambdas,
+            Map<String, LockWrapperMethodMetadata> lockWrapperMetaBySymbol
+    ) {
+        Map<String, LockWrapperMethodMetadata> wrapperMeta =
+                lockWrapperMetaBySymbol != null ? lockWrapperMetaBySymbol : Map.of();
         List<ClassSharedStateHazard> hazards = new ArrayList<>();
         List<CausalFinding> findings = new ArrayList<>();
         int seq = startingFindingSeq;
@@ -125,8 +149,17 @@ final class BytecodeParityAnalyzers {
                 }
             }
 
-            // Compute effective lock sets per method in this class (including multi-hop helpers and nestmate callers)
-            Map<String, Set<String>> effectiveLocksByMethod = computeEffectiveLocksForClass(pc, methodsBySymbol);
+            // Compute effective lock sets per method in this class (including multi-hop helpers, nestmate callers,
+            // and fail-closed same-class lock-wrapper lambdas)
+            EffectiveLocks effectiveLocks = computeEffectiveLocksForClass(
+                    pc,
+                    classesByName,
+                    methodsBySymbol,
+                    wrapperMeta,
+                    transitiveAsyncMethods
+            );
+            Map<String, Set<String>> effectiveLocksByMethod = effectiveLocks.allLocksByMethod();
+            Map<String, Set<String>> exclusiveLocksByMethod = effectiveLocks.exclusiveLocksByMethod();
             Map<String, Set<String>> causalReachable = buildIntraClassCausalReachability(pc);
 
             for (FieldDescriptorMeta meta : pc.declaredFieldMeta().values()) {
@@ -189,9 +222,13 @@ final class BytecodeParityAnalyzers {
                 Set<String> commonLocks = null;
                 Set<String> writerCommonLocks = null;
 
+                Set<MethodNode> writerSet = new LinkedHashSet<>(writers);
                 for (MethodNode acc : accessors) {
-                    Set<String> locks = effectiveLocksByMethod.getOrDefault(acc.symbol(), acc.acquiredLocks());
-                    if (!locks.isEmpty()) {
+                    Set<String> allLocks = effectiveLocksByMethod.getOrDefault(acc.symbol(), acc.acquiredLocks());
+                    Set<String> locks = writerSet.contains(acc)
+                            ? exclusiveLocksByMethod.getOrDefault(acc.symbol(), acc.acquiredLocks())
+                            : allLocks;
+                    if (!allLocks.isEmpty()) {
                         anyLocked = true;
                         if (locks.contains("this")) {
                             anyIntrinsicThisLocked = true;
@@ -222,8 +259,9 @@ final class BytecodeParityAnalyzers {
                         || "S".equals(meta.descriptor())
                         || "B".equals(meta.descriptor());
                 for (MethodNode w : writers) {
-                    Set<String> locks = effectiveLocksByMethod.getOrDefault(w.symbol(), w.acquiredLocks());
-                    if (!locks.isEmpty()) {
+                    Set<String> allWriterLocks = effectiveLocksByMethod.getOrDefault(w.symbol(), w.acquiredLocks());
+                    Set<String> locks = exclusiveLocksByMethod.getOrDefault(w.symbol(), w.acquiredLocks());
+                    if (!allWriterLocks.isEmpty()) {
                         anyWriterLocked = true;
                         if (locks.contains("this")) {
                             anyIntrinsicThisWriterLocked = true;
@@ -325,7 +363,7 @@ final class BytecodeParityAnalyzers {
                             + " [" + hazardKind + "]");
                     for (MethodNode w : writers) {
                         steps.add("WRITER " + BytecodeCausalGraphScanner.simpleMethodRef(w.symbol())
-                                + " locks=" + effectiveLocksByMethod.getOrDefault(w.symbol(), w.acquiredLocks()));
+                                + " locks=" + exclusiveLocksByMethod.getOrDefault(w.symbol(), w.acquiredLocks()));
                     }
                     for (MethodNode r : readers) {
                         if (!writers.contains(r)) {
@@ -356,24 +394,37 @@ final class BytecodeParityAnalyzers {
         return new SharedStateAnalysisResult(hazards, findings);
     }
 
-    /**
-     * Propagates caller locks across multi-hop intra-class and nestmate call chains when every
-     * caller of a helper holds a common lock (or when a helper is explicitly named {@code *Locked}).
-     */
-    private static Map<String, Set<String>> computeEffectiveLocksForClass(
-            ParsedClass pc,
-            Map<String, MethodNode> methodsBySymbol
+    private record EffectiveLocks(
+            Map<String, Set<String>> allLocksByMethod,
+            Map<String, Set<String>> exclusiveLocksByMethod
     ) {
-        Map<String, Set<String>> out = new LinkedHashMap<>();
+    }
+
+    /**
+     * Propagates caller locks across multi-hop intra-class, nestmate, and verified same-class
+     * lock-wrapper lambda call chains when every caller of a helper holds a common lock
+     * (or when a helper is explicitly named {@code *Locked}).
+     */
+    private static EffectiveLocks computeEffectiveLocksForClass(
+            ParsedClass pc,
+            Map<String, ParsedClass> classesByName,
+            Map<String, MethodNode> methodsBySymbol,
+            Map<String, LockWrapperMethodMetadata> lockWrapperMetaBySymbol,
+            Set<String> transitiveAsyncMethods
+    ) {
+        Map<String, Set<String>> allOut = new LinkedHashMap<>();
+        Map<String, Set<String>> exclusiveOut = new LinkedHashMap<>();
         Map<String, List<MethodNode>> callersByTarget = new LinkedHashMap<>();
         for (MethodNode m : pc.methods().values()) {
-            out.computeIfAbsent(m.symbol(), k -> new LinkedHashSet<>()).addAll(m.acquiredLocks());
+            allOut.computeIfAbsent(m.symbol(), k -> new LinkedHashSet<>()).addAll(m.acquiredLocks());
+            exclusiveOut.computeIfAbsent(m.symbol(), k -> new LinkedHashSet<>()).addAll(m.acquiredLocks());
         }
         for (MethodNode caller : methodsBySymbol.values()) {
             if (!sameTopLevelClass(caller.ownerClass(), pc.binaryClassName())) {
                 continue;
             }
-            out.computeIfAbsent(caller.symbol(), k -> new LinkedHashSet<>()).addAll(caller.acquiredLocks());
+            allOut.computeIfAbsent(caller.symbol(), k -> new LinkedHashSet<>()).addAll(caller.acquiredLocks());
+            exclusiveOut.computeIfAbsent(caller.symbol(), k -> new LinkedHashSet<>()).addAll(caller.acquiredLocks());
             for (String called : caller.calledMethods()) {
                 if (called.startsWith(pc.binaryClassName() + "#")) {
                     String targetName = called.substring(pc.binaryClassName().length() + 1);
@@ -384,56 +435,379 @@ final class BytecodeParityAnalyzers {
                 }
             }
         }
+
+        Map<String, List<Map<String, LockHold>>> wrapperCallersByTarget = new LinkedHashMap<>();
+        Set<String> vetoedLambdaTargets = new LinkedHashSet<>();
+        if (lockWrapperMetaBySymbol != null && !lockWrapperMetaBySymbol.isEmpty()) {
+            Set<ParsedClass> nestClasses = new LinkedHashSet<>();
+            nestClasses.add(pc);
+            if (classesByName != null) {
+                for (ParsedClass candidate : classesByName.values()) {
+                    if (sameTopLevelClass(candidate.binaryClassName(), pc.binaryClassName())) {
+                        nestClasses.add(candidate);
+                    }
+                }
+            }
+            String targetPrefix = pc.binaryClassName() + "#";
+            for (ParsedClass nestCls : nestClasses) {
+                for (MethodNode enclosing : nestCls.methods().values()) {
+                    LockWrapperMethodMetadata meta = metadataFor(lockWrapperMetaBySymbol, enclosing);
+                    if (meta == null) {
+                        continue;
+                    }
+                    vetoedLambdaTargets.addAll(meta.escapedLambdaTargets());
+                    for (LambdaPassSite site : meta.lambdaPassSites()) {
+                        if (!site.targetLambdaSymbol().startsWith(targetPrefix)) {
+                            continue;
+                        }
+                        String targetName = site.targetLambdaSymbol().substring(targetPrefix.length());
+                        MethodNode target = pc.methods().get(targetName);
+                        if (target == null) {
+                            continue;
+                        }
+                        Map<String, LockHold> wrapperLocks = resolveQualifyingWrapperLocks(
+                                site,
+                                pc,
+                                classesByName,
+                                lockWrapperMetaBySymbol,
+                                transitiveAsyncMethods
+                        );
+                        if (wrapperLocks.isEmpty()) {
+                            vetoedLambdaTargets.add(target.symbol());
+                        } else {
+                            wrapperCallersByTarget
+                                    .computeIfAbsent(target.symbol(), k -> new ArrayList<>())
+                                    .add(wrapperLocks);
+                        }
+                    }
+                }
+            }
+        }
+
         boolean changed = true;
         int iter = 0;
         while (changed && iter++ < 6) {
             changed = false;
             for (MethodNode m : pc.methods().values()) {
-                Set<String> curLocks = out.get(m.symbol());
-                if (curLocks != null && !curLocks.isEmpty()) {
+                Set<String> curAllLocks = allOut.get(m.symbol());
+                if (curAllLocks != null && !curAllLocks.isEmpty()) {
+                    continue;
+                }
+                if (vetoedLambdaTargets.contains(m.symbol())) {
                     continue;
                 }
                 List<MethodNode> callers = callersByTarget.get(m.symbol());
-                if (callers == null || callers.isEmpty()) {
+                List<Map<String, LockHold>> wrapperCallers = wrapperCallersByTarget.get(m.symbol());
+                boolean hasDirect = callers != null && !callers.isEmpty();
+                boolean hasWrapper = wrapperCallers != null && !wrapperCallers.isEmpty();
+                if (!hasDirect && !hasWrapper) {
                     continue;
                 }
-                if (m.name().endsWith("Locked")) {
-                    Set<String> unionLocks = new LinkedHashSet<>();
+                if (m.name().endsWith("Locked") && hasDirect && !hasWrapper) {
+                    Set<String> unionAll = new LinkedHashSet<>();
+                    Set<String> unionExcl = new LinkedHashSet<>();
                     for (MethodNode c : callers) {
-                        unionLocks.addAll(out.getOrDefault(c.symbol(), c.acquiredLocks()));
+                        unionAll.addAll(allOut.getOrDefault(c.symbol(), c.acquiredLocks()));
+                        unionExcl.addAll(exclusiveOut.getOrDefault(c.symbol(), c.acquiredLocks()));
                     }
-                    if (!unionLocks.isEmpty()) {
-                        out.get(m.symbol()).addAll(unionLocks);
+                    if (!unionAll.isEmpty()) {
+                        allOut.get(m.symbol()).addAll(unionAll);
+                        exclusiveOut.get(m.symbol()).addAll(unionExcl);
                         changed = true;
                     }
                     continue;
                 }
-                Set<String> callerCommon = null;
-                for (MethodNode c : callers) {
-                    if (LIFECYCLE_METHODS.contains(c.name())) {
-                        continue;
-                    }
-                    Set<String> rawLocks = out.getOrDefault(c.symbol(), c.acquiredLocks());
-                    Set<String> cLocks;
-                    if (!c.ownerClass().equals(pc.binaryClassName()) && !rawLocks.isEmpty()) {
-                        cLocks = new LinkedHashSet<>(rawLocks);
-                        cLocks.add("this");
-                    } else {
-                        cLocks = rawLocks;
-                    }
-                    if (callerCommon == null) {
-                        callerCommon = new LinkedHashSet<>(cLocks);
-                    } else {
-                        callerCommon.retainAll(cLocks);
+                Set<String> callerCommonAll = null;
+                Set<String> callerCommonExcl = null;
+                if (hasDirect) {
+                    for (MethodNode c : callers) {
+                        if (LIFECYCLE_METHODS.contains(c.name())) {
+                            continue;
+                        }
+                        Set<String> rawAll = allOut.getOrDefault(c.symbol(), c.acquiredLocks());
+                        Set<String> rawExcl = exclusiveOut.getOrDefault(c.symbol(), c.acquiredLocks());
+                        Set<String> cAll;
+                        Set<String> cExcl;
+                        if (!c.ownerClass().equals(pc.binaryClassName()) && !rawAll.isEmpty()) {
+                            cAll = new LinkedHashSet<>(rawAll);
+                            cAll.add("this");
+                            cExcl = new LinkedHashSet<>(rawExcl);
+                            if (!rawExcl.isEmpty()) {
+                                cExcl.add("this");
+                            }
+                        } else {
+                            cAll = rawAll;
+                            cExcl = rawExcl;
+                        }
+                        if (callerCommonAll == null) {
+                            callerCommonAll = new LinkedHashSet<>(cAll);
+                            callerCommonExcl = new LinkedHashSet<>(cExcl);
+                        } else {
+                            callerCommonAll.retainAll(cAll);
+                            callerCommonExcl.retainAll(cExcl);
+                        }
                     }
                 }
-                if (callerCommon != null && !callerCommon.isEmpty()) {
-                    out.get(m.symbol()).addAll(callerCommon);
+                if (hasWrapper) {
+                    for (Map<String, LockHold> wLocks : wrapperCallers) {
+                        Set<String> wAll = wLocks.keySet();
+                        Set<String> wExcl = new LinkedHashSet<>();
+                        for (Map.Entry<String, LockHold> e : wLocks.entrySet()) {
+                            if (e.getValue().mode() == LockMode.EXCLUSIVE) {
+                                wExcl.add(e.getKey());
+                            }
+                        }
+                        if (callerCommonAll == null) {
+                            callerCommonAll = new LinkedHashSet<>(wAll);
+                            callerCommonExcl = new LinkedHashSet<>(wExcl);
+                        } else {
+                            callerCommonAll.retainAll(wAll);
+                            callerCommonExcl.retainAll(wExcl);
+                        }
+                    }
+                }
+                if (callerCommonAll != null && !callerCommonAll.isEmpty()) {
+                    allOut.get(m.symbol()).addAll(callerCommonAll);
+                    if (callerCommonExcl != null && !callerCommonExcl.isEmpty()) {
+                        exclusiveOut.get(m.symbol()).addAll(callerCommonExcl);
+                    }
                     changed = true;
                 }
             }
         }
+        return new EffectiveLocks(allOut, exclusiveOut);
+    }
+
+    private static LockWrapperMethodMetadata metadataFor(
+            Map<String, LockWrapperMethodMetadata> metaBySymbol,
+            MethodNode method
+    ) {
+        if (metaBySymbol == null || method == null) {
+            return null;
+        }
+        LockWrapperMethodMetadata exact = metaBySymbol.get(method.symbol() + method.descriptor());
+        if (exact != null) {
+            return exact;
+        }
+        return metaBySymbol.get(method.symbol());
+    }
+
+    private static Map<String, LockHold> resolveQualifyingWrapperLocks(
+            LambdaPassSite site,
+            ParsedClass pc,
+            Map<String, ParsedClass> classesByName,
+            Map<String, LockWrapperMethodMetadata> wrapperMeta,
+            Set<String> transitiveAsyncMethods
+    ) {
+        String receiverSym = site.receiverMethodSymbol();
+        if (receiverSym == null) {
+            return Map.of();
+        }
+        int hash = receiverSym.indexOf('#');
+        if (hash <= 0 || hash + 1 >= receiverSym.length()) {
+            return Map.of();
+        }
+        String recvOwner = receiverSym.substring(0, hash);
+        String recvName = receiverSym.substring(hash + 1);
+        if (!sameTopLevelClass(recvOwner, pc.binaryClassName())) {
+            return Map.of();
+        }
+        ParsedClass recvClass = recvOwner.equals(pc.binaryClassName())
+                ? pc
+                : (classesByName != null ? classesByName.get(recvOwner) : null);
+        if (recvClass == null) {
+            return Map.of();
+        }
+        String expectedArgDesc = "L" + site.functionalInterface().replace('.', '/') + ";";
+        List<MethodNode> candidates = new ArrayList<>();
+        for (MethodNode cand : recvClass.methods().values()) {
+            if (cand.name().equals(recvName)
+                    && BytecodeCausalGraphScanner.parseMethodParamDescriptors(cand.descriptor()).contains(expectedArgDesc)) {
+                candidates.add(cand);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return Map.of();
+        }
+        String samKey = site.functionalInterface() + "#" + site.samMethodName();
+        Map<String, LockHold> intersected = null;
+        for (MethodNode wrapper : candidates) {
+            if (isAsyncWrapper(wrapper, transitiveAsyncMethods)) {
+                return Map.of();
+            }
+            Map<String, LockHold> mustLocks = resolveWrapperMustLocksForSam(
+                    wrapper,
+                    site.functionalInterface(),
+                    samKey,
+                    pc,
+                    classesByName,
+                    wrapperMeta,
+                    transitiveAsyncMethods
+            );
+            if (mustLocks.isEmpty()) {
+                return Map.of();
+            }
+            intersected = intersected == null
+                    ? new LinkedHashMap<>(mustLocks)
+                    : intersectLockHoldMaps(intersected, mustLocks);
+            if (intersected.isEmpty()) {
+                return Map.of();
+            }
+        }
+        return intersected != null ? intersected : Map.of();
+    }
+
+    private static Map<String, LockHold> resolveWrapperMustLocksForSam(
+            MethodNode wrapper,
+            String funcIface,
+            String samKey,
+            ParsedClass pc,
+            Map<String, ParsedClass> classesByName,
+            Map<String, LockWrapperMethodMetadata> wrapperMeta,
+            Set<String> transitiveAsyncMethods
+    ) {
+        LockWrapperMethodMetadata wMeta = metadataFor(wrapperMeta, wrapper);
+        if (wMeta == null || wMeta.mustHeldLocksByCallRef().isEmpty()) {
+            return Map.of();
+        }
+        Map<String, LockHold> direct = wMeta.mustHeldLocksByCallRef().get(samKey);
+        if (direct != null && !direct.isEmpty()) {
+            return direct;
+        }
+        String expectedArgDesc = "L" + funcIface.replace('.', '/') + ";";
+        // Fail closed if wrapper also invokes any same-top-level-class functional helper outside locks
+        for (String calledRef : wrapper.calledMethods()) {
+            if (wMeta.mustHeldLocksByCallRef().containsKey(calledRef)) {
+                continue;
+            }
+            int hash = calledRef.indexOf('#');
+            if (hash <= 0 || hash + 1 >= calledRef.length()) {
+                continue;
+            }
+            String hOwner = calledRef.substring(0, hash);
+            String hName = calledRef.substring(hash + 1);
+            if (!sameTopLevelClass(hOwner, pc.binaryClassName())) {
+                continue;
+            }
+            ParsedClass hClass = hOwner.equals(pc.binaryClassName())
+                    ? pc
+                    : (classesByName != null ? classesByName.get(hOwner) : null);
+            if (hClass == null) {
+                continue;
+            }
+            for (MethodNode cand : hClass.methods().values()) {
+                if (cand.name().equals(hName)
+                        && BytecodeCausalGraphScanner.parseMethodParamDescriptors(cand.descriptor()).contains(expectedArgDesc)) {
+                    return Map.of();
+                }
+            }
+        }
+        Map<String, LockHold> delegated = null;
+        for (Map.Entry<String, Map<String, LockHold>> entry : wMeta.mustHeldLocksByCallRef().entrySet()) {
+            String callRef = entry.getKey();
+            Map<String, LockHold> heldOnCall = entry.getValue();
+            if (heldOnCall.isEmpty()) {
+                continue;
+            }
+            int hash = callRef.indexOf('#');
+            if (hash <= 0 || hash + 1 >= callRef.length()) {
+                continue;
+            }
+            String hOwner = callRef.substring(0, hash);
+            String hName = callRef.substring(hash + 1);
+            if (!sameTopLevelClass(hOwner, pc.binaryClassName())) {
+                continue;
+            }
+            ParsedClass hClass = hOwner.equals(pc.binaryClassName())
+                    ? pc
+                    : (classesByName != null ? classesByName.get(hOwner) : null);
+            if (hClass == null) {
+                continue;
+            }
+            List<MethodNode> matchingHelpers = new ArrayList<>();
+            for (MethodNode cand : hClass.methods().values()) {
+                if (cand.name().equals(hName)
+                        && BytecodeCausalGraphScanner.parseMethodParamDescriptors(cand.descriptor()).contains(expectedArgDesc)) {
+                    matchingHelpers.add(cand);
+                }
+            }
+            if (matchingHelpers.isEmpty()) {
+                continue;
+            }
+            for (MethodNode h : matchingHelpers) {
+                if (isAsyncWrapper(h, transitiveAsyncMethods)
+                        || callsLockRelease(h)
+                        || !h.calledMethods().contains(samKey)) {
+                    return Map.of();
+                }
+            }
+            delegated = delegated == null
+                    ? new LinkedHashMap<>(heldOnCall)
+                    : intersectLockHoldMaps(delegated, heldOnCall);
+            if (delegated.isEmpty()) {
+                return Map.of();
+            }
+        }
+        return delegated != null ? delegated : Map.of();
+    }
+
+    private static Map<String, LockHold> intersectLockHoldMaps(
+            Map<String, LockHold> a,
+            Map<String, LockHold> b
+    ) {
+        Map<String, LockHold> out = new LinkedHashMap<>();
+        for (Map.Entry<String, LockHold> entry : a.entrySet()) {
+            LockHold other = b.get(entry.getKey());
+            if (other != null) {
+                out.put(entry.getKey(), entry.getValue().intersect(other));
+            }
+        }
         return out;
+    }
+
+    private static boolean isAsyncWrapper(MethodNode w, Set<String> transitiveAsyncMethods) {
+        if (w == null) {
+            return true;
+        }
+        if ((transitiveAsyncMethods != null && transitiveAsyncMethods.contains(w.symbol()))
+                || w.semanticMacros().contains("@scheduler_dispatch")
+                || w.directEffectSinks().contains("ASYNC_SCHEDULER")
+                || !w.asyncFunctionalDispatches().isEmpty()) {
+            return true;
+        }
+        for (String called : w.calledMethods()) {
+            if (called.contains("Executor#")
+                    || called.contains("ExecutorService#")
+                    || called.contains("ThreadPool")
+                    || called.contains("ForkJoinPool#")
+                    || called.contains("java.lang.Thread#start")
+                    || called.contains("java.lang.Thread#<init>")
+                    || called.contains("CompletableFuture#")
+                    || called.contains("CompletionStage#")
+                    || called.contains("BukkitScheduler#runTask")
+                    || called.contains("RegionScheduler#")
+                    || called.contains("GlobalRegionScheduler#")
+                    || called.contains("EntityScheduler#")
+                    || called.contains("AsyncScheduler#")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean callsLockRelease(MethodNode m) {
+        for (String called : m.calledMethods()) {
+            if ((called.contains("concurrent.locks.") || called.contains("Lock#"))
+                    && (called.endsWith("#unlock")
+                    || called.endsWith("#unlockRead")
+                    || called.endsWith("#unlockWrite")
+                    || called.endsWith("#tryUnlockRead")
+                    || called.endsWith("#tryUnlockWrite")
+                    || called.endsWith("#tryConvertToOptimisticRead"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean sameTopLevelClass(String clsA, String clsB) {

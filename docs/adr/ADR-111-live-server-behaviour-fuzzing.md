@@ -60,10 +60,10 @@ A non-leak finding shall not need amplification: it shall not go through the lad
 
 ### 2.5 Verdict semantics
 
-- **FAIL:** a leak confirmed at the top rung, or a reproduced target-attributed finding.
-- **INCONCLUSIVE:** a signal that did not confirm, such as a leak candidate lost at scale or a target finding that did not reproduce.
-- **PASS:** nothing found within budget. A PASS shall never be read as proof that the target is fault-free. Once coverage feedback exists (2.6), every PASS shall state how much of the target's code the run reached.
-- `verdict.json` shall list one entry per signature with its replay result, and `confirmed_by` shall name the oracles (leak and/or finding oracles) behind a FAIL. Per-target `findings.jsonl` and `finding-replays.jsonl` keep the raw evidence.
+- **FAIL:** a leak confirmed at the top rung (or stopped by the heap limit), or a reproduced target-attributed finding.
+- **INCONCLUSIVE:** any unresolved leak candidate (cut off by successive halving while still holding, insufficient usable reps at its final rung, one-sided top-rung growth where only `count_ok` or only `heap_ok` holds, zero prediction with positive growth, or never climbed), any target-attributed non-control finding that did not reproduce, or a failed behavioral coverage gate (`--min-pass-episodes`, `--min-exec-ratio`, `--min-usable-ratio`, `--min-pairs`, exercised action/console categories, and `--min-probes` when `--coverage` is active).
+- **PASS:** zero confirmed leaks/findings, zero unresolved signals, and a passing coverage gate. Leak candidates disproved by the ladder as `refuted_micro` (signal lost before the top rung with sufficient usable reps) or `refuted_bounded` (top rung reached with sufficient usable reps and both `count_ok=false` and `heap_ok=false`) resolve to `PASS` (`verdict_reason: "all_candidates_refuted"`) rather than poisoning long runs. A PASS shall never be read as proof that the target is fault-free; `verdict.json` records `coverage_gate`, exercised behavioral categories, and `probes_reached` when `--coverage` is enabled.
+- `verdict.json` shall list one entry per signature with its replay result, `candidate_outcomes` per leak candidate, `verdict_reason`, `coverage_gate`, and `confirmed_by` naming the oracles (leak and/or finding oracles) behind a FAIL. Per-target `findings.jsonl` and `finding-replays.jsonl` keep the raw evidence.
 
 ### 2.6 Coverage feedback (accepted direction)
 

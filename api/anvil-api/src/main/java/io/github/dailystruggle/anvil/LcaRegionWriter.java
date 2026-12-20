@@ -903,7 +903,15 @@ public final class LcaRegionWriter {
         private final AtomicInteger coldPositionalReadCount = new AtomicInteger(0);
         private volatile SoftReference<SlabReadAheadSnapshot> readAheadRef;
         private volatile SoftReference<DirectReadAheadSnapshot> directReadAheadRef;
+        private volatile LcaRegionFileStorage.DirectReadAheadHandle directReadAheadHandle;
         private long sequentialReadAheadCount = 0;
+
+        private void clearDirectReadAhead() {
+            this.directReadAheadRef = null;
+            LcaRegionFileStorage.DirectReadAheadHandle prev = this.directReadAheadHandle;
+            this.directReadAheadHandle = null;
+            LcaRegionFileStorage.releaseGlobalDirectReadAhead(prev);
+        }
 
         private final Map<String, Integer> blockStateToId = new ConcurrentHashMap<>();
         private final List<String> idToBlockState = Collections.synchronizedList(new ArrayList<>());
@@ -1989,7 +1997,7 @@ public final class LcaRegionWriter {
             this.readAheadMaxBytes = Math.max(65536, maxBytes);
             if (!enabled) {
                 this.readAheadRef = null;
-                this.directReadAheadRef = null;
+                this.clearDirectReadAhead();
             }
         }
 
@@ -2471,12 +2479,18 @@ public final class LcaRegionWriter {
             pendingWriteCount = 0;
             pendingWriteBytes = 0;
             this.readAheadRef = null;
-            this.directReadAheadRef = null;
+            this.clearDirectReadAhead();
             return cursor;
         }
 
         private DirectReadAheadSnapshot tryLoadDirectReadAhead(FileChannel ch, long requiredEnd) throws IOException {
-            if (ch == null || !ch.isOpen()) {
+            if (!LcaRegionFileStorage.DIRECT_REGION_READ_AHEAD_ENABLED
+                    || !this.readAheadEnabled
+                    || ch == null
+                    || !ch.isOpen()) {
+                return null;
+            }
+            if (this.coldPositionalReadCount.incrementAndGet() < this.readAheadTriggerReads) {
                 return null;
             }
             synchronized (this) {
@@ -2495,7 +2509,7 @@ public final class LcaRegionWriter {
                 long poolBase = (long) slabPoolBaseSlab << LcaRegionReader.SLAB_SHIFT;
                 long poolEnd = (long) activeEndSlab << LcaRegionReader.SLAB_SHIFT;
                 long len = poolEnd - poolBase;
-                if (len <= 0L || len > readAheadMaxBytes) {
+                if (len <= 0L || len > readAheadMaxBytes || len > LcaRegionFileStorage.MAX_READ_AHEAD_TOTAL_BYTES) {
                     return null;
                 }
                 ByteBuffer directBuf = ByteBuffer.allocateDirect((int) len);
@@ -2508,8 +2522,12 @@ public final class LcaRegionWriter {
                     pos += n;
                 }
                 directBuf.flip();
+                this.clearDirectReadAhead();
                 DirectReadAheadSnapshot snap = new DirectReadAheadSnapshot(this.compactionEpoch, poolBase, directBuf);
                 this.directReadAheadRef = new SoftReference<>(snap);
+                this.directReadAheadHandle =
+                        LcaRegionFileStorage.registerGlobalDirectReadAhead((int) len, this::clearDirectReadAhead);
+                this.coldPositionalReadCount.set(0);
                 this.sequentialReadAheadCount++;
                 return snap;
             }
@@ -3198,13 +3216,16 @@ public final class LcaRegionWriter {
                     }
                     ByteBuffer slabBuf;
                     int viewOffset;
-                    SoftReference<DirectReadAheadSnapshot> ref = this.directReadAheadRef;
-                    DirectReadAheadSnapshot snap = ref != null ? ref.get() : null;
-                    if (snap == null
-                            || snap.compactionEpoch != epochBefore
-                            || payloadStartOffset < snap.baseFileOffset
-                            || (payloadStartOffset - snap.baseFileOffset) + exactByteLen20 > snap.directBuf.limit()) {
-                        snap = tryLoadDirectReadAhead(ch, payloadStartOffset + exactByteLen20);
+                    DirectReadAheadSnapshot snap = null;
+                    if (LcaRegionFileStorage.DIRECT_REGION_READ_AHEAD_ENABLED) {
+                        SoftReference<DirectReadAheadSnapshot> ref = this.directReadAheadRef;
+                        snap = ref != null ? ref.get() : null;
+                        if (snap == null
+                                || snap.compactionEpoch != epochBefore
+                                || payloadStartOffset < snap.baseFileOffset
+                                || (payloadStartOffset - snap.baseFileOffset) + exactByteLen20 > snap.directBuf.limit()) {
+                            snap = tryLoadDirectReadAhead(ch, payloadStartOffset + exactByteLen20);
+                        }
                     }
                     if (snap != null
                             && snap.compactionEpoch == epochBefore
@@ -4280,7 +4301,7 @@ public final class LcaRegionWriter {
                 compactionEpoch++;
                 try {
                     this.readAheadRef = null;
-                    this.directReadAheadRef = null;
+                    this.clearDirectReadAhead();
                     this.cachedParsedDict = null;
                     Arrays.fill(graceSlabStarts, 0);
                     Arrays.fill(graceSlabCounts, 0);
@@ -4333,7 +4354,7 @@ public final class LcaRegionWriter {
             compactionEpoch++;
             try {
                 this.readAheadRef = null;
-                this.directReadAheadRef = null;
+                this.clearDirectReadAhead();
                 this.cachedParsedDict = null;
                 dirty = true;
                 Arrays.fill(graceSlabStarts, 0);
@@ -4441,7 +4462,7 @@ public final class LcaRegionWriter {
             } finally {
                 releaseAllPendingGatherPins();
                 this.readAheadRef = null;
-                this.directReadAheadRef = null;
+                this.clearDirectReadAhead();
                 unregisterOpenLiveArchive(backingFile, this);
                 if (channel != null) {
                     try {
@@ -4476,7 +4497,7 @@ public final class LcaRegionWriter {
             } finally {
                 releaseAllPendingGatherPins();
                 this.readAheadRef = null;
-                this.directReadAheadRef = null;
+                this.clearDirectReadAhead();
                 unregisterOpenLiveArchive(backingFile, this);
                 if (channel != null) {
                     try {
@@ -4946,7 +4967,7 @@ public final class LcaRegionWriter {
                 LcaRegionReader.setVolatileLongBE(buffer, ptrByteOffset, newPtr);
                 persistPointerAndSecDed(chunkIdx);
                 this.readAheadRef = null;
-                this.directReadAheadRef = null;
+                this.clearDirectReadAhead();
             } catch (RuntimeException | Error e) {
                 buffer[secDedTableOffset + chunkIdx] = oldSyn;
                 LcaRegionReader.setVolatileLongBE(buffer, ptrByteOffset, oldPtr);

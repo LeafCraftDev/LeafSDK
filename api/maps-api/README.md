@@ -1,6 +1,6 @@
 # maps-api
 
-Platform-neutral runtime cartography and diagnostics rendering SPI (`io.github.dailystruggle.mapsapi`). Pure Java 17 on the core model, renderers, and `ImageMapCanvas` bridge (no Bukkit, Fabric, NeoForge, or `rtp-core` dependency; `spigot-api` is `compileOnly` for the optional `.bukkit.BukkitMapBinding`), enabling any standalone plugin or mod (e.g. `TreeGen`, `WorldGuardLite`) to render 2D heatmaps, dual sparklines, and region overlays onto 128x128 in-game map items, PNG/BMP files, or asynchronous Web Mercator tiles.
+Platform-neutral runtime cartography and diagnostics rendering SPI (`io.github.dailystruggle.mapsapi`). Pure Java 17 on the core model, renderers, and `ImageMapCanvas` bridge (no Bukkit, Fabric, NeoForge, or `rtp-core` dependency; `spigot-api` is `compileOnly` for the optional `.bukkit.BukkitMapBinding`). Standalone plugins and mods (such as `TreeGen` and `WorldGuardLite`) use it to render 2D heatmaps, dual sparklines, and region overlays onto 128x128 in-game map items, PNG/BMP files, or asynchronous Web Mercator tiles.
 
 ## Coordinates
 

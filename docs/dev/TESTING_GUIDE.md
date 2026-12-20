@@ -77,9 +77,20 @@ When modifying core safety or high-assurance logic:
   ```powershell
   .\gradlew.bat :rtp-core:jacocoTestCoverageVerification -Pcoverage
   ```
-* **PIT Mutation Testing:** Verifies mutation score (>= 60% on safety packages).
-  ```powershell
-  .\gradlew.bat :rtp-core:pitest -Pmutation
+* **PIT Mutation Testing:** Verifies opt-in mutation floors (`>= 60%` on `:rtp-core` safety packages, `>= 75%` on `:predict-api`, and `>= 60%` across `GoldLeaf` pure-Java domain groups):
+  ```bash
+  # RTP core safety packages & predict-api SDK
+  ./gradlew :rtp-core:pitest -Pmutation
+  ./gradlew :predict-api:pitest -Pmutation
+
+  # GoldLeaf curated pure-Java domain profiles (control | storage | sharding | compat | network-lod | all)
+  cd GoldLeaf
+  ./gradlew :folia-server:pitest -Pmutation -PmutationGroup=control
+  ```
+* **GoldLeaf `@Tag("Canary")` Stress, Soak & Fuzz Suites:** High-cardinality deterministic property/fuzz canaries isolated from fast `tasks.test` and freshness receipts:
+  ```bash
+  cd GoldLeaf
+  ./gradlew :folia-server:canaryTest
   ```
 
 ### Tier 3: Multi-Server & Platform Acceptance (Devstack)

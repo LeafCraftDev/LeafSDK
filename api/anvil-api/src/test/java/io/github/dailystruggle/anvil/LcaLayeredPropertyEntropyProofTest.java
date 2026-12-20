@@ -4142,8 +4142,8 @@ class LcaLayeredPropertyEntropyProofTest {
                         totalSectionFramesBytes += Math.max(0, resStart - firstSec);
                         totalResidualTailBytes += Math.max(0, resEnd - resStart);
 
-                        // Reconstruct exact current Mode B ChunkFrame (allowDeflateResidual=false) vs +ColTicks/BE
-                        byte[] modeBBaseCf = cf;
+                        // Reconstruct exact raw-residual ChunkFrame (uncompressed residual tail) vs +ColTicks/BE
+                        byte[] rawResidualBaseCf = cf;
                         byte[] revisedCf = cf;
                         if (snap.hasResidualNbt() && resEnd > resStart) {
                             LcaSectionCodec.ResidualTailDecoded tail = LcaSectionCodec.unpackResidualSectionAndNbt(
@@ -4168,8 +4168,8 @@ class LcaLayeredPropertyEntropyProofTest {
                             if (resEnd < cf.length) {
                                 exactBaseOut.write(cf, resEnd, cf.length - resEnd);
                             }
-                            modeBBaseCf = exactBaseOut.toByteArray();
-                            revisedCf = modeBBaseCf;
+                            rawResidualBaseCf = exactBaseOut.toByteArray();
+                            revisedCf = rawResidualBaseCf;
 
                             List<Object> bTicks = unwrapNbtList(fullDynRoot.get("block_ticks"));
                             List<Object> fTicks = unwrapNbtList(fullDynRoot.get("fluid_ticks"));
@@ -4228,7 +4228,7 @@ class LcaLayeredPropertyEntropyProofTest {
                             }
                         }
 
-                        wholeChunkSlab256BaseBytes += ((modeBBaseCf.length + 255) & ~255);
+                        wholeChunkSlab256BaseBytes += ((rawResidualBaseCf.length + 255) & ~255);
                         wholeChunkSlab256ColBytes += ((revisedCf.length + 255) & ~255);
                     }
                 }
@@ -4300,7 +4300,7 @@ class LcaLayeredPropertyEntropyProofTest {
                         e2eMcaExactZlibBytes += zlibStreamLen;
                         e2eMcaSectorBytes += ((zlibStreamLen + 4095) & ~4095);
 
-                        // 2. Current .lca v2 ChunkFrame (exact header + sections + Mode B raw residual tail)
+                        // 2. Current .lca v2 ChunkFrame (exact header + sections + residual tail)
                         byte[] cf = snap.chunkFrame();
                         int hdrLen = 24 + (snap.sectionCount() << 1);
                         int[] relStarts = snap.computeSectionRelStarts();
@@ -4308,9 +4308,8 @@ class LcaLayeredPropertyEntropyProofTest {
                         int firstSec = LcaSectionCodec.findFirstSectionRelStart(relStarts, snap.sectionCount(), resStart);
                         int resEnd = LcaSectionCodec.findResidualRelEnd(relStarts, snap.sectionCount(), resStart, cf.length);
 
-                        // Build current Mode B frame (allowDeflateResidual=false) and Mode A frame (allowDeflateResidual=true)
-                        byte[] curModeACf = cf; // live disk frame (already has compact residual tail)
-                        byte[] curModeBCf = cf;
+                        // Live disk ChunkFrame (single authoritative 0-LZ format per anvil-api-ADR-008)
+                        byte[] curDiskCf = cf;
                         byte[] revTailBytes = Arrays.copyOfRange(cf, resStart, resEnd);
                         if (snap.hasResidualNbt() && resEnd > resStart) {
                             LcaSectionCodec.ResidualTailDecoded tail = LcaSectionCodec.unpackResidualSectionAndNbt(
@@ -4326,12 +4325,6 @@ class LcaLayeredPropertyEntropyProofTest {
                             if ((bpFlags & 16) != 0) fullDynRoot.remove("structures");
                             if ((bpFlags & 32) != 0) fullDynRoot.remove("PostProcessing");
                             if ((bpFlags & 64) != 0) fullDynRoot.remove("starlight.light_version");
-
-                            byte[] rawDynNbt = fullDynRoot.isEmpty() ? new byte[0] : Nbt.writeNamedRoot("", fullDynRoot);
-                            ByteArrayOutputStream cbOut = new ByteArrayOutputStream(nbtPos + rawDynNbt.length + 16);
-                            cbOut.write(cf, 0, nbtPos);
-                            cbOut.write(rawDynNbt);
-                            curModeBCf = cbOut.toByteArray();
 
                             List<Object> bTicks = unwrapNbtList(fullDynRoot.get("block_ticks"));
                             List<Object> fTicks = unwrapNbtList(fullDynRoot.get("fluid_ticks"));
@@ -4432,7 +4425,7 @@ class LcaLayeredPropertyEntropyProofTest {
                         revCfOut.write(revTailBytes);
                         byte[] revCf = revCfOut.toByteArray();
 
-                        e2eCurSlab256 += ((curModeACf.length + 255) & ~255);
+                        e2eCurSlab256 += ((curDiskCf.length + 255) & ~255);
                         e2eRevSlab256 += ((revCf.length + 255) & ~255);
                     }
                 }

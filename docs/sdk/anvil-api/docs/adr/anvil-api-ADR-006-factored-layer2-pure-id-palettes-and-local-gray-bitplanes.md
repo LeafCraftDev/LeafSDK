@@ -56,6 +56,8 @@ Measured via `LcaV3FormatAndBenchmarkTest` (`overworld_mountain`, 64 real chunks
 
 ### A. Real `overworld_mountain` (64 Chunks, Warmed `LcaV3FormatAndBenchmarkTest`)
 
+> **Historical note (`anvil-api-ADR-008`):** `Mode B` rows in Tables A and B record pre-`ADR-008` historical benchmarks; on-disk Mode B was removed by `anvil-api-ADR-008`.
+
 | Variant | Archive Size (B) | vs `v2` | Save (`us/chunk`) | RawNBT Rd (`us/chunk`) | View Rd (`us/chunk`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | `v2 Mode A (STATIC_CORE)` | `290,824` | `baseline` | `78.56` | `36.32` | `15.49` |

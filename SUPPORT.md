@@ -1,7 +1,7 @@
 # Getting Support for LeafSDK
 
 LeafSDK is maintained by a single developer in their spare time. Please read this
-page **before** opening an issue or pinging in chat — it tells you where your
+page **before** opening an issue or pinging in chat. It explains where your
 question belongs and how to ask it so you actually get a useful answer.
 
 ---
@@ -10,20 +10,20 @@ question belongs and how to ask it so you actually get a useful answer.
 
 Check these first. Most questions are already answered:
 
-1. **Documentation site** (searchable) — <https://dailystruggle.github.io/LeafSDK/>.
+1. **Documentation site** (searchable): <https://dailystruggle.github.io/LeafSDK/>.
    The same pages ship inside the jar (unpacked to `plugins/LeafSDK/docs/`, or `config/rtp/docs/` on Fabric / NeoForge) and live in this
    repo under [`docs/`](docs/). They replace the old GitHub Wiki.
-2. **Server-admin docs** — <https://dailystruggle.github.io/LeafSDK/FOR_SERVER_ADMINS/>
+2. **Server-admin docs:** <https://dailystruggle.github.io/LeafSDK/FOR_SERVER_ADMINS/>
    ([`docs/FOR_SERVER_ADMINS.md`](api/docs/FOR_SERVER_ADMINS.md)) and the rest of
    [`docs/admin/`](api/docs/admin/).
-3. **FAQ** — <https://dailystruggle.github.io/LeafSDK/admin/FAQ/>
+3. **FAQ:** <https://dailystruggle.github.io/LeafSDK/admin/FAQ/>
    ([`docs/admin/FAQ.md`](api/docs/admin/FAQ.md))
-4. **Commands reference** — <https://dailystruggle.github.io/LeafSDK/admin/COMMANDS/>
+4. **Commands reference:** <https://dailystruggle.github.io/LeafSDK/admin/COMMANDS/>
    ([`docs/admin/COMMANDS.md`](api/docs/admin/COMMANDS.md))
-5. **Resource page** — <https://www.spigotmc.org/resources/leafrtp.94812/>
-6. **Existing issues** — search **open *and* closed** issues; your problem has
+5. **Resource page:** <https://www.spigotmc.org/resources/leafrtp.94812/>
+6. **Existing issues:** search **open *and* closed** issues; your problem has
    probably been reported.
-7. **Update first** — confirm the problem reproduces on the latest release
+7. **Update first:** confirm the problem reproduces on the latest release
    (`./gradlew :server-api:test test`). Old builds do not get support.
 
 ---
@@ -50,19 +50,19 @@ will be closed and redirected to GitHub Discussions.
 
 A report without the following will be closed without a reply:
 
-- **Platform** — Spigot, Paper, Folia, Fabric, or NeoForge (choose one; write "I'm not sure"
+- **Platform:** Spigot, Paper, Folia, Fabric, or NeoForge (choose one; write "I'm not sure"
   only if you genuinely don't know and then attach `/version` output).
-- **Server version** — full output of `/version`.
-- **LeafSDK version** — output of `./gradlew :server-api:test test`.
-- **Java version** — output of `java -version` on the server host.
-- **Full `latest.log`** — uploaded to <https://mclo.gs/> or a pastebin.
+- **Server version:** full output of `/version`.
+- **LeafSDK version:** output of `./gradlew :server-api:test test`.
+- **Java version:** output of `java -version` on the server host.
+- **Full `latest.log`:** uploaded to <https://mclo.gs/> or a pastebin.
   Screenshots of console text are not acceptable; the text must be searchable.
-- **Reproduction steps** — numbered, starting from a clean server if
+- **Reproduction steps:** numbered, starting from a clean server if
   possible.
-- **Expected vs. actual behavior** — one sentence each.
-- **Config diff** — if you changed `config.yml` / `regions/*.yml` /
+- **Expected vs. actual behavior:** one sentence each.
+- **Config diff:** if you changed `config.yml` / `regions/*.yml` /
   `messages.yml`, show the diff from default.
-- **Other plugins** — list them, and ideally reproduce with LeafSDK alone.
+- **Other plugins:** list them, and ideally reproduce with LeafSDK alone.
 
 The [`bug_report.md`](.github/ISSUE_TEMPLATE/bug_report.md) template walks
 you through all of the above. Use it.
@@ -110,9 +110,9 @@ LeafSDK is actively maintained by an open-source team. While we do not offer com
 - "It doesn't work." / "Please fix." / "Urgent!!" with no logs or context.
 - Reports against **cracked / pirated / unofficial** server builds.
 - Requests for compatibility with abandoned forks or unsupported Minecraft
-  versions — see the README for the current support matrix.
-- Demands, threats, or entitled messaging — see the
-  [Code of Conduct](CODE_OF_CONDUCT.md).
+  versions (see the README for the current support matrix).
+- Demands, threats, or entitled messaging (see the
+  [Code of Conduct](CODE_OF_CONDUCT.md)).
 - Duplicate reports of an already-open issue (comment on the existing one
   instead).
 

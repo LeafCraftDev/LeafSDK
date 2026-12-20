@@ -1427,11 +1427,11 @@ allprojects {
         // etc.) are realized. Realize them during configuration when
         // resolveAllDependencies is requested so upfront CI cache warming
         // downloads them under HTTP 429 retry protection.
+        boolean isResolveRequested = gradle.startParameter.taskNames.any {
+            it == 'resolveAllDependencies' || it.endsWith(':resolveAllDependencies')
+        }
         int spotlessWarmed = 0
-        if (project.plugins.hasPlugin('com.diffplug.spotless')
-                && gradle.startParameter.taskNames.any {
-                    it == 'resolveAllDependencies' || it.endsWith(':resolveAllDependencies')
-                }) {
+        if (isResolveRequested && project.plugins.hasPlugin('com.diffplug.spotless')) {
             project.tasks.names
                     .findAll {
                         it.startsWith('spotless')
@@ -1445,6 +1445,19 @@ allprojects {
                         project.tasks.named(spotlessTaskName).get()
                         spotlessWarmed++
                     }
+        }
+
+        // Gradle 9's PmdPlugin creates `<sourceSet>PmdAuxClasspath` lazily only
+        // when each Pmd task is realized, and resolves compileOnly deps with
+        // java-runtime usage (which can pull transitive POMs/JARs absent from
+        // compileClasspath/runtimeClasspath). Realize all Pmd tasks before doLast
+        // iterates project.configurations so prepare-cache warms them too.
+        int pmdWarmed = 0
+        if (isResolveRequested && project.plugins.hasPlugin('pmd')) {
+            project.tasks.withType(Pmd).names.toList().each { String pmdTaskName ->
+                project.tasks.named(pmdTaskName).get()
+                pmdWarmed++
+            }
         }
 
         doLast {
@@ -1510,7 +1523,7 @@ allprojects {
                                 + hardFailures.take(10).collect { "  - ${it}" }.join('\n')
                 )
             }
-            logger.info("resolveAllDependencies(${project.path}): resolved ${resolvedFiles} external artifact references across ${resolvedConfigs} configurations (${optionalSkipped} skipped, ${spotlessWarmed} Spotless format task(s) warmed).")
+            logger.info("resolveAllDependencies(${project.path}): resolved ${resolvedFiles} external artifact references across ${resolvedConfigs} configurations (${optionalSkipped} skipped, ${spotlessWarmed} Spotless format task(s) and ${pmdWarmed} PMD task(s) warmed).")
         }
     }
 }

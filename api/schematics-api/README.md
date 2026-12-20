@@ -1,4 +1,4 @@
-# `schematics-api` — Platform-Neutral Sponge (`.schem`) & Litematica (`.litematic`) Decoder and Planner
+# `schematics-api`: Platform-Neutral Sponge (`.schem`) & Litematica (`.litematic`) Decoder and Planner
 
 Zero-platform-dependency Java 17 library for decoding Sponge Schematic v2/v3 (`.schem`, `.schematic`) and Litematica (`.litematic`) files, caching decoded structures in memory, and planning 3D world block placements (`BlockDelta`, `BlockPlacement`) and container block-entity restorations (`PlacedBlockEntity`).
 

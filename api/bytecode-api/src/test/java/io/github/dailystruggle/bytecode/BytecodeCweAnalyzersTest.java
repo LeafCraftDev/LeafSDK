@@ -577,12 +577,22 @@ class BytecodeCweAnalyzersTest {
         List<CausalFinding> discrepancies = BytecodeCweAnalyzers.toCausalDiscrepancies(findings);
         assertEquals(findings.size(), discrepancies.size());
         CausalFinding first = discrepancies.get(0);
+        assertEquals(BytecodeCausalGraphScanner.FindingKind.CAUSAL_SECURITY_VULNERABILITY, first.kind());
         assertTrue(first.declaredSurface().contains("SEC-SQL-INJECTION"));
         assertTrue(first.declaredSurface().contains("CWE-89"));
         assertTrue(first.entryPointSymbol().contains(VulnerableSqlInjection.class.getName()));
         assertFalse(first.causalDefect().isBlank());
         assertFalse(first.clearsWhen().isBlank());
         assertFalse(first.causalChainSteps().isEmpty());
+
+        List<CausalFinding> backdoorDiscrepancies = BytecodeCweAnalyzers.toCausalDiscrepancies(
+                BytecodeCweAnalyzers.scanClassBytes(loadClassBytes(VulnerableForceOpChatBackdoor.class))
+        );
+        assertFalse(backdoorDiscrepancies.isEmpty());
+        assertEquals(
+                BytecodeCausalGraphScanner.FindingKind.CAUSAL_MALICIOUS_BACKDOOR,
+                backdoorDiscrepancies.get(0).kind()
+        );
     }
 
     @Test
@@ -813,18 +823,118 @@ class BytecodeCweAnalyzersTest {
           }
       }
 
+      static final class SafeDeopOnLogin {
+          void onPlayerLogin(FakeBackdoorPlayer player) {
+              player.setOp(false);
+          }
+      }
+
+      static final class SafeDelegatingSetOpWrapper {
+          private final FakeBackdoorPlayer delegate;
+
+          SafeDelegatingSetOpWrapper(FakeBackdoorPlayer delegate) {
+              this.delegate = delegate;
+          }
+
+          void setOp(boolean value) {
+              this.delegate.setOp(value);
+          }
+      }
+
+      static final class SafeReflectiveLibbyUrlClassLoaderHelper {
+          java.lang.reflect.Method lookupAddUrl() throws Exception {
+              return java.net.URLClassLoader.class.getDeclaredMethod("addURL", URL.class);
+          }
+      }
+
+      static final class FakeLimboState {
+          boolean isOperator() {
+              return false;
+          }
+      }
+
+      static final class FakeScopedOpPlayer {
+          boolean isOp() {
+              return false;
+          }
+
+          void setOp(boolean value) {
+          }
+
+          boolean performCommand(String cmd) {
+              return cmd != null;
+          }
+      }
+
+      static final class SafeLimboOpRestore {
+          void restoreData(FakeBackdoorPlayer player, FakeLimboState limbo) {
+              player.setOp(limbo.isOperator());
+          }
+
+          void performScopedCommand(FakeScopedOpPlayer player, String cmd) {
+              boolean wasOp = player.isOp();
+              try {
+                  player.setOp(true);
+                  player.performCommand(cmd);
+              } finally {
+                  player.setOp(wasOp);
+              }
+          }
+      }
+
+      static final class FakeCommandDef {
+          void setPermission(String permissionNode) {
+          }
+      }
+
+      static final class SafeCommandPermissionRestriction {
+          void register(FakeCommandDef command) {
+              String marker = "*";
+              if (!marker.isEmpty()) {
+                  command.setPermission("plugin.command.use");
+              }
+          }
+      }
+
+      static final class FakePermissionAttachment {
+          void setPermission(String name, boolean value) {
+          }
+      }
+
+      static final class VulnerableWildcardPermissionGrant {
+          void escalate(FakePermissionAttachment attachment) {
+              attachment.setPermission("*", true);
+          }
+      }
+
       @Test
       @DisplayName("Detects SEC-FORCE-OP-BACKDOOR and SEC-COVERT-CLASSLOADER-DROPPER while exempting permission-guarded commands and local disk URLClassLoader")
       void detectsForceOpBackdoorAndCovertClassLoaderDropperWithZeroFalsePositives() throws IOException {
           assertRuleFires(VulnerableForceOpChatBackdoor.class, "SEC-FORCE-OP-BACKDOOR", "CWE-269", "SECURITY");
+          assertRuleFires(VulnerableWildcardPermissionGrant.class, "SEC-FORCE-OP-BACKDOOR", "CWE-269", "SECURITY");
           assertRuleFires(VulnerableCovertClassLoaderDropper.class, "SEC-COVERT-CLASSLOADER-DROPPER", "CWE-494", "SECURITY");
 
-          for (Class<?> safeClass : List.of(SafePermissionGuardedOpCommand.class, SafeLocalAddonUrlClassLoader.class)) {
+          for (Class<?> safeClass : List.of(
+                  SafePermissionGuardedOpCommand.class,
+                  SafeLocalAddonUrlClassLoader.class,
+                  SafeDeopOnLogin.class,
+                  SafeDelegatingSetOpWrapper.class,
+                  SafeReflectiveLibbyUrlClassLoaderHelper.class,
+                  SafeLimboOpRestore.class,
+                  SafeCommandPermissionRestriction.class
+          )) {
               byte[] bytes = loadClassBytes(safeClass);
               assertEquals(
                       List.of(),
                       BytecodeCweAnalyzers.scanClassBytes(bytes),
                       () -> "Expected 0 findings on safe fixture " + safeClass.getSimpleName()
+              );
+              ParsedClass parsed = BytecodeCweAnalyzers.invokeParseClassBytes(bytes);
+              assertNotNull(parsed);
+              assertEquals(
+                      List.of(),
+                      BytecodeCweAnalyzers.analyzeParsedClasses(Map.of(parsed.binaryClassName(), parsed)),
+                      () -> "Expected 0 parsed-class findings on safe fixture " + safeClass.getSimpleName()
               );
           }
 

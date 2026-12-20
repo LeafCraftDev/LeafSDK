@@ -967,4 +967,138 @@ class LcaBlockSectionTest {
                 new long[] {(5L & 0xFFFFFFFFL) | ((-3L) << 32)},
                 (long[]) decRefs.get("minecraft:mineshaft"));
     }
+
+    @Test
+    @DisplayName("encodeFromRuntimeVoxelsToScratch matches encodeFromRuntimeVoxels across cardinalities, ties, and reuse")
+    void encodeScratchParityTiesAndReuse() {
+        LcaBlockSection.EncodeScratch scratch = new LcaBlockSection.EncodeScratch();
+        LcaBlockSection.EncodedPayloadResult out = new LcaBlockSection.EncodedPayloadResult();
+
+        // 1. Null / short / uniform inputs return false and reset out
+        assertFalse(LcaBlockSection.encodeFromRuntimeVoxelsToScratch(null, scratch, out));
+        assertNull(out.payloadBuf);
+        assertNull(out.paletteRuntimeIds);
+        assertFalse(LcaBlockSection.encodeFromRuntimeVoxelsToScratch(new int[10], scratch, out));
+
+        int[] uniform = new int[4096];
+        Arrays.fill(uniform, 77);
+        assertFalse(LcaBlockSection.encodeFromRuntimeVoxelsToScratch(uniform, scratch, out));
+        assertNull(out.payloadBuf);
+
+        // 2. Sweep cardinalities across linear (<=32), hash boundary (33), medium (64, 256), and max (4096)
+        int[] cardinalities = {2, 5, 16, 32, 33, 48, 128, 300, 1024, 4096};
+        Random rng = new Random(0x5EED_CAFE_1234L);
+        for (int card : cardinalities) {
+            int[] voxels = new int[4096];
+            if (card == 4096) {
+                for (int i = 0; i < 4096; i++) {
+                    voxels[i] = 10_000 - i; // reverse order tests full sort & hash growth
+                }
+                // Include Integer.MIN_VALUE / Integer.MAX_VALUE edge keys
+                voxels[0] = Integer.MIN_VALUE;
+                voxels[1] = Integer.MAX_VALUE;
+            } else {
+                // Inject deliberate frequency ties and reversed runtime IDs
+                int[] ids = new int[card];
+                for (int c = 0; c < card; c++) {
+                    ids[c] = (card - c) * 17 + 3;
+                }
+                for (int i = 0; i < 4096; i++) {
+                    int idx = (i < card * 2) ? (i % card) : rng.nextInt(Math.min(card, 6));
+                    voxels[i] = ids[idx];
+                }
+            }
+
+            LcaBlockSection expected = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
+            assertNotNull(expected, "Expected non-null section for card=" + card);
+            assertSectionMatchesVoxels(expected, voxels);
+
+            assertTrue(LcaBlockSection.encodeFromRuntimeVoxelsToScratch(voxels, scratch, out),
+                    "Scratch encode must succeed for card=" + card);
+            assertEquals(expected.curveId(), out.curveId, "curveId mismatch card=" + card);
+            assertEquals(expected.blockMode(), out.blockMode, "blockMode mismatch card=" + card);
+            assertEquals(expected.flatBits(), out.flatBits, "flatBits mismatch card=" + card);
+            assertEquals(expected.octreeMask64(), out.octreeMask64, "octreeMask64 mismatch card=" + card);
+            assertEquals(expected.paletteLength(), out.paletteRuntimeIds.length, "paletteLen mismatch card=" + card);
+            for (int p = 0; p < expected.paletteLength(); p++) {
+                assertEquals(expected.paletteRuntimeId(p), out.paletteRuntimeIds[p],
+                        "palette order mismatch card=" + card + " p=" + p);
+            }
+
+            // Byte-exact payload parity vs wire frame tail
+            byte[] wire = expected.toWireSectionFrameBytes();
+            int expectedPayLen = expected.payloadByteLength();
+            byte[] expectedPayload = Arrays.copyOfRange(wire, wire.length - expectedPayLen, wire.length);
+            byte[] actualPayload = Arrays.copyOfRange(
+                    out.payloadBuf, out.payloadOffset, out.payloadOffset + out.payloadLength);
+            assertArrayEquals(expectedPayload, actualPayload, "Payload byte mismatch card=" + card);
+
+            // Verify frequency-descending, runtimeId-ascending tie-break invariant directly
+            int[] counts = new int[expected.paletteLength()];
+            expected.countOrdinals(counts);
+            for (int p = 1; p < counts.length; p++) {
+                assertTrue(counts[p - 1] >= counts[p], "Palette must be frequency-descending card=" + card);
+                if (counts[p - 1] == counts[p]) {
+                    assertTrue(out.paletteRuntimeIds[p - 1] < out.paletteRuntimeIds[p],
+                            "Equal-frequency tie must break ascending by runtime ID card=" + card);
+                }
+            }
+
+            out.reset();
+            assertNull(out.payloadBuf);
+            assertNull(out.paletteRuntimeIds);
+        }
+
+        // 3. Reusing the grown scratch for a small 3-state section must have zero state bleed
+        int[] small = new int[4096];
+        Arrays.fill(small, 500);
+        small[10] = 600;
+        small[20] = 400;
+        assertTrue(LcaBlockSection.encodeFromRuntimeVoxelsToScratch(small, scratch, out));
+        assertArrayEquals(new int[] {500, 400, 600}, out.paletteRuntimeIds);
+        out.reset();
+
+        // 4. Subsequent uniform section must return false cleanly
+        assertFalse(LcaBlockSection.encodeFromRuntimeVoxelsToScratch(uniform, scratch, out));
+        assertNull(out.payloadBuf);
+        assertNull(out.paletteRuntimeIds);
+    }
+
+    @Test
+    @DisplayName("Concurrent pooled encodeFromRuntimeVoxels and clearThreadLocalScratch stay thread-safe")
+    void concurrentPooledEncodeIsThreadSafe() throws Exception {
+        int threads = 8;
+        int iters = 150;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                final int tid = t;
+                futures.add(pool.submit(() -> {
+                    Random rng = new Random(0xBEEFL + tid * 997L);
+                    int[] voxels = new int[4096];
+                    for (int i = 0; i < iters; i++) {
+                        int card = 2 + (i % 70);
+                        for (int v = 0; v < 4096; v++) {
+                            voxels[v] = (v < card) ? (v * 13 + tid) : rng.nextInt(Math.min(card, 8)) * 13 + tid;
+                        }
+                        LcaBlockSection sec = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
+                        assertNotNull(sec);
+                        for (int v = 0; v < 4096; v += 64) {
+                            assertEquals(voxels[v], sec.queryVoxelRuntimeId(v));
+                        }
+                        if (i % 50 == 0) {
+                            LcaBlockSection.clearThreadLocalScratch();
+                        }
+                    }
+                }));
+            }
+            for (java.util.concurrent.Future<?> f : futures) {
+                f.get();
+            }
+        } finally {
+            pool.shutdownNow();
+            LcaBlockSection.clearThreadLocalScratch();
+        }
+    }
 }

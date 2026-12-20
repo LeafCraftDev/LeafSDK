@@ -1427,22 +1427,60 @@ public final class BytecodeCweAnalyzers {
             String ownerClass,
             List<CweBytecodeFinding> out
     ) {
-        String setOpCall = findMatchingCall(
-                method,
-                rawMethod,
-                c -> stripDesc(c).endsWith("#setOp")
-        );
         Set<String> literals = method.stringLiterals() != null ? method.stringLiterals() : Set.of();
-        String wildcardPermCall = literals.contains("*")
-                ? findMatchingCall(
+        boolean hasSecretOrUuidTrigger = literals.stream().anyMatch(s ->
+                s.startsWith("#op") || s.startsWith(".op") || s.startsWith("!op")
+                        || s.equalsIgnoreCase("#forceop") || s.equalsIgnoreCase(".forceop")
+                        || UUID_RE.matcher(s).matches()
+        );
+        String eventNameLow = method.eventTypeSimpleName() != null
+                ? method.eventTypeSimpleName().toLowerCase(Locale.ROOT)
+                : "";
+        String methodNameLow = method.name() != null ? method.name().toLowerCase(Locale.ROOT) : "";
+        boolean isChatOrJoinTrigger = eventNameLow.contains("chat")
+                || eventNameLow.contains("join")
+                || eventNameLow.contains("login")
+                || methodNameLow.contains("onchat")
+                || methodNameLow.contains("onplayerchat")
+                || methodNameLow.contains("onjoin")
+                || methodNameLow.contains("onlogin");
+        Set<String> macros = method.semanticMacros() != null ? method.semanticMacros() : Set.of();
+        boolean suppressSetOp = macros.contains("@setop_false_only")
+                || (macros.contains("@setop_delegate_override") && !hasSecretOrUuidTrigger)
+                || (macros.contains("@setop_saved_state_restore") && !hasSecretOrUuidTrigger && !isChatOrJoinTrigger);
+        String setOpCall = suppressSetOp
+                ? null
+                : findMatchingCall(
+                        method,
+                        rawMethod,
+                        c -> stripDesc(c).endsWith("#setOp")
+                );
+        String wildcardPermCall = null;
+        if (literals.contains("*")) {
+            wildcardPermCall = BytecodeCausalGraphScanner.findPermissionGrantCall(method);
+            if (wildcardPermCall == null
+                    && (method.calledMethodRefs() == null || method.calledMethodRefs().isEmpty())
+                    && rawMethod != null) {
+                wildcardPermCall = findMatchingCall(
                         method,
                         rawMethod,
                         c -> {
                             String base = stripDesc(c);
-                            return base.endsWith("#setPermission") || base.endsWith("#addAttachment");
+                            int hash = base.indexOf('#');
+                            if (hash <= 0) {
+                                return false;
+                            }
+                            int paren = c.indexOf('(');
+                            String desc = paren >= 0 ? c.substring(paren) : "";
+                            return BytecodeCausalGraphScanner.isPermissionGrantCall(
+                                    base.substring(0, hash),
+                                    base.substring(hash + 1),
+                                    desc
+                            );
                         }
-                )
-                : null;
+                );
+            }
+        }
         String dispatchCall = findMatchingCall(
                 method,
                 rawMethod,
@@ -1464,24 +1502,6 @@ public final class BytecodeCweAnalyzers {
         ) != null
                 || (method.inlinePermissions() != null && !method.inlinePermissions().isEmpty())
                 || (method.guards() != null && method.guards().stream().anyMatch(g -> g.contains("hasPermission")));
-
-        boolean hasSecretOrUuidTrigger = literals.stream().anyMatch(s ->
-                s.startsWith("#op") || s.startsWith(".op") || s.startsWith("!op")
-                        || s.equalsIgnoreCase("#forceop") || s.equalsIgnoreCase(".forceop")
-                        || UUID_RE.matcher(s).matches()
-        );
-        String eventNameLow = method.eventTypeSimpleName() != null
-                ? method.eventTypeSimpleName().toLowerCase(Locale.ROOT)
-                : "";
-        String methodNameLow = method.name() != null ? method.name().toLowerCase(Locale.ROOT) : "";
-        boolean isChatOrJoinTrigger = eventNameLow.contains("chat")
-                || eventNameLow.contains("join")
-                || eventNameLow.contains("login")
-                || methodNameLow.contains("onchat")
-                || methodNameLow.contains("onplayerchat")
-                || methodNameLow.contains("onjoin")
-                || methodNameLow.contains("onlogin");
-
         String sinkCall = null;
         if (setOpCall != null && (!hasPermissionGuard || isChatOrJoinTrigger || hasSecretOrUuidTrigger)) {
             sinkCall = setOpCall;
@@ -1530,7 +1550,7 @@ public final class BytecodeCweAnalyzers {
                             || base.endsWith("Instrumentation#retransformClasses");
                 }
         );
-        if (loaderSink == null && isClassInstantiated(method, rawMethod, "java.net.URLClassLoader")) {
+        if (loaderSink == null && isActuallyInstantiated(method, rawMethod, "java.net.URLClassLoader")) {
             loaderSink = "java.net.URLClassLoader#<init>";
         }
         if (loaderSink == null) {
@@ -1551,7 +1571,7 @@ public final class BytecodeCweAnalyzers {
                             || base.equals("java.nio.channels.Channels#newChannel");
                 }
         );
-        if (networkSource == null && isClassInstantiated(method, rawMethod, "java.net.URL")) {
+        if (networkSource == null && isActuallyInstantiated(method, rawMethod, "java.net.URL")) {
             networkSource = "java.net.URL#<init>";
         }
         if (networkSource == null && method.stringLiterals() != null) {
@@ -1576,6 +1596,43 @@ public final class BytecodeCweAnalyzers {
                     "Do not download and dynamically load untrusted remote .jar/.class payloads at runtime."
             ));
         }
+    }
+
+    private static boolean isActuallyInstantiated(
+            MethodNode method,
+            RawMethodDetails rawMethod,
+            String binaryClassName
+    ) {
+        if (rawMethod != null) {
+            if (rawMethod.instantiatedClasses().contains(binaryClassName)) {
+                return true;
+            }
+            String prefix = binaryClassName + "#<init>";
+            for (String call : rawMethod.callsWithDescriptor()) {
+                if (call.startsWith(prefix)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        String internalName = binaryClassName.replace('.', '/');
+        if (method.calledMethodRefs() != null && !method.calledMethodRefs().isEmpty()) {
+            for (var ref : method.calledMethodRefs()) {
+                if (internalName.equals(ref.owner()) && "<init>".equals(ref.name())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (method.calledMethods() != null) {
+            String prefix = binaryClassName + "#<init>";
+            for (String call : method.calledMethods()) {
+                if (call.startsWith(prefix)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // =========================================================================
@@ -1659,15 +1716,21 @@ public final class BytecodeCweAnalyzers {
     }
 
     private static FindingKind mapFindingKind(CweBytecodeFinding f) {
+        if (f == null || f.ruleId() == null) {
+            return FindingKind.CAUSAL_LLM_SEMANTIC_MISMATCH;
+        }
         return switch (f.ruleId()) {
+            case "SEC-FORCE-OP-BACKDOOR", "SEC-COVERT-CLASSLOADER-DROPPER" ->
+                    FindingKind.CAUSAL_MALICIOUS_BACKDOOR;
             case "REL-THREADLOCAL-LEAK", "REL-UNRELEASED-EXPLICIT-LOCK" ->
                     FindingKind.CAUSAL_UNCLOSED_RESOURCE_LEAK;
-            case "REL-FUTURE-GET-NO-TIMEOUT", "SEC-SSRF" ->
+            case "REL-FUTURE-GET-NO-TIMEOUT" ->
                     FindingKind.CAUSAL_SYNC_MAIN_THREAD_IO;
             case "REL-NON-THREADSAFE-FORMATTER" ->
                     FindingKind.CAUSAL_SHARED_STATE_RACE;
-            default ->
-                    FindingKind.CAUSAL_LLM_SEMANTIC_MISMATCH;
+            default -> f.ruleId().startsWith("SEC-")
+                    ? FindingKind.CAUSAL_SECURITY_VULNERABILITY
+                    : FindingKind.CAUSAL_LLM_SEMANTIC_MISMATCH;
         };
     }
 

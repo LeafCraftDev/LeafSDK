@@ -107,6 +107,17 @@ Evaluating infrastructure plugins (`LeafAnvil`, `LeafShard`, `LeafSleuth`, `Leaf
 
 ---
 
+### 3.5 Recorded Community Friction Patterns (Admincraft Field Observations, Dec 2026)
+
+Direct interactions in the **Admincraft** Discord community (`2026-12-07` to `2026-12-16`) highlight two recurring trust and positioning hurdles beyond generic marketplace skepticism:
+
+| Observed Pattern | Field Evidence (Admincraft, Dec 2026) | Positioning & Proof Takeaway |
+|---|---|---|
+| **Ethical MIT-Only Norm for LLM-Assisted Code** | In `#showcase` (`2026-12-07`), a Rust PaperMC/Purpur alternative (`BeichenMC`) pitched `"1:1 vanilla parity"` + `27` agent-maintained WASM plugins and explicitly framed permissive **`MIT` licensing as an ethical obligation** for LLM-generated software (*"slap the MIT license on the work done"*). | Reinforces [`ADR-108`](../adr/ADR-108-all-mit-licensing-pro-as-support.md) (`100% MIT` on core/ecosystem tools like `LeafRTP`, `anvil-api`, and open format specs) and raises the bar for any commercial add-on (`LicenseRef-LeafCraft-Commercial`): pair honest AI disclosure with open MIT specs, non-destructive rollback, and falsifiable parity proof rather than unverified chart graphics. |
+| **Dismissal of Synthetic / AI-Bot Benchmarks in Favor of Live Production Trials** | In `#questions` (`2026-12-10` to `2026-12-16`), a prototype 3D world-viewer author seeking *"an active server to run real tests with"* initially brushed off large-scale AI-player load simulation (*"using bots or something could be an idea, but hopefully someone has an active server"*), accepting bot load-testing only after pushback on testing unmeasured prototypes in production - and still questioning whether bots cover block placement and chunk loading. | Technical admins frequently equate "bot benchmarks" with idle-player void tests. Counter this proactively by stating **what the simulated players actually do** (live movement, chunk generation, block edits, PvP/TNT/redstone, real 3-dim mob farms, and full third-party plugin + anti-cheat stacks) and publishing self-service reproducible harnesses operators can run locally before touching production. |
+
+---
+
 ## 4. Portfolio-Wide Product Positioning Matrix
 
 Combining repository licensing ([`LICENSING.md`](LICENSING.md), [`ADR-108`](../adr/ADR-108-all-mit-licensing-pro-as-support.md)) with the empirical trust and channel findings above yields clear role separation across the monorepo:
@@ -151,3 +162,4 @@ When launching or revising any commercial or open-source listing (`resource/<Pro
 7. **Cicek, M., Gursoy, D., & Lu, L. (2024)**. "Artificial intelligence disclosure in product descriptions: Effects on emotional trust and purchase intention." *Journal of Hospitality Marketing & Management*, Washington State University & Temple University ($N > 1,000$ across 8 product/service categories; risk-moderated trust penalty).
 8. **Wang (2025)** & **Nguyen (2026)**. Experimental $2 \times 2$ ANOVA studies on AI disclosure x explanatory transparency (*Innovative Marketing*, $N = 400$; null main penalty $p = 0.794$ under high evidence transparency, interaction $F = 7.907, p = 0.006$).
 9. **2026 Minecraft Ecosystem & Hosting Telemetry** (sampled `2026-11-17`): SpigotMC `LeafRTP` resource history (`444,474` downloads); BuiltByBit `LeafAnvil` (`leafanvil.135739`), `minecraft-server-optimization.121555`, front-page `0`-rating paid cohorts, and `2026-10-27` Minehut 1-click integration announcement; published 2026 plan tables for Nodecraft (`10 GB`), ScalaCube (`15 GB`), Hostinger (`50 GB`), Lagless (`50 GB`), PebbleHost, Apex Hosting, and BisectHosting.
+10. **Admincraft Discord Field Observations** (`2026-12-07` to `2026-12-16`): `#showcase` thread (*BeichenMC - PaperMC/Purpur alternative fully written in Rust*, `2026-12-07`) documenting community ethical framing of MIT licensing for LLM-assisted server code; `#questions` thread (*Need help testing live 3D world viewer...*, `2026-12-10` to `2026-12-16`) documenting operator skepticism toward simulated-bot load harnesses relative to live-server trials.

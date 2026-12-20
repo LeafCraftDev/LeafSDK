@@ -84,6 +84,7 @@ public final class RtpYamlReader {
     }
 
     private final List<RawLine> lines;
+    private final boolean lenient;
     private int pos;
     /**
      * Shared pending-comment buffer. Survives across recursive calls so
@@ -99,12 +100,28 @@ public final class RtpYamlReader {
 
     private static final Pattern LINE_BREAK = Pattern.compile("\r\n|\r|\n");
 
-    private RtpYamlReader(List<RawLine> lines) {
+    private RtpYamlReader(List<RawLine> lines, boolean lenient) {
         this.lines = lines;
+        this.lenient = lenient;
         this.pos = 0;
     }
 
     public static RtpYamlMapping parse(String source) {
+        return parse(source, false);
+    }
+
+    /**
+     * Parses third-party YAML 1.2 descriptors (such as {@code plugin.yml} /
+     * {@code paper-plugin.yml}) with lenient support for JSON/YAML flow
+     * mappings ({@code { ... }}), multiline flow sequences ({@code [ ... ]}),
+     * multiline quoted scalars, and document markers while keeping bounded
+     * depth and size limits ({@code S-004}).
+     */
+    public static RtpYamlMapping parseLenient(String source) {
+        return parse(source, true);
+    }
+
+    private static RtpYamlMapping parse(String source, boolean lenient) {
         if (source != null && source.length() > MAX_SOURCE_BYTES) {
             throw new RtpYamlParseException("rtpYaml.syntax.maxSize",
                     "YAML input exceeds maximum allowed size (max " + MAX_SOURCE_BYTES + " bytes)", 1, 0);
@@ -117,8 +134,8 @@ public final class RtpYamlReader {
         if (source != null && !source.isEmpty() && source.charAt(0) == '\uFEFF') {
             source = source.substring(1);
         }
-        List<RawLine> raw = lex(source);
-        RtpYamlReader r = new RtpYamlReader(raw);
+        List<RawLine> raw = lex(source, lenient);
+        RtpYamlReader r = new RtpYamlReader(raw, lenient);
         RtpYamlMapping root = new RtpYamlMapping();
         root.setSourcePosition(1, 0);
         // Capture any document-leading comment block as the root mapping's
@@ -200,7 +217,7 @@ public final class RtpYamlReader {
 
     /* ----------------------------- Lexer ----------------------------- */
 
-    private static List<RawLine> lex(String source) {
+    private static List<RawLine> lex(String source, boolean lenient) {
         List<RawLine> out = new ArrayList<>();
         // Normalise line endings, split preserving empties.
         String[] split = LINE_BREAK.split(source, -1);
@@ -214,19 +231,35 @@ public final class RtpYamlReader {
             while (indent < raw.length() && raw.charAt(indent) == ' ') indent++;
             RtpYamlParseException deferredError = null;
             if (indent < raw.length() && raw.charAt(indent) == '\t') {
-                deferredError = new RtpYamlParseException("rtpYaml.syntax.tabIndent",
-                        "tabs in indentation are not allowed", lineNo, indent);
+                if (!lenient) {
+                    deferredError = new RtpYamlParseException("rtpYaml.syntax.tabIndent",
+                            "tabs in indentation are not allowed", lineNo, indent);
+                } else {
+                    while (indent < raw.length() && (raw.charAt(indent) == ' ' || raw.charAt(indent) == '\t')) {
+                        indent++;
+                    }
+                }
             }
             String content = raw.substring(indent);
             boolean blank = content.isEmpty();
             boolean comment = !blank && content.charAt(0) == '#';
             if (deferredError == null && !blank && (content.equals("---") || content.startsWith("--- "))) {
-                deferredError = new RtpYamlParseException("rtpYaml.unsupported.docSep",
-                        "document separators are not supported", lineNo, indent);
+                if (lenient) {
+                    blank = true;
+                    content = "";
+                } else {
+                    deferredError = new RtpYamlParseException("rtpYaml.unsupported.docSep",
+                            "document separators are not supported", lineNo, indent);
+                }
             }
             if (deferredError == null && !blank && (content.equals("...") || content.startsWith("... "))) {
-                deferredError = new RtpYamlParseException("rtpYaml.unsupported.docSep",
-                        "document separators are not supported", lineNo, indent);
+                if (lenient) {
+                    blank = true;
+                    content = "";
+                } else {
+                    deferredError = new RtpYamlParseException("rtpYaml.unsupported.docSep",
+                            "document separators are not supported", lineNo, indent);
+                }
             }
             out.add(new RawLine(lineNo, indent, raw, content, blank, comment, deferredError));
         }
@@ -290,6 +323,16 @@ public final class RtpYamlReader {
             if (expectedIndent == 0 && mapping.entries().isEmpty()
                     && stripInlineComment(ln.content).trim().equals("{}")) {
                 pos++;
+                continue;
+            }
+            if (lenient && expectedIndent == 0 && mapping.entries().isEmpty()
+                    && ln.content.startsWith("{")) {
+                pos++;
+                String flowDoc = collectMultilineFlow(stripInlineComment(ln.content).stripTrailing());
+                RtpYamlMapping parsed = new FlowParser(flowDoc, ln.lineNo, ln.indent, true).parseMappingTop();
+                for (java.util.Map.Entry<String, RtpYamlNode> e : parsed.entries().entrySet()) {
+                    mapping.put(e.getKey(), e.getValue());
+                }
                 continue;
             }
             // A list item at mapping scope is an error; mappings have key: ... entries.
@@ -409,10 +452,11 @@ public final class RtpYamlReader {
             RtpYamlNode item;
             if (after.isEmpty()) {
                 item = parseChildBlock(ln.indent, depth + 1);
-            } else if (after.charAt(0) == '[') {
-                // Flow sequence item ("- [x, z]"); checked before looksLikeKey so a
-                // ':' inside the brackets is reported as a flow error, not a key.
-                item = parseInlineValue(after, ln.lineNo, ln.indent + 2);
+            } else if (after.charAt(0) == '[' || (lenient && after.charAt(0) == '{')) {
+                // Flow collection item ("- [x, z]" or lenient "- {a: b}"); checked before looksLikeKey.
+                item = lenient
+                        ? parseValue(after, ln.lineNo, ln.indent + 2, ln.indent)
+                        : parseInlineValue(after, ln.lineNo, ln.indent + 2);
             } else if (looksLikeKey(after)) {
                 // List item that's a mapping: rebuild as an inline mapping
                 // entry, plus any indented continuation.
@@ -588,6 +632,17 @@ public final class RtpYamlReader {
         if (!candidate.isEmpty() && (candidate.charAt(0) == '|' || candidate.charAt(0) == '>')) {
             return parseBlockScalar(candidate, line, column + leadingSpaces, parentIndent);
         }
+        if (lenient && !candidate.isEmpty()) {
+            char first = candidate.charAt(0);
+            if (first == '[' || first == '{') {
+                String flowText = collectMultilineFlow(candidate);
+                FlowParser fp = new FlowParser(flowText, line, column + leadingSpaces, true);
+                return first == '{' ? fp.parseMappingTop() : fp.parseTop();
+            }
+            if ((first == '"' || first == '\'') && !hasClosedQuoteOnSingleLine(candidate)) {
+                return parseMultilineQuotedScalar(candidate, line, column + leadingSpaces);
+            }
+        }
         RtpYamlNode node = parseInlineValue(text, line, column);
         if (node instanceof RtpYamlScalar scalar
                 && scalar.style() == RtpYamlScalar.Style.PLAIN
@@ -595,6 +650,133 @@ public final class RtpYamlReader {
             return foldPlainScalarContinuationLines(scalar, parentIndent);
         }
         return node;
+    }
+
+    private String collectMultilineFlow(String firstLine) {
+        StringBuilder sb = new StringBuilder(firstLine);
+        int balance = flowDelimiterBalance(firstLine);
+        while (balance > 0 && pos < lines.size()) {
+            RawLine next = lines.get(pos++);
+            next.throwIfDeferredError();
+            if (next.blank || next.comment) {
+                continue;
+            }
+            String part = stripInlineComment(next.content).trim();
+            if (part.isEmpty()) {
+                continue;
+            }
+            sb.append(' ').append(part);
+            balance += flowDelimiterBalance(part);
+        }
+        return sb.toString();
+    }
+
+    private static int flowDelimiterBalance(String s) {
+        int balance = 0;
+        boolean inD = false;
+        boolean inS = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (inD) {
+                if (c == '\\') { i++; continue; }
+                if (c == '"') inD = false;
+                continue;
+            }
+            if (inS) {
+                if (c == '\'') {
+                    if (i + 1 < s.length() && s.charAt(i + 1) == '\'') { i++; continue; }
+                    inS = false;
+                }
+                continue;
+            }
+            if (c == '"') inD = true;
+            else if (c == '\'') inS = true;
+            else if (c == '[' || c == '{') balance++;
+            else if (c == ']' || c == '}') balance--;
+        }
+        return balance;
+    }
+
+    private static boolean hasClosedQuoteOnSingleLine(String text) {
+        if (text.length() < 2) return false;
+        char q = text.charAt(0);
+        int i = 1;
+        while (i < text.length()) {
+            char ch = text.charAt(i);
+            if (q == '"' && ch == '\\') { i += 2; continue; }
+            if (q == '\'' && ch == '\'' && i + 1 < text.length() && text.charAt(i + 1) == '\'') { i += 2; continue; }
+            if (ch == q) return true;
+            i++;
+        }
+        return false;
+    }
+
+    private RtpYamlScalar parseMultilineQuotedScalar(String firstLine, int line, int column) {
+        char q = firstLine.charAt(0);
+        StringBuilder acc = new StringBuilder();
+        String chunk = firstLine.substring(1);
+        boolean lineEscaped = q == '"' && endsWithUnescapedBackslash(chunk);
+        if (lineEscaped) {
+            acc.append(chunk, 0, chunk.length() - 1);
+        } else {
+            acc.append(chunk);
+        }
+        int blankRun = 0;
+        while (pos < lines.size()) {
+            RawLine next = lines.get(pos++);
+            next.throwIfDeferredError();
+            if (next.blank) {
+                blankRun++;
+                continue;
+            }
+            String part = next.content;
+            if (!lineEscaped) {
+                if (blankRun > 0) {
+                    acc.append("\n".repeat(blankRun));
+                } else if (!acc.isEmpty()) {
+                    acc.append(' ');
+                }
+            }
+            blankRun = 0;
+            int closeIdx = findClosingQuote(part, q);
+            if (closeIdx >= 0) {
+                acc.append(part, 0, closeIdx);
+                String rawBody = acc.toString();
+                String unescaped = (q == '"') ? unescapeDouble(rawBody) : rawBody.replace("''", "'");
+                RtpYamlScalar sc = new RtpYamlScalar(unescaped,
+                        q == '"' ? RtpYamlScalar.Style.DOUBLE : RtpYamlScalar.Style.SINGLE);
+                sc.setSourcePosition(line, column);
+                return sc;
+            }
+            lineEscaped = q == '"' && endsWithUnescapedBackslash(part);
+            if (lineEscaped) {
+                acc.append(part, 0, part.length() - 1);
+            } else {
+                acc.append(part);
+            }
+        }
+        throw new RtpYamlParseException("rtpYaml.syntax.unterminatedQuote",
+                "unterminated quoted scalar", line, column);
+    }
+
+    private static boolean endsWithUnescapedBackslash(String s) {
+        int slashes = 0;
+        for (int i = s.length() - 1; i >= 0 && s.charAt(i) == '\\'; i--) {
+            slashes++;
+        }
+        return (slashes & 1) == 1;
+    }
+
+    private static int findClosingQuote(String s, char q) {
+        int i = 0;
+        while (i < s.length()) {
+            char ch = s.charAt(i);
+            if (q == '"' && ch == '\\') { i += 2; continue; }
+            if (q == '\'' && ch == '\'' && i + 1 < s.length() && s.charAt(i + 1) == '\'') { i += 2; continue; }
+            if (ch == q) return i;
+            i++;
+        }
+        return -1;
     }
 
     private RtpYamlScalar foldPlainScalarContinuationLines(RtpYamlScalar scalar, int parentIndent) {
@@ -736,13 +918,19 @@ public final class RtpYamlReader {
         private final String s;
         private final int line;
         private final int column;
+        private final boolean allowFlowMaps;
         private int i;
         private int depth;
 
         FlowParser(String s, int line, int column) {
+            this(s, line, column, false);
+        }
+
+        FlowParser(String s, int line, int column, boolean allowFlowMaps) {
             this.s = s;
             this.line = line;
             this.column = column;
+            this.allowFlowMaps = allowFlowMaps;
         }
 
         RtpYamlSequence parseTop() {
@@ -753,6 +941,82 @@ public final class RtpYamlReader {
                         "unexpected content after flow sequence", i);
             }
             return seq;
+        }
+
+        RtpYamlMapping parseMappingTop() {
+            RtpYamlMapping map = parseMapping();
+            skipWs();
+            if (i < s.length()) {
+                throw error("rtpYaml.syntax.flowTrailing",
+                        "unexpected content after flow mapping", i);
+            }
+            return map;
+        }
+
+        private RtpYamlMapping parseMapping() {
+            int open = i++;
+            if (++depth > MAX_DEPTH) {
+                throw error("rtpYaml.syntax.maxDepth",
+                        "maximum nesting depth exceeded (max " + MAX_DEPTH + ")", open);
+            }
+            try {
+                RtpYamlMapping map = new RtpYamlMapping();
+                map.setSourcePosition(line, column + open);
+                skipWs();
+                if (i < s.length() && s.charAt(i) == '}') { i++; return map; }
+                while (true) {
+                    skipWs();
+                    if (i >= s.length()) {
+                        throw error("rtpYaml.syntax.unterminatedFlowMap",
+                                "unterminated flow mapping (missing '}')", open);
+                    }
+                    String key = parseFlowMapKey();
+                    skipWs();
+                    if (i >= s.length() || s.charAt(i) != ':') {
+                        throw error("rtpYaml.syntax.missingColon",
+                                "expected ':' in flow mapping entry", i);
+                    }
+                    i++;
+                    skipWs();
+                    RtpYamlNode val;
+                    if (i >= s.length() || s.charAt(i) == ',' || s.charAt(i) == '}') {
+                        val = new RtpYamlScalar("", RtpYamlScalar.Style.PLAIN);
+                    } else {
+                        val = parseItem();
+                    }
+                    map.put(key, val);
+                    skipWs();
+                    if (i >= s.length()) {
+                        throw error("rtpYaml.syntax.unterminatedFlowMap",
+                                "unterminated flow mapping (missing '}')", open);
+                    }
+                    char c = s.charAt(i);
+                    if (c == '}') { i++; return map; }
+                    if (c != ',') {
+                        throw error("rtpYaml.syntax.flowMap",
+                                "expected ',' or '}' in flow mapping", i);
+                    }
+                    i++;
+                    skipWs();
+                    if (i < s.length() && s.charAt(i) == '}') { i++; return map; }
+                }
+            } finally {
+                depth--;
+            }
+        }
+
+        private String parseFlowMapKey() {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\'') {
+                return parseQuoted().rawValue();
+            }
+            int start = i;
+            while (i < s.length()) {
+                char ch = s.charAt(i);
+                if (ch == ':' || ch == ',' || ch == '}') break;
+                i++;
+            }
+            return s.substring(start, i).stripTrailing();
         }
 
         private RtpYamlSequence parseSequence() {
@@ -793,9 +1057,12 @@ public final class RtpYamlReader {
             char c = s.charAt(i);
             switch (c) {
                 case '[': return parseSequence();
-                case '{': throw error("rtpYaml.unsupported.flowMap", "flow mappings are not supported", i);
+                case '{':
+                    if (allowFlowMaps) return parseMapping();
+                    throw error("rtpYaml.unsupported.flowMap", "flow mappings are not supported", i);
                 case ',':
-                case ']': throw error("rtpYaml.syntax.flowSeq", "empty entry in flow sequence", i);
+                case ']':
+                case '}': throw error("rtpYaml.syntax.flowSeq", "empty entry in flow collection", i);
                 case '&': throw error("rtpYaml.unsupported.anchor", "anchors are not supported", i);
                 case '*': throw error("rtpYaml.unsupported.alias", "aliases are not supported", i);
                 case '!': throw error("rtpYaml.unsupported.tag", "tags are not supported", i);
@@ -834,12 +1101,12 @@ public final class RtpYamlReader {
             int start = i;
             while (i < s.length()) {
                 char ch = s.charAt(i);
-                if (ch == ',' || ch == ']') break;
+                if (ch == ',' || ch == ']' || (allowFlowMaps && ch == '}')) break;
                 if (ch == '[' || ch == '{' || ch == '}') {
                     throw error("rtpYaml.syntax.flowSeq",
                             "unexpected '" + ch + "' in flow sequence entry", i);
                 }
-                if (ch == ':') {
+                if (!allowFlowMaps && ch == ':') {
                     char next = i + 1 < s.length() ? s.charAt(i + 1) : ' ';
                     if (next == ' ' || next == ',' || next == ']') {
                         throw error("rtpYaml.unsupported.flowMap",

@@ -1,6 +1,6 @@
-# rtp-neoforge — NeoForge platform adapter
+# rtp-neoforge: NeoForge platform adapter
 
-In-scope per [rtp-neoforge-ADR-002](docs/adr/rtp-neoforge-ADR-002-neoforge-platform-in-scope.md) and the subproject ADR [rtp-neoforge-ADR-001](docs/adr/rtp-neoforge-ADR-001-platform-in-scope.md). This tree is a **sibling** of [`rtp-fabric`](../rtp-fabric) (deliberately not nested under or sharing a tree with it — [rtp-neoforge-ADR-002](docs/adr/rtp-neoforge-ADR-002-neoforge-platform-in-scope.md)) and mirrors the Fabric multiversion submodule layout ([rtp-fabric-ADR-001](../fabric/docs/adr/rtp-fabric-ADR-001-multiversion-submodule-layout.md)).
+In-scope per [rtp-neoforge-ADR-002](docs/adr/rtp-neoforge-ADR-002-neoforge-platform-in-scope.md) and the subproject ADR [rtp-neoforge-ADR-001](docs/adr/rtp-neoforge-ADR-001-platform-in-scope.md). This tree is a **sibling** of [`rtp-fabric`](../rtp-fabric) (deliberately not nested under or sharing a tree with it; [rtp-neoforge-ADR-002](docs/adr/rtp-neoforge-ADR-002-neoforge-platform-in-scope.md)) and mirrors the Fabric multiversion submodule layout ([rtp-fabric-ADR-001](../fabric/docs/adr/rtp-fabric-ADR-001-multiversion-submodule-layout.md)).
 
 ### Module layout
 
@@ -30,7 +30,7 @@ NeoForge support targets **Minecraft 1.21.1 and up** only. NeoForge is Mojmap-at
 
 The NeoForge platform ships inside the **unified `LeafRTP-Pro-<version>.jar`**: `rtp-plugin` merges the NeoForge carrier bytecode and `META-INF/neoforge.mods.toml` into the released jar after Loom's remap (Mojmap names preserved), so one artifact loads on Bukkit/Paper/Folia (`plugin.yml`), Fabric (`fabric.mod.json`), Velocity (`velocity-plugin.json`), **and** NeoForge (`neoforge.mods.toml`). Drop the same jar into a NeoForge server's `mods/` folder.
 
-The NeoForge toolchain ([ModDevGradle](https://github.com/neoforged/ModDevGradle)) resolves NeoForge userdev artifacts from network repositories that are not available on every build host, so the NeoForge modules are included **by default** and can be dropped on network-constrained hosts (JitPack, fully-offline CI) by passing `-PexcludeNeoforge` (or setting the `EXCLUDE_NEOFORGE` env var) — see [`settings.gradle`](../../settings.gradle). When excluded, the unified jar simply carries no `neoforge.mods.toml`.
+The NeoForge toolchain ([ModDevGradle](https://github.com/neoforged/ModDevGradle)) resolves NeoForge userdev artifacts from network repositories that are not available on every build host, so the NeoForge modules are included **by default** and can be dropped on network-constrained hosts (JitPack, fully-offline CI) by passing `-PexcludeNeoforge` (or setting the `EXCLUDE_NEOFORGE` env var); see [`settings.gradle`](../../settings.gradle). When excluded, the unified jar simply carries no `neoforge.mods.toml`.
 
 ```powershell
 # Build the unified jar (includes NeoForge; requires network for NeoForge artifacts)
@@ -52,7 +52,7 @@ This is the **bring-up skeleton** (Phase N1, [`MULTI_PLATFORM_PLAN.md`](../../do
 
 - ModDevGradle build wiring (`rtp-neoforge-common` + `rtp-neoforge-v1_21_R1`) and `META-INF/neoforge.mods.toml`.
 - `@Mod` entry point `RTPNeoForgeMod` wiring the server lifecycle, per-tick scheduler drain, and the `RegisterCommandsEvent` command trampoline.
-- `NeoForgeScheduler` — a complete server-thread `RTPScheduler` (port of `FabricScheduler`; NeoForge is single-main-thread, no Folia regions).
+- `NeoForgeScheduler`: a complete server-thread `RTPScheduler` (port of `FabricScheduler`; NeoForge is single-main-thread, no Folia regions).
 - `NeoForgeCommandRegistrar` trampoline scaffold (reuses the `commands-api` Brigadier bridge, [commands-api-ADR-001](../../api/commands-api/docs/adr/commands-api-ADR-001-brigadier-bridge.md)).
 - `V1_21_R1NeoForgeVersionAdapter` carrier stub for NM-typed surface isolation.
 

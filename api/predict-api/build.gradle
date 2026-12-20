@@ -26,3 +26,38 @@ javadoc {
 test {
     useJUnitPlatform()
 }
+
+// Opt-in PITest mutation gate (ADR-094). Routine builds never resolve or run PIT.
+//   Run: ./gradlew :predict-api:pitest -Pmutation
+if (project.hasProperty('mutation')) {
+    apply plugin: 'info.solidsoft.pitest'
+
+    def defaultTargetPackages = ['net.leaf.predict.*']
+    def pkgOverride = project.findProperty('mutationPackages')
+    def targetPackages = pkgOverride ?
+            pkgOverride.toString().split(',').collect { it.trim() }.findAll { !it.isEmpty() } :
+            defaultTargetPackages
+    def testOverride = project.findProperty('mutationTests')
+    def resolvedTests = testOverride ?
+            testOverride.toString().split(',').collect { it.trim() }.findAll { !it.isEmpty() } :
+            targetPackages
+
+    pitest {
+        pitestVersion = rootProject.libs.versions.pitest.get()
+        junit5PluginVersion = rootProject.libs.versions.pitestJunit5.get()
+
+        targetClasses = targetPackages
+        targetTests = resolvedTests
+        excludedTestClasses = ['*BoundaryArchTest*']
+
+        mutationThreshold = project.hasProperty('mutationThreshold') ?
+                project.property('mutationThreshold').toInteger() : 75
+        failWhenNoMutations = false
+
+        timestampedReports = false
+        outputFormats = ['HTML', 'XML']
+        threads = Math.max(1, Runtime.runtime.availableProcessors().intdiv(2))
+        timeoutConstInMillis = 1500
+        timeoutFactor = new BigDecimal('1.25')
+    }
+}

@@ -165,4 +165,113 @@ class AimdLimiterTest {
         assertEquals(25.0 * ms, limiter.rawLimit(), 1.0);
         assertFalse(limiter.hasCut(), "200 x 250ms steps must clear hasCut at ceiling without float drift");
     }
+
+    @Test
+    @DisplayName("Graded Severity: Soft overshoots cut proportionally, 1.0 matches cutFactor, severe spikes cut deeper clamped at 2.0")
+    void gradedSeverity_scalesCutProportionallyAndClampsExtremeSpikes() {
+        long t0 = TimeUnit.SECONDS.toNanos(10);
+
+        // Slight overshoot (severity = 0.1) with cutFactor = 0.75 -> 1.0 - 0.25 * 0.1 = 0.975
+        AimdLimiter mild = new AimdLimiter(0.15, 1.0, 1.0, 0.75, 0.20, 0.05, 250_000_000L, 1_000_000_000L, 2_000_000_000L);
+        double mildPub = mild.evaluateGraded(1.0, 0.1, 0L, false, false, t0);
+        assertEquals(0.975, mildPub, 1e-9);
+        assertEquals(1L, mild.cutCount());
+
+        // Unit overshoot (severity = 1.0) matches binary evaluate(..., true, ...) exactly
+        AimdLimiter unitGraded = new AimdLimiter(0.15, 1.0, 1.0, 0.75, 0.20, 0.05, 250_000_000L, 1_000_000_000L, 2_000_000_000L);
+        AimdLimiter unitBinary = new AimdLimiter(0.15, 1.0, 1.0, 0.75, 0.20, 0.05, 250_000_000L, 1_000_000_000L, 2_000_000_000L);
+        assertEquals(
+                unitBinary.evaluate(1.0, true, 0L, false, false, t0),
+                unitGraded.evaluateGraded(1.0, 1.0, 0L, false, false, t0),
+                1e-12
+        );
+
+        // Severe GC spike (severity = 10.0, clamped to 2.0) -> 0.75^2 = 0.5625
+        AimdLimiter severe = new AimdLimiter(0.15, 1.0, 1.0, 0.75, 0.20, 0.05, 250_000_000L, 1_000_000_000L, 2_000_000_000L);
+        double severePub = severe.evaluateGraded(1.0, 10.0, 0L, false, false, t0);
+        assertEquals(0.75 * 0.75, severePub, 1e-9);
+        assertTrue(severePub < unitGraded.publishedValue() && unitGraded.publishedValue() < mildPub);
+
+        // Non-positive or non-finite severity is treated as non-breached
+        AimdLimiter nonBreach = new AimdLimiter(0.15, 1.0);
+        assertEquals(1.0, nonBreach.evaluateGraded(1.0, 0.0, 0L, false, false, t0), 1e-9);
+        assertEquals(1.0, nonBreach.evaluateGraded(1.0, -0.5, 0L, false, false, t0 + 1_000_000L), 1e-9);
+        assertEquals(1.0, nonBreach.evaluateGraded(1.0, Double.NaN, 0L, false, false, t0 + 2_000_000L), 1e-9);
+        assertEquals(0L, nonBreach.cutCount());
+    }
+
+    @Test
+    @DisplayName("Floor timestamp tracking, eps scaling, stale/NaN guards, lag growth, and binding boundaries")
+    void floorTimestampEpsStaleAndBindingBoundaries() {
+        long sec = TimeUnit.SECONDS.toNanos(1);
+
+        // Equal bounds floor == ceiling and zero deadband are valid; never reports positive floor residency
+        AimdLimiter degenerate = new AimdLimiter(5.0, 5.0, 5.0, 0.5, 0.10, 0.0, 0L, 0L, sec);
+        assertEquals(5.0, degenerate.evaluate(5.0, true, 0L, false, false, sec), 1e-9);
+        assertEquals(0L, degenerate.durationAtFloorNanos(2 * sec));
+        degenerate.forceToFloor(0L, sec);
+        assertEquals(0L, degenerate.durationAtFloorNanos(2 * sec));
+
+        // NEVER_SAMPLED with NaN target publishes ceiling; with breached=true still cuts; with target==floor tracks floor
+        AimdLimiter ns = new AimdLimiter(10.0, 100.0);
+        assertEquals(100.0, ns.evaluate(Double.NaN, false, 0L, false, true, sec), 1e-9);
+        assertEquals(10.0, ns.evaluate(10.0, false, 0L, false, true, 2 * sec), 1e-9);
+        assertEquals(3 * sec, ns.durationAtFloorNanos(5 * sec));
+        assertEquals(50.0, ns.evaluate(100.0, true, 0L, false, true, 6 * sec), 1e-9);
+        assertEquals(0L, ns.durationAtFloorNanos(7 * sec));
+
+        // Non-zero floor recovery math (ceiling - floor = 80.0, not ceiling + floor = 120.0) & exact wait boundary
+        AimdLimiter nonZeroFloor = new AimdLimiter(20.0, 100.0, 100.0, 0.5, 0.10, 0.0, sec, 5 * sec, 5 * sec);
+        // Breach with 1s lag -> cut to 50.0; second breach in same episode raises activeLag to 6s
+        assertEquals(50.0, nonZeroFloor.evaluate(100.0, true, sec, false, false, 10 * sec), 1e-9);
+        assertEquals(50.0, nonZeroFloor.evaluate(100.0, true, 6 * sec, false, false, 10 * sec + 500_000_000L), 1e-9);
+        // Non-breach sample at +8.0s raises activeLag to 8s -> exact cleanFreshNanos == waitRequired (8s), no recovery yet
+        assertEquals(50.0, nonZeroFloor.evaluate(100.0, false, 8 * sec, false, false, 18 * sec + 500_000_000L), 1e-9);
+        assertEquals(50.0, nonZeroFloor.rawLimit(), 1e-9);
+        // +5s clean recovers exactly (100 - 20) * 0.10 * (5 / 5) = +8.0 -> 58.0
+        assertEquals(58.0, nonZeroFloor.evaluate(100.0, false, 8 * sec, false, false, 23 * sec + 500_000_000L), 1e-9);
+        assertEquals(58.0, nonZeroFloor.rawLimit(), 1e-9);
+
+        // NaN and Infinite modelTarget sanitize to ceiling; stale blocks increases but allows decreases
+        assertEquals(58.0, nonZeroFloor.evaluate(Double.NaN, false, 0L, false, false, 23 * sec + 500_000_000L), 1e-9);
+        assertEquals(58.0, nonZeroFloor.evaluate(Double.POSITIVE_INFINITY, false, 0L, false, false, 23 * sec + 500_000_000L), 1e-9);
+        assertEquals(30.0, nonZeroFloor.evaluate(30.0, false, 0L, false, false, 23 * sec + 500_000_000L), 1e-9);
+        // While stale, raising modelTarget from 30 -> 50 must hold published at 30.0
+        assertEquals(30.0, nonZeroFloor.evaluate(50.0, false, 0L, true, false, 24 * sec + 500_000_000L), 1e-9);
+        // While stale, lowering modelTarget from 30 -> 25 is allowed
+        assertEquals(25.0, nonZeroFloor.evaluate(25.0, false, 0L, true, false, 25 * sec + 500_000_000L), 1e-9);
+
+        // Normal evaluate() reaching floor sets atFloorSinceNanos once, does not reset on stay, clears on lift
+        AimdLimiter floorTracker = new AimdLimiter(10.0, 20.0, 20.0, 0.5, 0.50, 0.0, sec, sec, sec);
+        assertEquals(10.0, floorTracker.evaluate(20.0, true, 0L, false, false, 10 * sec), 1e-9);
+        assertEquals(0L, floorTracker.durationAtFloorNanos(9 * sec));
+        assertEquals(0L, floorTracker.durationAtFloorNanos(10 * sec));
+        assertEquals(10.0, floorTracker.evaluate(20.0, true, 0L, false, false, 12 * sec), 1e-9);
+        assertEquals(5 * sec, floorTracker.durationAtFloorNanos(15 * sec));
+        // Recover off floor -> clears atFloorSinceNanos
+        assertEquals(15.0, floorTracker.evaluate(20.0, false, 0L, false, false, 14 * sec), 1e-9);
+        assertEquals(0L, floorTracker.durationAtFloorNanos(15 * sec));
+
+        // Large-range eps() = (ceiling - floor) * 1e-9 = 1000.0 snaps near-ceiling limit cleanly
+        double bigFloor = 1.0e12;
+        double bigCeiling = 2.0e12;
+        AimdLimiter big = new AimdLimiter(bigFloor, bigCeiling, bigCeiling - 500.0, 0.5, 0.10, 0.0, sec, 100 * sec, sec);
+        assertTrue(big.hasCut());
+        assertEquals(bigCeiling, big.evaluate(bigCeiling, false, 0L, false, false, sec), 1.0);
+        assertFalse(big.hasCut());
+
+        // isLimiterBinding exact boundaries and updateBounds when !hasCut vs equal bounds
+        AimdLimiter bind = new AimdLimiter(10.0, 100.0);
+        assertFalse(bind.isLimiterBinding(100.0));
+        bind.updateBounds(20.0, 80.0);
+        assertEquals(80.0, bind.rawLimit(), 1e-9);
+        assertEquals(80.0, bind.publishedValue(), 1e-9);
+        bind.evaluate(80.0, true, 0L, false, false, sec); // limit = 40.0
+        assertFalse(bind.isLimiterBinding(40.0));
+        assertFalse(bind.isLimiterBinding(39.0));
+        assertTrue(bind.isLimiterBinding(41.0));
+        bind.updateBounds(40.0, 40.0);
+        assertEquals(40.0, bind.floor(), 1e-9);
+        assertEquals(40.0, bind.ceiling(), 1e-9);
+    }
 }

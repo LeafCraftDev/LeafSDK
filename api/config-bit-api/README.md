@@ -1,6 +1,6 @@
 # config-bit-api
 
-Declarative YAML configuration schema, cross-key constraint, reference-token, and locale key-parity Built-In Test (`PBIT`) library (`io.github.dailystruggle.rtp.common.bit.config`). Pure Java 17 layered strictly on `:yaml-api`, `:bit-api`, and `:units-api` with zero platform or `rtp-core` dependencies, enabling any standalone plugin or mod (e.g. `OnePlayerSleep`, `WorldGuardLite`) to validate operator YAML files against bundled defaults and emit structured `BitFinding` diagnostics on startup or reload.
+Declarative YAML configuration schema, cross-key constraint, reference-token, and locale key-parity Built-In Test (`PBIT`) library (`io.github.dailystruggle.rtp.common.bit.config`). Pure Java 17 layered on `:yaml-api`, `:bit-api`, and `:units-api` with zero platform or `rtp-core` dependencies. Standalone plugins and mods (such as `OnePlayerSleep` and `WorldGuardLite`) use it to validate operator YAML files against bundled defaults and emit structured `BitFinding` diagnostics on startup or reload.
 
 ## Coordinates
 

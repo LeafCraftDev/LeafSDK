@@ -79,7 +79,47 @@ class BudgetPacerTest {
         BudgetPacer pacer = BudgetPacer.ofEstimator(est);
         assertSame(est, pacer.estimator());
         assertEquals(1.0, pacer.safetyMultiplier(), 1e-9);
+        assertEquals(0.0, pacer.stdDevMultiplier(), 1e-9);
         assertTrue(pacer.canExecute(0L, 500_000L));
         assertFalse(pacer.canExecute(600_000L, 500_000L));
+
+        assertThrows(IllegalArgumentException.class, () -> BudgetPacer.ofEstimator(est, 1.0, -0.1));
+        assertThrows(IllegalArgumentException.class, () -> BudgetPacer.ofEstimator(est, 1.0, Double.NaN));
+        assertThrows(IllegalArgumentException.class, () -> BudgetPacer.ofEstimator(est, 1.0, Double.POSITIVE_INFINITY));
+    }
+
+    @Test
+    @DisplayName("Variance cushion: Bimodal task durations add stdDev headroom while integer mode stays safe")
+    void bimodalTasks_varianceCushionPreventsPrematureAdmission() {
+        EwmaEstimator meanOnlyEst = EwmaEstimator.ofAlpha(0.125, 500_000.0);
+        EwmaEstimator varAwareEst = EwmaEstimator.ofAlpha(0.125, 500_000.0);
+        BudgetPacer meanOnly = BudgetPacer.ofEstimator(meanOnlyEst, 1.10);
+        BudgetPacer varAware = BudgetPacer.ofEstimator(varAwareEst, 1.10, 1.0);
+
+        // Bimodal stream: 9x 0.1ms callbacks + 1x 25ms heavy chunk commit, repeated 10 cycles
+        for (int cycle = 0; cycle < 10; cycle++) {
+            for (int i = 0; i < 9; i++) {
+                meanOnly.recordDuration(100_000L);
+                varAware.recordDuration(100_000L);
+            }
+            meanOnly.recordDuration(25_000_000L);
+            varAware.recordDuration(25_000_000L);
+        }
+
+        long meanPred = meanOnly.predictedCostNanos();
+        long varPred = varAware.predictedCostNanos();
+        assertTrue(varPred > meanPred + 3_000_000L,
+                "Variance-aware prediction (" + varPred + "ns) must substantially exceed mean-only (" + meanPred + "ns)");
+        assertEquals(1.0, varAware.stdDevMultiplier(), 1e-9);
+
+        // Near budget exhaustion: mean-only admits, variance-aware yields to protect against heavy spike
+        long budget = 20_000_000L;
+        long elapsed = budget - meanPred - 500_000L;
+        assertTrue(meanOnly.canExecute(elapsed, budget, true));
+        assertFalse(varAware.canExecute(elapsed, budget, true));
+
+        // Integer-mode estimator returns 0.0 stdDev safely without throwing or corrupting cost
+        BudgetPacer intWithStdDev = BudgetPacer.ofEstimator(EwmaEstimator.ofTaskPipe(1_000_000L), 1.10, 1.0);
+        assertEquals(1_100_000L, intWithStdDev.predictedCostNanos());
     }
 }

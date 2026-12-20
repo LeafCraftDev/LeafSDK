@@ -446,4 +446,459 @@ class LcaHistoryCliTest {
     assertEquals(0, rcLca, outBuf.toString(StandardCharsets.UTF_8));
     assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("plane=LCA"));
   }
+
+  @Test
+  void cliArgumentParsingAndValidationBranchesCoverAllOptionsAndErrorPaths(@TempDir Path tempDir) {
+    ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+    PrintStream out = new PrintStream(outBuf, true, StandardCharsets.UTF_8);
+    PrintStream err = new PrintStream(errBuf, true, StandardCharsets.UTF_8);
+
+    // Null / empty args and clips delegation
+    assertEquals(2, LcaHistoryCli.run(null, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[0], out, err));
+    assertNotEquals(0, LcaHistoryCli.run(new String[] {"clips"}, out, err));
+
+    // Missing value for every flag that requires one
+    String[] valueFlags = {
+      "--archive",
+      "--snapshots",
+      "--pitr-dir",
+      "--actions",
+      "--audit-dir",
+      "--lca-dir",
+      "--output",
+      "--out",
+      "--format",
+      "--scope",
+      "--time",
+      "--epoch",
+      "--world",
+      "--actor",
+      "--mode",
+      "--layers"
+    };
+    for (String flag : valueFlags) {
+      assertEquals(2, LcaHistoryCli.run(new String[] {"verify", flag}, out, err), flag);
+    }
+
+    // Invalid option values, unknown option, positional arg, and malformed k:v filters
+    assertEquals(2, LcaHistoryCli.run(new String[] {"verify", "--epoch", "not-a-num"}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"verify", "--mode", "invalid-mode"}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"verify", "--bogus-flag"}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"verify", "unexpected-positional"}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"query", "unknownkey:val"}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"query", "cause:notnum"}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"query", "r:1,2,3"}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"query", "box:1,2,3,4,5"}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"query", "t:1..2..3"}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"query", "t:bad"}, out, err));
+
+    // Missing directories / required arguments for each verb
+    Path missing = tempDir.resolve("does-not-exist");
+    Path outPath = tempDir.resolve("out-file");
+    assertEquals(2, LcaHistoryCli.run(new String[] {"snapshots"}, out, err));
+    assertEquals(
+        2, LcaHistoryCli.run(new String[] {"snapshots", "--archive", missing.toString()}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"checkout"}, out, err));
+    assertEquals(
+        2,
+        LcaHistoryCli.run(
+            new String[] {"checkout", "--snapshots", missing.toString(), "--out", outPath.toString()},
+            out,
+            err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"verify"}, out, err));
+    assertEquals(
+        2, LcaHistoryCli.run(new String[] {"verify", "--archive", missing.toString()}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"heal"}, out, err));
+    assertEquals(
+        2,
+        LcaHistoryCli.run(
+            new String[] {"heal", "--snapshots", missing.toString(), "--out", outPath.toString()},
+            out,
+            err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"query"}, out, err));
+    assertEquals(
+        2, LcaHistoryCli.run(new String[] {"query", "--actions", missing.toString()}, out, err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"export"}, out, err));
+    assertEquals(
+        2,
+        LcaHistoryCli.run(
+            new String[] {"export", "--actions", missing.toString(), "--out", outPath.toString()},
+            out,
+            err));
+    assertEquals(2, LcaHistoryCli.run(new String[] {"rebuild-index"}, out, err));
+    assertEquals(
+        2,
+        LcaHistoryCli.run(
+            new String[] {"rebuild-index", "--actions", missing.toString(), "--mode", "bloom-full"},
+            out,
+            err));
+    assertEquals(
+        2,
+        LcaHistoryCli.run(
+            new String[] {"rebuild-index", "--actions", missing.toString(), "--mode", "bloom-hot"},
+            out,
+            err));
+    assertEquals(
+        2,
+        LcaHistoryCli.run(
+            new String[] {"rebuild-index", "--actions", missing.toString(), "--mode", "none"},
+            out,
+            err));
+  }
+
+  @Test
+  void queryExportSnapshotsCheckoutAndVerifyExerciseAllFilterAndFallbackBranches(
+      @TempDir Path tempDir) throws Exception {
+    Path historyRoot = tempDir.resolve("history");
+    Path snapshotsDir = historyRoot.resolve("snapshots");
+    Path actionsDir = historyRoot.resolve("actions");
+
+    int[][] sections = new int[24][4096];
+    sections[4][0] = 3;
+
+    try (LcpArchiveEngine pitr = LcpArchiveEngine.openWritable(snapshotsDir, PitrConfig.defaults());
+        LcauArchiveEngine audit =
+            LcauArchiveEngine.openWritable(actionsDir, AuditConfig.defaults(), pitr)) {
+      long e1 =
+          pitr.beginEpoch(1_700_000_000_000L, EpochTier.HOT)
+              .putChunkVoxels("minecraft:overworld", 0, 0, sections)
+              .commit()
+              .epochId();
+      sections[4][0] = 4;
+      long e2 =
+          pitr.beginEpoch(1_700_000_600_000L, EpochTier.HOT)
+              .putChunkVoxels("minecraft:overworld", 0, 0, sections)
+              .commit()
+              .epochId();
+      audit.appendRegionEpoch(
+          "minecraft:overworld",
+          0,
+          0,
+          List.of(
+              new AuditEvent(
+                  100L,
+                  "minecraft:overworld",
+                  1,
+                  64,
+                  1,
+                  7,
+                  LcauArchiveFormat.ACTION_BLOCK_BREAK,
+                  3,
+                  0,
+                  0,
+                  null,
+                  10L),
+              new AuditEvent(
+                  110L,
+                  "minecraft:overworld",
+                  2,
+                  65,
+                  2,
+                  7,
+                  LcauArchiveFormat.ACTION_BLOCK_PLACE,
+                  0,
+                  4,
+                  0,
+                  null,
+                  11L),
+              new AuditEvent(
+                  120L,
+                  "minecraft:overworld",
+                  3,
+                  66,
+                  3,
+                  8,
+                  LcauArchiveFormat.ACTION_BLOCK_CHANGE,
+                  4,
+                  999,
+                  0,
+                  null,
+                  12L),
+              new AuditEvent(
+                  130L,
+                  "minecraft:overworld",
+                  4,
+                  67,
+                  4,
+                  8,
+                  LcauArchiveFormat.ACTION_CONTAINER_ADD,
+                  0,
+                  0,
+                  5,
+                  null,
+                  13L),
+              new AuditEvent(
+                  140L,
+                  "minecraft:overworld",
+                  5,
+                  68,
+                  5,
+                  9,
+                  LcauArchiveFormat.ACTION_CONTAINER_REMOVE,
+                  0,
+                  0,
+                  2,
+                  null,
+                  14L),
+              new AuditEvent(
+                  150L,
+                  "minecraft:overworld",
+                  6,
+                  69,
+                  6,
+                  9,
+                  LcauArchiveFormat.ACTION_SIGN_EDIT,
+                  0,
+                  0,
+                  0,
+                  null,
+                  15L),
+              new AuditEvent(
+                  160L,
+                  "minecraft:overworld",
+                  7,
+                  70,
+                  7,
+                  10,
+                  LcauArchiveFormat.ACTION_CHAT,
+                  0,
+                  0,
+                  0,
+                  null,
+                  16L),
+              new AuditEvent(
+                  170L,
+                  "minecraft:overworld",
+                  8,
+                  71,
+                  8,
+                  10,
+                  LcauArchiveFormat.ACTION_COMMAND,
+                  0,
+                  0,
+                  0,
+                  null,
+                  17L),
+              new AuditEvent(
+                  180L,
+                  "minecraft:overworld",
+                  9,
+                  72,
+                  9,
+                  11,
+                  LcauArchiveFormat.ACTION_ENTITY_KILL,
+                  0,
+                  0,
+                  0,
+                  null,
+                  18L)),
+          e1,
+          e2);
+    }
+
+    // Write state palette ONLY in snapshotsDir so query exercises fallback to snapshotsDir
+    io.github.dailystruggle.anvil.pitr.LcaPitrCli.writeStatePalette(
+        snapshotsDir, java.util.Map.of(3, "minecraft:grass_block", 4, "minecraft:oak_planks"));
+    // Write actors.tsv with malformed / comment / blank / zero-id lines alongside valid entries
+    Files.writeString(
+        actionsDir.resolve("actors.tsv"),
+        "\n# comment line\nsinglecol\nabc\tBadId\n0\tZeroId\n7\t  \n7\tAlice\n8\tBob\n",
+        StandardCharsets.UTF_8);
+
+    ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+    PrintStream out = new PrintStream(outBuf, true, StandardCharsets.UTF_8);
+    PrintStream err = new PrintStream(errBuf, true, StandardCharsets.UTF_8);
+
+    // snapshots text format + direct archive pointing at snapshotsDir (maps/pool auto-detect)
+    assertEquals(
+        0,
+        LcaHistoryCli.run(
+            new String[] {"snapshots", "--archive", snapshotsDir.toString(), "--format", "text"},
+            out,
+            err));
+    assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("epoch=1"));
+
+    // checkout with ISO-8601 --time, --layers, --world, and --time too early (rc=1)
+    assertEquals(
+        1,
+        LcaHistoryCli.run(
+            new String[] {
+              "checkout",
+              "--archive",
+              historyRoot.toString(),
+              "--time",
+              "2020-01-01T00:00:00Z",
+              "--output",
+              tempDir.resolve("early-checkout").toString()
+            },
+            out,
+            err));
+    assertEquals(
+        0,
+        LcaHistoryCli.run(
+            new String[] {
+              "checkout",
+              "--archive",
+              historyRoot.toString(),
+              "--epoch",
+              "2",
+              "--world",
+              "minecraft:overworld",
+              "--layers",
+              "voxels",
+              "--out",
+              tempDir.resolve("explicit-checkout").toString()
+            },
+            out,
+            err));
+
+    // export unsupported format -> 2; export text format -> 0
+    assertEquals(
+        2,
+        LcaHistoryCli.run(
+            new String[] {
+              "export",
+              "--archive",
+              historyRoot.toString(),
+              "--output",
+              tempDir.resolve("bad.xml").toString(),
+              "--format",
+              "xml"
+            },
+            out,
+            err));
+    Path textExport = tempDir.resolve("nested/export.txt");
+    assertEquals(
+        0,
+        LcaHistoryCli.run(
+            new String[] {
+              "export",
+              "--archive",
+              actionsDir.toString(),
+              "--output",
+              textExport.toString(),
+              "--format",
+              "text"
+            },
+            out,
+            err));
+    assertTrue(Files.exists(textExport));
+
+    // query: unknown actor name -> matched=0; unknown action filter -> 2
+    outBuf.reset();
+    assertEquals(
+        0,
+        LcaHistoryCli.run(
+            new String[] {"query", "--archive", historyRoot.toString(), "u:Nobody"}, out, err));
+    assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("matched=0"));
+    assertEquals(
+        2,
+        LcaHistoryCli.run(
+            new String[] {"query", "--archive", historyRoot.toString(), "a:bogus_action"},
+            out,
+            err));
+
+    // query: readAllEvents printing every action label + unmapped state + unknown action code
+    outBuf.reset();
+    assertEquals(
+        0, LcaHistoryCli.run(new String[] {"query", "--archive", historyRoot.toString()}, out, err));
+    String allOut = outBuf.toString(StandardCharsets.UTF_8);
+    assertTrue(allOut.contains("action=block_break"));
+    assertTrue(allOut.contains("action=block_change"));
+    assertTrue(allOut.contains("action=container_add"));
+    assertTrue(allOut.contains("action=container_remove"));
+    assertTrue(allOut.contains("action=sign_edit"));
+    assertTrue(allOut.contains("action=chat"));
+    assertTrue(allOut.contains("action=command"));
+    assertTrue(allOut.contains("action=action#8"), allOut);
+    assertTrue(allOut.contains("new=#999"));
+    assertTrue(allOut.contains("matched=9"));
+
+    // query: radius, box, world mismatch, time range, single minTick, block filter, and all action aliases
+    String[] actionAliases = {
+      "break",
+      "place",
+      "change",
+      "container_add",
+      "container_remove",
+      "sign",
+      "chat",
+      "command",
+      "1"
+    };
+    for (String alias : actionAliases) {
+      outBuf.reset();
+      assertEquals(
+          0,
+          LcaHistoryCli.run(
+              new String[] {"query", "--archive", historyRoot.toString(), "a:" + alias}, out, err),
+          alias);
+      assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("matched=1"), alias);
+    }
+
+    outBuf.reset();
+    assertEquals(
+        0,
+        LcaHistoryCli.run(
+            new String[] {
+              "query",
+              "--archive",
+              historyRoot.toString(),
+              "r:2,65,2,5",
+              "box:1,64,1,4,67,4",
+              "t:100..130",
+              "w:minecraft:overworld",
+              "b:oak_planks"
+            },
+            out,
+            err));
+    assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("matched=2"));
+
+    outBuf.reset();
+    assertEquals(
+        0,
+        LcaHistoryCli.run(
+            new String[] {
+              "query",
+              "--archive",
+              historyRoot.toString(),
+              "w:minecraft:the_nether",
+              "t:150"
+            },
+            out,
+            err));
+    assertTrue(outBuf.toString(StandardCharsets.UTF_8).contains("matched=0"));
+
+    // Corrupt both a snapshot pool segment and an action segment beyond ECC recovery to exercise
+    // both SNAPSHOT FAULT and ACTION FAULT paths in verify (rc=1).
+    Path poolDir = snapshotsDir.resolve("pool");
+    try (var stream = Files.list(poolDir)) {
+      Path seg =
+          stream.filter(p -> p.getFileName().toString().endsWith(".lcpb")).findFirst().orElseThrow();
+      byte[] raw = Files.readAllBytes(seg);
+      for (int i = 1; i <= Math.min(16, raw.length); i++) {
+        raw[raw.length - i] ^= (byte) 0xFF;
+      }
+      Files.write(seg, raw);
+    }
+    Path dataDir = actionsDir.resolve("data");
+    try (var stream = Files.list(dataDir)) {
+      Path seg =
+          stream.filter(p -> p.getFileName().toString().endsWith(".lcau")).findFirst().orElseThrow();
+      byte[] raw = Files.readAllBytes(seg);
+      for (int i = 1; i <= Math.min(16, raw.length); i++) {
+        raw[raw.length - i] ^= (byte) 0xFF;
+      }
+      Files.write(seg, raw);
+    }
+    outBuf.reset();
+    errBuf.reset();
+    assertEquals(
+        1,
+        LcaHistoryCli.run(
+            new String[] {"verify", "--archive", historyRoot.toString()}, out, err));
+  }
 }

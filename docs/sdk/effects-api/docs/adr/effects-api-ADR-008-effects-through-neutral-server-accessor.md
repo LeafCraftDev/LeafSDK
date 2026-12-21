@@ -1,9 +1,9 @@
 # effects-api-ADR-008 - Effects Through a Neutral Server Accessor, Not Per-Platform Initializers
 
-**Status:** Accepted (implemented 2026-10-24; amends effects-api-ADR-003 and effects-api-ADR-006)
-**Formerly:** ADR-116
-**Date:** 2026-10-18
-**Linear:** RTP-70
+- **Status:** Accepted (implemented 2026-10-24; amends effects-api-ADR-003 and effects-api-ADR-006)
+- **Formerly:** ADR-116
+- **Date:** 2026-10-18
+- **Linear:** RTP-70
 
 ## Context
 

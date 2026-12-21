@@ -1,12 +1,12 @@
 # rtp-proxy-ADR-004 — Weighted-Average `BackendSelector`
 
-**Status:** Accepted
-**Accepted:** 2026-05-14
-**Date:** 2026-05-13
-**Amended:** 2026-05-22 (curve catalogue + configurable scoring table landed in `rtp-proxy-common.selector`)
-**Amended:** 2026-05-22 (region-pair scoring; lobby and proxy unified on `RegionAwareSelector`)
-**Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md)
-**Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md)
+- **Status:** Accepted
+- **Accepted:** 2026-05-14
+- **Date:** 2026-05-13
+- **Amended:** 2026-05-22 (curve catalogue + configurable scoring table landed in `rtp-proxy-common.selector`)
+- **Amended:** 2026-05-22 (region-pair scoring; lobby and proxy unified on `RegionAwareSelector`)
+- **Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md)
+- **Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md)
 
 ## Context
 

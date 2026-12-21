@@ -1,11 +1,14 @@
 package io.github.dailystruggle.anvil.pitr;
 
 import io.github.dailystruggle.anvil.LcaRegionFileStorage;
+import io.github.dailystruggle.anvil.Nbt;
 import io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.PitrConfig;
 import io.github.dailystruggle.anvil.pitr.LcpEpochMap.CoordKey;
 import io.github.dailystruggle.anvil.pitr.LcpEpochMap.EpochSnapshot;
 import io.github.dailystruggle.anvil.pitr.LcpEpochMap.MapEntry;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -34,7 +37,15 @@ import java.util.Map;
 public final class LcaPitrCli {
 
   public static final String STATE_PALETTE_FILE_NAME = "state-palette.tsv";
+  /** Reserved Layer 1 key storing per-section biome palettes/indices for lossless offline checkout. */
+  public static final String BIOMES_METADATA_KEY = "__biomes__";
+  /** Reserved Layer 3 worldId storing world-level {@code level.dat} and {@code data/*.dat} blobs. */
+  public static final String WORLD_META_WORLD_ID = "__world_meta__";
+  private static final int BIOMES_BLOB_MAGIC = 0x4C43424D; // "LCBM"
   private static final int DEFAULT_DATA_VERSION = 4189;
+
+  /** Per-section Mojang biome palette + optional packed long[] indices for lossless checkout. */
+  public record SectionBiomes(List<String> palette, long[] data) {}
   private static final String[] DEFAULT_STATE_NAMES = {
     "minecraft:air",
     "minecraft:stone",
@@ -76,6 +87,7 @@ public final class LcaPitrCli {
     String worldFilter = null;
     Integer filterRx = null;
     Integer filterRz = null;
+    int[] filterBox = null;
 
     for (int i = 0; i < args.length; i++) {
       String a = args[i];
@@ -132,6 +144,37 @@ public final class LcaPitrCli {
             return 2;
           }
         }
+        case "--box" -> {
+          if (i + 1 >= args.length) {
+            err.println("Missing value for --box");
+            return 2;
+          }
+          String[] parts = args[++i].split(",");
+          if (parts.length != 6) {
+            err.println("Invalid --box format (expected x1,y1,z1,x2,y2,z2)");
+            return 2;
+          }
+          try {
+            int x1 = Integer.parseInt(parts[0].trim());
+            int y1 = Integer.parseInt(parts[1].trim());
+            int z1 = Integer.parseInt(parts[2].trim());
+            int x2 = Integer.parseInt(parts[3].trim());
+            int y2 = Integer.parseInt(parts[4].trim());
+            int z2 = Integer.parseInt(parts[5].trim());
+            filterBox =
+                new int[] {
+                  Math.min(x1, x2),
+                  Math.min(y1, y2),
+                  Math.min(z1, z2),
+                  Math.max(x1, x2),
+                  Math.max(y1, y2),
+                  Math.max(z1, z2)
+                };
+          } catch (NumberFormatException ex) {
+            err.println("Invalid --box coordinates: " + ex.getMessage());
+            return 2;
+          }
+        }
         default -> {
           err.println("Unknown option: " + a);
           printUsage(err);
@@ -162,7 +205,7 @@ public final class LcaPitrCli {
             yield 2;
           }
           yield handleCheckout(
-              engine, archiveDir, epochId, outDir, worldFilter, filterRx, filterRz, out);
+              engine, archiveDir, epochId, outDir, worldFilter, filterRx, filterRz, filterBox, out);
         }
         default -> 2;
       };
@@ -240,15 +283,28 @@ public final class LcaPitrCli {
       String worldFilter,
       Integer filterRx,
       Integer filterRz,
+      int[] filterBox,
       PrintStream out)
       throws IOException {
     EpochSnapshot snap = engine.loadEpoch(epochId);
     Map<Integer, String> statePalette = loadStatePalette(archiveDir);
     Files.createDirectories(outDir);
     int chunksExported = 0;
+    int entityChunksExported = 0;
+    int poiChunksExported = 0;
     int nbtRecordsExported = 0;
+    int playerDatExported = 0;
+    int worldMetaExported = 0;
+
+    int minCx = filterBox != null ? Math.floorDiv(filterBox[0], 16) : Integer.MIN_VALUE;
+    int maxCx = filterBox != null ? Math.floorDiv(filterBox[3], 16) : Integer.MAX_VALUE;
+    int minCz = filterBox != null ? Math.floorDiv(filterBox[2], 16) : Integer.MIN_VALUE;
+    int maxCz = filterBox != null ? Math.floorDiv(filterBox[5], 16) : Integer.MAX_VALUE;
 
     Map<String, List<CoordKey>> voxelByWorld = new LinkedHashMap<>();
+    Map<String, Map<Long, Map<String, byte[]>>> layer1ByWorldChunk = new LinkedHashMap<>();
+    Map<String, Map<Long, byte[]>> entitiesByWorldChunk = new LinkedHashMap<>();
+    Map<String, Map<Long, byte[]>> poiByWorldChunk = new LinkedHashMap<>();
     for (Map.Entry<CoordKey, MapEntry> e : snap.entries().entrySet()) {
       CoordKey k = e.getKey();
       if (worldFilter != null && !worldFilter.equals(k.worldId())) {
@@ -257,12 +313,62 @@ public final class LcaPitrCli {
       if (filterRx != null && (k.rx() != filterRx || k.rz() != filterRz)) {
         continue;
       }
+      int chunkX = (k.rx() << 5) | (k.localIdx() & 31);
+      int chunkZ = (k.rz() << 5) | ((k.localIdx() >>> 5) & 31);
+      if (filterBox != null
+          && k.layerId() != LcpArchiveFormat.LAYER_PLAYERDATA
+          && (chunkX < minCx || chunkX > maxCx || chunkZ < minCz || chunkZ > maxCz)) {
+        continue;
+      }
       if (k.layerId() == LcpArchiveFormat.LAYER_VOXEL) {
         voxelByWorld.computeIfAbsent(k.worldId(), ignored -> new ArrayList<>()).add(k);
       } else {
         Map<String, byte[]> nbt =
             engine.checkoutLayerNbt(k.layerId(), k.worldId(), k.rx(), k.rz(), k.localIdx(), epochId);
         if (nbt != null) {
+          long cKey = (((long) chunkZ) << 32) | (chunkX & 0xFFFF_FFFFL);
+          if (k.layerId() == LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK) {
+            layer1ByWorldChunk
+                .computeIfAbsent(k.worldId(), ignored -> new LinkedHashMap<>())
+                .put(cKey, nbt);
+          } else if (k.layerId() == LcpArchiveFormat.LAYER_ENTITY_POI) {
+            byte[] entBytes = nbt.get("entities");
+            if (isValidNbtCompound(entBytes)) {
+              entitiesByWorldChunk
+                  .computeIfAbsent(k.worldId(), ignored -> new LinkedHashMap<>())
+                  .put(cKey, entBytes);
+            }
+            byte[] poiBytes = nbt.get("poi");
+            if (isValidNbtCompound(poiBytes)) {
+              poiByWorldChunk
+                  .computeIfAbsent(k.worldId(), ignored -> new LinkedHashMap<>())
+                  .put(cKey, poiBytes);
+            }
+          } else if (k.layerId() == LcpArchiveFormat.LAYER_PLAYERDATA) {
+            if (WORLD_META_WORLD_ID.equals(k.worldId())) {
+              for (Map.Entry<String, byte[]> we : nbt.entrySet()) {
+                Path target = resolveSafeWorldMetaPath(outDir, we.getKey());
+                if (target != null && we.getValue() != null) {
+                  if (target.getParent() != null) {
+                    Files.createDirectories(target.getParent());
+                  }
+                  LcpArchiveFormat.writeAtomicFile(target, we.getValue());
+                  worldMetaExported++;
+                }
+              }
+            } else {
+              for (Map.Entry<String, byte[]> pe : nbt.entrySet()) {
+                Path target = resolveSafePlayerLayerPath(outDir, pe.getKey());
+                if (target != null && pe.getValue() != null) {
+                  if (target.getParent() != null) {
+                    Files.createDirectories(target.getParent());
+                  }
+                  LcpArchiveFormat.writeAtomicFile(target, pe.getValue());
+                  playerDatExported++;
+                }
+              }
+            }
+          }
           Path layerDir =
               outDir.resolve(sanitizeWorldName(k.worldId())).resolve("layer-" + k.layerId());
           Files.createDirectories(layerDir);
@@ -278,6 +384,7 @@ public final class LcaPitrCli {
       String worldId = entry.getKey();
       Path regionDir = outDir.resolve(sanitizeWorldName(worldId)).resolve("region");
       Files.createDirectories(regionDir);
+      Map<Long, Map<String, byte[]>> chunkLayer1 = layer1ByWorldChunk.get(worldId);
       try (LcaRegionFileStorage lcaStorage = new LcaRegionFileStorage(regionDir)) {
         for (CoordKey k : entry.getValue()) {
           int localX = k.localIdx() & 31;
@@ -286,10 +393,38 @@ public final class LcaPitrCli {
           int chunkZ = (k.rz() << 5) | localZ;
           int[][] sections = engine.checkoutChunkVoxels(worldId, chunkX, chunkZ, snap);
           if (sections != null) {
-            byte[] nbtBytes = buildMinimalChunkNbt(chunkX, chunkZ, sections, statePalette);
+            long cKey = (((long) chunkZ) << 32) | (chunkX & 0xFFFF_FFFFL);
+            Map<String, byte[]> l1 = chunkLayer1 != null ? chunkLayer1.get(cKey) : null;
+            byte[] nbtBytes = buildMinimalChunkNbt(chunkX, chunkZ, sections, statePalette, l1);
             lcaStorage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes);
             chunksExported++;
           }
+        }
+      }
+    }
+
+    for (Map.Entry<String, Map<Long, byte[]>> entry : entitiesByWorldChunk.entrySet()) {
+      Path entitiesDir = outDir.resolve(sanitizeWorldName(entry.getKey())).resolve("entities");
+      Files.createDirectories(entitiesDir);
+      try (LcaRegionFileStorage entStorage = new LcaRegionFileStorage(entitiesDir)) {
+        for (Map.Entry<Long, byte[]> ce : entry.getValue().entrySet()) {
+          int cx = (int) ce.getKey().longValue();
+          int cz = (int) (ce.getKey().longValue() >>> 32);
+          entStorage.writeChunkNbtBytes(cx, cz, ce.getValue());
+          entityChunksExported++;
+        }
+      }
+    }
+
+    for (Map.Entry<String, Map<Long, byte[]>> entry : poiByWorldChunk.entrySet()) {
+      Path poiDir = outDir.resolve(sanitizeWorldName(entry.getKey())).resolve("poi");
+      Files.createDirectories(poiDir);
+      try (LcaRegionFileStorage poiStorage = new LcaRegionFileStorage(poiDir)) {
+        for (Map.Entry<Long, byte[]> ce : entry.getValue().entrySet()) {
+          int cx = (int) ce.getKey().longValue();
+          int cz = (int) (ce.getKey().longValue() >>> 32);
+          poiStorage.writeChunkNbtBytes(cx, cz, ce.getValue());
+          poiChunksExported++;
         }
       }
     }
@@ -299,9 +434,58 @@ public final class LcaPitrCli {
             + epochId
             + " chunksExported="
             + chunksExported
+            + " entityChunksExported="
+            + entityChunksExported
+            + " poiChunksExported="
+            + poiChunksExported
             + " nbtRecordsExported="
-            + nbtRecordsExported);
+            + nbtRecordsExported
+            + " playerDatExported="
+            + playerDatExported
+            + " worldMetaExported="
+            + worldMetaExported);
     return 0;
+  }
+
+  private static boolean isValidNbtCompound(byte[] raw) {
+    if (raw == null || raw.length < 4 || raw[0] != Nbt.TAG_COMPOUND || raw[1] != 0 || raw[2] != 0) {
+      return false;
+    }
+    try {
+      Nbt.readRootCompound(raw);
+      return true;
+    } catch (IOException ex) {
+      return false;
+    }
+  }
+
+  private static Path resolveSafePlayerLayerPath(Path outDir, String key) {
+    if (key == null || key.isEmpty() || key.contains("\\") || key.contains("..")) {
+      return null;
+    }
+    if (key.endsWith(".dat") && !key.contains("/")) {
+      return outDir.resolve("playerdata").resolve(key);
+    }
+    if (key.startsWith("advancements/") && key.endsWith(".json") && key.indexOf('/', 13) < 0) {
+      return outDir.resolve("advancements").resolve(key.substring(13));
+    }
+    if (key.startsWith("stats/") && key.endsWith(".json") && key.indexOf('/', 6) < 0) {
+      return outDir.resolve("stats").resolve(key.substring(6));
+    }
+    return null;
+  }
+
+  private static Path resolveSafeWorldMetaPath(Path outDir, String key) {
+    if (key == null || key.isEmpty() || key.contains("\\") || key.contains("..")) {
+      return null;
+    }
+    if ("level.dat".equals(key)) {
+      return outDir.resolve("level.dat");
+    }
+    if (key.startsWith("data/") && key.endsWith(".dat") && key.indexOf('/', 5) < 0) {
+      return outDir.resolve("data").resolve(key.substring(5));
+    }
+    return null;
   }
 
   private static String sanitizeWorldName(String worldId) {
@@ -374,9 +558,67 @@ public final class LcaPitrCli {
         archiveDir.resolve(STATE_PALETTE_FILE_NAME), sb.toString().getBytes(StandardCharsets.UTF_8));
   }
 
+  /** Encodes per-section biome palettes and optional packed indices into a compact {@code __biomes__} blob. */
+  public static byte[] encodeBiomesMetadata(List<SectionBiomes> sections) throws IOException {
+    ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+    try (DataOutputStream dos = new DataOutputStream(baos)) {
+      dos.writeInt(BIOMES_BLOB_MAGIC);
+      dos.writeShort(sections.size());
+      for (SectionBiomes sb : sections) {
+        List<String> pal = (sb == null || sb.palette() == null || sb.palette().isEmpty())
+            ? List.of("minecraft:plains")
+            : sb.palette();
+        dos.writeShort(pal.size());
+        for (String b : pal) {
+          dos.writeUTF(b != null && !b.isBlank() ? b : "minecraft:plains");
+        }
+        long[] data = sb != null ? sb.data() : null;
+        if (pal.size() > 1 && data != null && data.length > 0) {
+          dos.writeShort(data.length);
+          for (long v : data) {
+            dos.writeLong(v);
+          }
+        } else {
+          dos.writeShort(0);
+        }
+      }
+    }
+    return baos.toByteArray();
+  }
+
+  /** Decodes a {@code __biomes__} blob into per-section biome palettes/indices, or {@code null} if invalid. */
+  public static List<SectionBiomes> decodeBiomesMetadata(byte[] raw) {
+    if (raw == null || raw.length < 6) {
+      return null;
+    }
+    try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(raw))) {
+      if (dis.readInt() != BIOMES_BLOB_MAGIC) {
+        return null;
+      }
+      int secCount = dis.readUnsignedShort();
+      List<SectionBiomes> out = new ArrayList<>(secCount);
+      for (int s = 0; s < secCount; s++) {
+        int palSize = dis.readUnsignedShort();
+        List<String> pal = new ArrayList<>(Math.max(1, palSize));
+        for (int i = 0; i < palSize; i++) {
+          pal.add(dis.readUTF());
+        }
+        int dataLen = dis.readUnsignedShort();
+        long[] data = dataLen > 0 ? new long[dataLen] : null;
+        for (int i = 0; i < dataLen; i++) {
+          data[i] = dis.readLong();
+        }
+        out.add(new SectionBiomes(pal.isEmpty() ? List.of("minecraft:plains") : pal, data));
+      }
+      return out;
+    } catch (IOException ex) {
+      return null;
+    }
+  }
+
   /** Builds standard uncompressed Mojang Chunk NBT consumable by {@link LcaRegionFileStorage}. */
   static byte[] buildMinimalChunkNbt(int chunkX, int chunkZ, int[][] sections) throws IOException {
-    return buildMinimalChunkNbt(chunkX, chunkZ, sections, Map.of());
+    return buildMinimalChunkNbt(chunkX, chunkZ, sections, Map.of(), null);
   }
 
   /**
@@ -386,6 +628,23 @@ public final class LcaPitrCli {
   static byte[] buildMinimalChunkNbt(
       int chunkX, int chunkZ, int[][] sections, Map<Integer, String> statePalette)
       throws IOException {
+    return buildMinimalChunkNbt(chunkX, chunkZ, sections, statePalette, null);
+  }
+
+  /**
+   * Builds standard uncompressed Mojang Chunk NBT merging staged Layer 1 {@code block_entities}
+   * compounds and per-section {@code __biomes__} palettes when available.
+   */
+  static byte[] buildMinimalChunkNbt(
+      int chunkX,
+      int chunkZ,
+      int[][] sections,
+      Map<Integer, String> statePalette,
+      Map<String, byte[]> layer1Nbt)
+      throws IOException {
+    List<SectionBiomes> stagedBiomes =
+        layer1Nbt != null ? decodeBiomesMetadata(layer1Nbt.get(BIOMES_METADATA_KEY)) : null;
+
     ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
     DataOutputStream dos = new DataOutputStream(baos);
     // Root TAG_Compound("")
@@ -451,22 +710,151 @@ public final class LcaPitrCli {
       }
       dos.writeByte(0); // end block_states
 
-      // biomes compound (uniform minecraft:plains)
+      // biomes compound (staged real biomes when present, uniform minecraft:plains fallback)
+      SectionBiomes sb = (stagedBiomes != null && s < stagedBiomes.size()) ? stagedBiomes.get(s) : null;
+      List<String> biomePal = (sb != null && sb.palette() != null && !sb.palette().isEmpty())
+          ? sb.palette()
+          : List.of("minecraft:plains");
       dos.writeByte(10);
       dos.writeUTF("biomes");
       dos.writeByte(9);
       dos.writeUTF("palette");
       dos.writeByte(8);
-      dos.writeInt(1);
-      dos.writeUTF("minecraft:plains");
+      dos.writeInt(biomePal.size());
+      for (String biomeId : biomePal) {
+        dos.writeUTF(biomeId);
+      }
+      if (biomePal.size() > 1 && sb != null && sb.data() != null && sb.data().length > 0) {
+        dos.writeByte(12); // TAG_Long_Array
+        dos.writeUTF("data");
+        dos.writeInt(sb.data().length);
+        for (long v : sb.data()) {
+          dos.writeLong(v);
+        }
+      }
       dos.writeByte(0); // end biomes
 
       dos.writeByte(0); // end section compound
     }
 
+    // Write valid Mojang 9-bit packed Heightmaps (WORLD_SURFACE, MOTION_BLOCKING, OCEAN_FLOOR, MOTION_BLOCKING_NO_LEAVES)
+    writeComputedHeightmaps(dos, sections, statePalette);
+
+    // Merge valid Layer 1 block-entity TAG_Compounds directly into chunk NBT
+    if (layer1Nbt != null && !layer1Nbt.isEmpty()) {
+      List<byte[]> validBePayloads = new ArrayList<>();
+      for (Map.Entry<String, byte[]> beEntry : layer1Nbt.entrySet()) {
+        if (BIOMES_METADATA_KEY.equals(beEntry.getKey())) {
+          continue;
+        }
+        byte[] raw = beEntry.getValue();
+        if (raw != null && raw.length >= 4 && raw[0] == Nbt.TAG_COMPOUND && raw[1] == 0 && raw[2] == 0) {
+          try {
+            Nbt.readRootCompound(raw); // Verify valid Mojang NBT compound before splicing (S-004)
+            validBePayloads.add(raw);
+          } catch (IOException ignoredMalformed) {
+            // Non-NBT custom Layer 1 entry remains preserved in layer-1/*.lcpnbt
+          }
+        }
+      }
+      if (!validBePayloads.isEmpty()) {
+        dos.writeByte(9); // TAG_List("block_entities") of TAG_Compound
+        dos.writeUTF("block_entities");
+        dos.writeByte(10);
+        dos.writeInt(validBePayloads.size());
+        for (byte[] rawBe : validBePayloads) {
+          // Strip the 3-byte named root header (TAG_Compound + empty UTF name) -> compound body + TAG_End
+          dos.write(rawBe, 3, rawBe.length - 3);
+        }
+      }
+    }
+
     dos.writeByte(0); // end root compound
     dos.flush();
     return baos.toByteArray();
+  }
+
+  private static void writeComputedHeightmaps(
+      DataOutputStream dos, int[][] sections, Map<Integer, String> statePalette) throws IOException {
+    int[] worldSurface = new int[256];
+    int[] motionBlocking = new int[256];
+    int[] oceanFloor = new int[256];
+    int[] motionNoLeaves = new int[256];
+    for (int s = sections.length - 1; s >= 0; s--) {
+      int[] voxels = sections[s];
+      if (voxels == null || voxels.length < 4096) {
+        continue;
+      }
+      int baseHeight = s * 16;
+      for (int ly = 15; ly >= 0; ly--) {
+        int h = baseHeight + ly + 1;
+        int yOff = ly << 8;
+        for (int lz = 0; lz < 16; lz++) {
+          int colBase = lz << 4;
+          int yzOff = yOff | colBase;
+          for (int lx = 0; lx < 16; lx++) {
+            int col = colBase | lx;
+            if (worldSurface[col] != 0
+                && motionBlocking[col] != 0
+                && oceanFloor[col] != 0
+                && motionNoLeaves[col] != 0) {
+              continue;
+            }
+            int stateId = voxels[yzOff | lx];
+            if (stateId == 0) {
+              continue;
+            }
+            String spec = stateSpecForId(stateId, statePalette);
+            if (spec.endsWith(":air") || spec.endsWith(":cave_air") || spec.endsWith(":void_air")) {
+              continue;
+            }
+            if (worldSurface[col] == 0) {
+              worldSurface[col] = h;
+            }
+            boolean isFluid = spec.startsWith("minecraft:water") || spec.startsWith("minecraft:lava");
+            boolean isLeaves = spec.contains("_leaves");
+            if (motionBlocking[col] == 0) {
+              motionBlocking[col] = h;
+            }
+            if (!isFluid && oceanFloor[col] == 0) {
+              oceanFloor[col] = h;
+            }
+            if (!isLeaves && motionNoLeaves[col] == 0) {
+              motionNoLeaves[col] = h;
+            }
+          }
+        }
+      }
+    }
+    dos.writeByte(10); // TAG_Compound("Heightmaps")
+    dos.writeUTF("Heightmaps");
+    writeHeightmapArray(dos, "WORLD_SURFACE", packHeightmap9Bit(worldSurface));
+    writeHeightmapArray(dos, "MOTION_BLOCKING", packHeightmap9Bit(motionBlocking));
+    writeHeightmapArray(dos, "OCEAN_FLOOR", packHeightmap9Bit(oceanFloor));
+    writeHeightmapArray(dos, "MOTION_BLOCKING_NO_LEAVES", packHeightmap9Bit(motionNoLeaves));
+    dos.writeByte(0); // end Heightmaps
+  }
+
+  private static long[] packHeightmap9Bit(int[] heights256) {
+    // Mojang 1.16+ non-spanning 9-bit packing: floor(64 / 9) = 7 values per long -> ceil(256 / 7) = 37 longs
+    long[] out = new long[37];
+    for (int i = 0; i < 256; i++) {
+      int v = heights256[i] & 0x1FF;
+      int li = i / 7;
+      int bit = (i % 7) * 9;
+      out[li] |= ((long) v) << bit;
+    }
+    return out;
+  }
+
+  private static void writeHeightmapArray(DataOutputStream dos, String name, long[] data)
+      throws IOException {
+    dos.writeByte(12); // TAG_Long_Array
+    dos.writeUTF(name);
+    dos.writeInt(data.length);
+    for (long v : data) {
+      dos.writeLong(v);
+    }
   }
 
   private static String stateSpecForId(int stateId, Map<Integer, String> statePalette) {

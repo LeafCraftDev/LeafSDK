@@ -1,10 +1,10 @@
 # rtp-proxy-ADR-002 — Canonical `network.yml` Schema
 
-**Status:** Accepted
-**Accepted:** 2026-05-14 (amended 2026-05-18)
-**Date:** 2026-05-13
-**Refines:** [ADR-036 - Network Mode (Multi-Server, Multi-Proxy)](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md)
-**Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md)
+- **Status:** Accepted
+- **Accepted:** 2026-05-14 (amended 2026-05-18)
+- **Date:** 2026-05-13
+- **Refines:** [ADR-036 - Network Mode (Multi-Server, Multi-Proxy)](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md)
+- **Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md)
 
 ## Amendments
 

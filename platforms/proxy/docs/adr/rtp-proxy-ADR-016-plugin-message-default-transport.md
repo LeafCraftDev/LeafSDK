@@ -1,12 +1,12 @@
 # rtp-proxy-ADR-016 — `PluginMessageNetworkBinding` (tier-1 non-durable default) + `transport.type: auto`
 
-**Status:** Accepted
-**Accepted:** 2026-06-12 (D-005 gate cleared by repo owner leaf)
-**Date:** 2026-06-12
-**Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md) (*Amendment: Plugin-Message Promoted to Tier-1 Default*)
-**Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md)
-**Related:** [leafrtp-ADR-016](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-016-rtp-lite-assembly-variant.md) (lite ships this binding), [rtp-proxy-ADR-005](rtp-proxy-ADR-005-redis-binding.md) / [rtp-proxy-ADR-011](rtp-proxy-ADR-011-sql-network-state-binding.md) (durable peers)
-**Source proposal:** `docs/dev/scratch/PROPOSAL-plugin-message-network-default.md`
+- **Status:** Accepted
+- **Accepted:** 2026-06-12 (D-005 gate cleared by repo owner leaf)
+- **Date:** 2026-06-12
+- **Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md) (*Amendment: Plugin-Message Promoted to Tier-1 Default*)
+- **Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md)
+- **Related:** [leafrtp-ADR-016](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-016-rtp-lite-assembly-variant.md) (lite ships this binding), [rtp-proxy-ADR-005](rtp-proxy-ADR-005-redis-binding.md) / [rtp-proxy-ADR-011](rtp-proxy-ADR-011-sql-network-state-binding.md) (durable peers)
+- **Source proposal:** `docs/dev/scratch/PROPOSAL-plugin-message-network-default.md`
 
 ## Context
 

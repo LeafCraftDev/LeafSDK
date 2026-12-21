@@ -1,10 +1,10 @@
 # anvil-api-ADR-002 - Multi-Format Region Support: Pluggable Region Readers (Linear via Addon)
 
-**Status:** Accepted (revised 2026-09-23, revised 2026-10-06, revised 2026-10-14, revised 2026-10-31 - see Revisions)
-**Formerly:** ADR-077
-**Date:** 2026-08-26
-**Extends:** [anvil-api-ADR-001](anvil-api-ADR-001-anvil-subsystem.md) (Anvil Read-Only Subsystem)
-**Related:** [leafrtp-ADR-018](../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-018-l3-backlog-cache.md) (L3 Backlog Cache), [leafrtp-ADR-049](../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-049-adaptive-scan-rate-and-mca-header-generation-check.md) (Adaptive Scan Rate and Header Generation Check)
+- **Status:** Accepted (revised 2026-09-23, revised 2026-10-06, revised 2026-10-14, revised 2026-10-31 - see Revisions)
+- **Formerly:** ADR-077
+- **Date:** 2026-08-26
+- **Extends:** [anvil-api-ADR-001](anvil-api-ADR-001-anvil-subsystem.md) (Anvil Read-Only Subsystem)
+- **Related:** [leafrtp-ADR-018](../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-018-l3-backlog-cache.md) (L3 Backlog Cache), [leafrtp-ADR-049](../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-049-adaptive-scan-rate-and-mca-header-generation-check.md) (Adaptive Scan Rate and Header Generation Check)
 
 ## Revision (2026-10-31) - Linear v2 Bucketed (`version 3`) & BufferedLinear (`.b_linear` v2/v3) Support
 

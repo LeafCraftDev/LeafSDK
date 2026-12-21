@@ -56,30 +56,270 @@ import java.util.function.Predicate;
  */
 public final class LcauArchiveEngine implements Closeable {
 
-  /** Planned single-voxel revert edit produced by conflict-aware rollback planning. */
-  public record PlannedVoxelRevert(int x, int y, int z, int targetState, int expectedCurrentState) {}
+  /**
+   * Planned single-voxel revert edit produced by conflict-aware rollback planning, optionally
+   * carrying lossless Mojang binary {@code BlockEntity} NBT captured prior to removal.
+   */
+  public record PlannedVoxelRevert(
+      int x,
+      int y,
+      int z,
+      int targetState,
+      int expectedCurrentState,
+      byte[] restoreBlockEntityNbt) {
+    private static final byte[] EMPTY_META = new byte[0];
+
+    public PlannedVoxelRevert {
+      restoreBlockEntityNbt =
+          (restoreBlockEntityNbt == null || restoreBlockEntityNbt.length == 0)
+              ? EMPTY_META
+              : Arrays.copyOf(restoreBlockEntityNbt, restoreBlockEntityNbt.length);
+    }
+
+    /** Backwards-compatible constructor for plain voxels without block-entity NBT. */
+    public PlannedVoxelRevert(
+        int x, int y, int z, int targetState, int expectedCurrentState) {
+      this(x, y, z, targetState, expectedCurrentState, EMPTY_META);
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      if (this == obj) {
+        return true;
+      }
+      if (!(obj instanceof PlannedVoxelRevert other)) {
+        return false;
+      }
+      return x == other.x
+          && y == other.y
+          && z == other.z
+          && targetState == other.targetState
+          && expectedCurrentState == other.expectedCurrentState
+          && Arrays.equals(restoreBlockEntityNbt, other.restoreBlockEntityNbt);
+    }
+
+    @Override
+    public int hashCode() {
+      int h = Objects.hash(x, y, z, targetState, expectedCurrentState);
+      return 31 * h + Arrays.hashCode(restoreBlockEntityNbt);
+    }
+
+    @Override
+    public String toString() {
+      return "PlannedVoxelRevert[x="
+          + x
+          + ", y="
+          + y
+          + ", z="
+          + z
+          + ", targetState="
+          + targetState
+          + ", expectedCurrentState="
+          + expectedCurrentState
+          + ", beNbtLen="
+          + restoreBlockEntityNbt.length
+          + "]";
+    }
+  }
+
+  /**
+   * Planned entity or hanging-entity rollback operation produced by conflict-aware rollback
+   * planning ({@code AUDIT-04}, {@code AUDIT-06}). Tier 1 entries carry binary Mojang entity NBT
+   * ({@code 0x0A 0x00 0x00...}); Tier 2 proximal collapsed farm/mob-group kills carry {@code count
+   * >= 1} with empty {@code entityNbt}.
+   */
+  public record PlannedEntityRevert(
+      int x,
+      int y,
+      int z,
+      int action,
+      int entityTypeId,
+      String entityTypeSpec,
+      int count,
+      byte[] entityNbt) {
+    private static final byte[] EMPTY_NBT = new byte[0];
+
+    public PlannedEntityRevert {
+      entityTypeSpec = entityTypeSpec == null ? "" : entityTypeSpec;
+      count = Math.max(1, count);
+      entityNbt =
+          (entityNbt == null || entityNbt.length == 0)
+              ? EMPTY_NBT
+              : Arrays.copyOf(entityNbt, entityNbt.length);
+    }
+
+    /** Returns {@code true} when {@link #entityNbt()} holds a binary Mojang root compound. */
+    public boolean hasBinaryNbt() {
+      return isBinaryCompoundNbt(entityNbt);
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      if (this == obj) {
+        return true;
+      }
+      if (!(obj instanceof PlannedEntityRevert other)) {
+        return false;
+      }
+      return x == other.x
+          && y == other.y
+          && z == other.z
+          && action == other.action
+          && entityTypeId == other.entityTypeId
+          && count == other.count
+          && Objects.equals(entityTypeSpec, other.entityTypeSpec)
+          && Arrays.equals(entityNbt, other.entityNbt);
+    }
+
+    @Override
+    public int hashCode() {
+      int h = Objects.hash(x, y, z, action, entityTypeId, entityTypeSpec, count);
+      return 31 * h + Arrays.hashCode(entityNbt);
+    }
+
+    @Override
+    public String toString() {
+      return "PlannedEntityRevert[x="
+          + x
+          + ", y="
+          + y
+          + ", z="
+          + z
+          + ", action="
+          + action
+          + ", type="
+          + entityTypeSpec
+          + ", count="
+          + count
+          + ", nbtLen="
+          + entityNbt.length
+          + "]";
+    }
+  }
 
   /**
    * Planned netted per-container, per-item inverse delta produced by conflict-aware rollback
    * planning ({@code AUDIT-06}). Positive {@code signedDelta} adds items back (reversing removals);
-   * negative {@code signedDelta} removes items (reversing additions).
+   * negative {@code signedDelta} removes items (reversing additions). Optional {@code metaBytes}
+   * carries lossless serialized item-component NBT when non-empty.
    */
   public record PlannedContainerDelta(
-      int x, int y, int z, int itemStateId, int signedDelta) {}
+      int x, int y, int z, int itemStateId, int signedDelta, byte[] metaBytes) {
+    private static final byte[] EMPTY_META = new byte[0];
+
+    public PlannedContainerDelta {
+      metaBytes =
+          (metaBytes == null || metaBytes.length == 0)
+              ? EMPTY_META
+              : Arrays.copyOf(metaBytes, metaBytes.length);
+    }
+
+    /** Backwards-compatible constructor for plain item stacks without component metadata. */
+    public PlannedContainerDelta(int x, int y, int z, int itemStateId, int signedDelta) {
+      this(x, y, z, itemStateId, signedDelta, EMPTY_META);
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      if (this == obj) {
+        return true;
+      }
+      if (!(obj instanceof PlannedContainerDelta other)) {
+        return false;
+      }
+      return x == other.x
+          && y == other.y
+          && z == other.z
+          && itemStateId == other.itemStateId
+          && signedDelta == other.signedDelta
+          && Arrays.equals(metaBytes, other.metaBytes);
+    }
+
+    @Override
+    public int hashCode() {
+      int h = Objects.hash(x, y, z, itemStateId, signedDelta);
+      return 31 * h + Arrays.hashCode(metaBytes);
+    }
+
+    @Override
+    public String toString() {
+      return "PlannedContainerDelta[x="
+          + x
+          + ", y="
+          + y
+          + ", z="
+          + z
+          + ", itemStateId="
+          + itemStateId
+          + ", signedDelta="
+          + signedDelta
+          + ", metaLen="
+          + metaBytes.length
+          + "]";
+    }
+  }
+
+  private static final class ContainerItemKey {
+    final int itemStateId;
+    final byte[] metaBytes;
+    final int hash;
+
+    ContainerItemKey(int itemStateId, byte[] metaBytes) {
+      this.itemStateId = itemStateId;
+      this.metaBytes = metaBytes == null ? new byte[0] : metaBytes;
+      this.hash = 31 * itemStateId + Arrays.hashCode(this.metaBytes);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof ContainerItemKey other)) {
+        return false;
+      }
+      return itemStateId == other.itemStateId && Arrays.equals(metaBytes, other.metaBytes);
+    }
+
+    @Override
+    public int hashCode() {
+      return hash;
+    }
+  }
 
   /** Conflict-aware selective player or {@code undoCause} rollback plan ({@code AUDIT-06}). */
   public record RollbackPlan(
       List<PlannedVoxelRevert> voxelReverts,
       int skippedNewerConflicts,
       int matchedContainerEvents,
-      List<PlannedContainerDelta> containerDeltas) {
-    /** Backwards-compatible constructor for callers without container delta replay. */
+      List<PlannedContainerDelta> containerDeltas,
+      List<PlannedEntityRevert> entityReverts) {
+    /** Backwards-compatible constructor for callers without container or entity replay. */
     public RollbackPlan(
         List<PlannedVoxelRevert> voxelReverts,
         int skippedNewerConflicts,
         int matchedContainerEvents) {
-      this(voxelReverts, skippedNewerConflicts, matchedContainerEvents, List.of());
+      this(voxelReverts, skippedNewerConflicts, matchedContainerEvents, List.of(), List.of());
     }
+
+    /** Backwards-compatible constructor for callers without entity replay. */
+    public RollbackPlan(
+        List<PlannedVoxelRevert> voxelReverts,
+        int skippedNewerConflicts,
+        int matchedContainerEvents,
+        List<PlannedContainerDelta> containerDeltas) {
+      this(
+          voxelReverts,
+          skippedNewerConflicts,
+          matchedContainerEvents,
+          containerDeltas,
+          List.of());
+    }
+  }
+
+  /** Returns {@code true} when {@code bytes} begins with a named-root Mojang {@code TAG_Compound}. */
+  public static boolean isBinaryCompoundNbt(byte[] bytes) {
+    return bytes != null && bytes.length >= 4 && bytes[0] == 10 && bytes[1] == 0 && bytes[2] == 0;
   }
 
   /** Query result including sidecar / Merkle skip and corruption-fallback telemetry. */
@@ -1280,9 +1520,12 @@ public final class LcauArchiveEngine implements Closeable {
     Map<String, Integer> lastStateByPos = new HashMap<>();
     Map<String, Boolean> hasLaterNonTarget = new HashMap<>();
     Map<String, int[]> containerCoordsByPos = new LinkedHashMap<>();
-    Map<String, Map<Integer, Long>> containerNetDeltaByPos = new LinkedHashMap<>();
+    Map<String, Map<ContainerItemKey, Long>> containerNetDeltaByPos = new LinkedHashMap<>();
     Map<String, Long> lastTargetContainerTickByPos = new HashMap<>();
     Map<String, Boolean> hasLaterNonTargetContainer = new HashMap<>();
+    List<PlannedEntityRevert> directEntityReverts = new ArrayList<>();
+    Map<String, int[]> groupedKillAccum = new LinkedHashMap<>();
+    Map<String, String> groupedKillSpec = new HashMap<>();
     int containerEvents = 0;
 
     for (AuditEvent e : sorted) {
@@ -1299,11 +1542,64 @@ public final class LcauArchiveEngine implements Closeable {
                   : -(long) e.amount();
           containerNetDeltaByPos
               .computeIfAbsent(posKey, k -> new LinkedHashMap<>())
-              .merge(e.oldState(), inverseDelta, Long::sum);
+              .merge(new ContainerItemKey(e.oldState(), e.metaBytes()), inverseDelta, Long::sum);
         } else {
           Long tTick = lastTargetContainerTickByPos.get(posKey);
           if (tTick != null && e.tick() >= tTick) {
             hasLaterNonTargetContainer.put(posKey, Boolean.TRUE);
+          }
+        }
+        continue;
+      }
+      if (e.action() == LcauArchiveFormat.ACTION_ENTITY_KILL
+          || e.action() == LcauArchiveFormat.ACTION_HANGING_PLACE
+          || e.action() == LcauArchiveFormat.ACTION_HANGING_BREAK) {
+        if (target && policy != ConflictPolicy.REPORT_ONLY) {
+          int typeId =
+              e.action() == LcauArchiveFormat.ACTION_HANGING_PLACE ? e.newState() : e.oldState();
+          byte[] meta = e.metaBytes();
+          if (isBinaryCompoundNbt(meta)
+              || e.action() == LcauArchiveFormat.ACTION_HANGING_PLACE
+              || e.action() == LcauArchiveFormat.ACTION_HANGING_BREAK) {
+            String spec =
+                (meta != null && meta.length > 0 && !isBinaryCompoundNbt(meta))
+                    ? new String(meta, java.nio.charset.StandardCharsets.UTF_8)
+                    : "";
+            directEntityReverts.add(
+                new PlannedEntityRevert(
+                    e.x(),
+                    e.y(),
+                    e.z(),
+                    e.action(),
+                    typeId,
+                    spec,
+                    Math.max(1, e.amount()),
+                    isBinaryCompoundNbt(meta) ? meta : null));
+          } else {
+            // Tier 2 proximal unnamed generic mob/animal kills: collapse by 4x4x4 octant + type
+            String spec =
+                (meta != null && meta.length > 0)
+                    ? new String(meta, java.nio.charset.StandardCharsets.UTF_8)
+                    : "";
+            String groupKey =
+                Math.floorDiv(e.x(), 4)
+                    + ","
+                    + Math.floorDiv(e.y(), 4)
+                    + ","
+                    + Math.floorDiv(e.z(), 4)
+                    + "|"
+                    + typeId
+                    + "|"
+                    + spec;
+            int cnt = Math.max(1, e.amount());
+            int[] acc = groupedKillAccum.get(groupKey);
+            if (acc == null) {
+              groupedKillAccum.put(groupKey, new int[] {e.x(), e.y(), e.z(), typeId, cnt});
+              groupedKillSpec.put(groupKey, spec);
+            } else {
+              long sum = (long) acc[4] + cnt;
+              acc[4] = (int) Math.min(Integer.MAX_VALUE, sum);
+            }
           }
         }
         continue;
@@ -1340,13 +1636,14 @@ public final class LcauArchiveEngine implements Closeable {
         }
         continue;
       }
+      byte[] beNbt = isBinaryCompoundNbt(first.metaBytes()) ? first.metaBytes() : null;
       reverts.add(
           new PlannedVoxelRevert(
-              first.x(), first.y(), first.z(), first.oldState(), lastStateByPos.get(posKey)));
+              first.x(), first.y(), first.z(), first.oldState(), lastStateByPos.get(posKey), beNbt));
     }
 
     List<PlannedContainerDelta> containerDeltas = new ArrayList<>();
-    for (Map.Entry<String, Map<Integer, Long>> entry : containerNetDeltaByPos.entrySet()) {
+    for (Map.Entry<String, Map<ContainerItemKey, Long>> entry : containerNetDeltaByPos.entrySet()) {
       String posKey = entry.getKey();
       boolean conflict = Boolean.TRUE.equals(hasLaterNonTargetContainer.get(posKey));
       if (conflict && policy == ConflictPolicy.PRESERVE_NEWER) {
@@ -1360,17 +1657,37 @@ public final class LcauArchiveEngine implements Closeable {
         continue;
       }
       int[] coords = containerCoordsByPos.get(posKey);
-      for (Map.Entry<Integer, Long> itemEntry : entry.getValue().entrySet()) {
+      for (Map.Entry<ContainerItemKey, Long> itemEntry : entry.getValue().entrySet()) {
         long net = itemEntry.getValue();
         if (net == 0L) {
           continue;
         }
         int clamped = (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, net));
+        ContainerItemKey cik = itemEntry.getKey();
         containerDeltas.add(
-            new PlannedContainerDelta(coords[0], coords[1], coords[2], itemEntry.getKey(), clamped));
+            new PlannedContainerDelta(
+                coords[0], coords[1], coords[2], cik.itemStateId, clamped, cik.metaBytes));
       }
     }
-    return new RollbackPlan(reverts, skippedConflicts, containerEvents, List.copyOf(containerDeltas));
+
+    List<PlannedEntityRevert> entityReverts =
+        new ArrayList<>(directEntityReverts.size() + groupedKillAccum.size());
+    entityReverts.addAll(directEntityReverts);
+    for (Map.Entry<String, int[]> ge : groupedKillAccum.entrySet()) {
+      int[] acc = ge.getValue();
+      entityReverts.add(
+          new PlannedEntityRevert(
+              acc[0],
+              acc[1],
+              acc[2],
+              LcauArchiveFormat.ACTION_ENTITY_KILL,
+              acc[3],
+              groupedKillSpec.get(ge.getKey()),
+              acc[4],
+              null));
+    }
+    return new RollbackPlan(
+        reverts, skippedConflicts, containerEvents, List.copyOf(containerDeltas), List.copyOf(entityReverts));
   }
 
   /**

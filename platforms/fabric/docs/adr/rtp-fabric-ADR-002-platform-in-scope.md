@@ -2,9 +2,9 @@
 
 > Renumber history: originally project-wide **ADR-022**; renumbered to **ADR-031** on 2026-05-05 to resolve a collision with [ADR-022 (Region Shape Cache Key)](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-014-shape-cache-key-seed-plus-config-hash.md); restructured to subproject-scoped **rtp-fabric-ADR-002** the same day when subproject ADRs were given per-directory numbering. Pre-rename commits and external docs may still say "ADR-022" or "ADR-031".
 
-**Status:** Accepted
-**Date:** 2026-04-30
-**Last revised:** 2026-05-01 (rewritten — single Fabric module replaced by per-MC-version submodules to mirror the Bukkit-family layout)
+- **Status:** Accepted
+- **Date:** 2026-04-30
+- **Last revised:** 2026-05-01 (rewritten — single Fabric module replaced by per-MC-version submodules to mirror the Bukkit-family layout)
 
 ## Context
 

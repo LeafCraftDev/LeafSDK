@@ -1,10 +1,10 @@
 # rtp-proxy-ADR-003 — Reference `InMemoryNetworkStateBinding`
 
-**Status:** Accepted
-**Accepted:** 2026-05-14
-**Date:** 2026-05-13
-**Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md)
-**Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md)
+- **Status:** Accepted
+- **Accepted:** 2026-05-14
+- **Date:** 2026-05-13
+- **Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md)
+- **Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md)
 
 ## Context
 

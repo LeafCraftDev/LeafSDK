@@ -1,8 +1,8 @@
 # ADR-113 - Java 17 Bytecode Baseline, MC 26.x+ Official Support Boundary, and Format-Adaptive Unofficial Compatibility
 
-**Status:** Accepted
-**Date:** 2026-10-14
-**Amends:** [ADR-021](ADR-021-legacy-mc-and-java-support-scope.md) (Legacy Minecraft and Java Support Are Out of Scope)
+- **Status:** Accepted
+- **Date:** 2026-10-14
+- **Amends:** [ADR-021](ADR-021-legacy-mc-and-java-support-scope.md) (Legacy Minecraft and Java Support Are Out of Scope)
 
 ## Context
 

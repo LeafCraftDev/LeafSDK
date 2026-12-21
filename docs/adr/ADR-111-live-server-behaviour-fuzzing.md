@@ -1,9 +1,9 @@
 # ADR-111 — Live-Server Behaviour Fuzzing: Plugin-Agnostic Oracles, Reproduced Findings and Coverage Feedback
 
-**Status:** Accepted (2026-10-13). Sections 2.1-2.5 and 2.8 record the behaviour that ships. Sections 2.6 and 2.7 (coverage feedback, fast fault mode, new oracles, action vocabulary) are accepted direction: each shall have its own approved proposal (Rule D-005) before implementation.
-**Date:** 2026-10-13
-**Relevant Requirements:** REQ-RTP-S-001, REQ-RTP-S-002, REQ-RTP-S-004
-**Related ADRs:** [ADR-102](ADR-102-coverage-guided-fuzz-testing-and-parser-input-hardening.md), [ADR-103](ADR-103-multi-version-platform-adapter-deduplication.md), [ADR-094](ADR-094-quality-engineering-gates.md), [leafrtp-ADR-061](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-061-opt-in-simulation-benchmark-tier.md), [ADR-091](ADR-091-headless-player-protocol-driver-for-devstack.md), [leafrtp-ADR-006](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-006-memory-tracker-active-gc.md), [leafrtp-ADR-009](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-009-chunk-reservation-abstraction.md)
+- **Status:** Accepted (2026-10-13). Sections 2.1-2.5 and 2.8 record the behaviour that ships. Sections 2.6 and 2.7 (coverage feedback, fast fault mode, new oracles, action vocabulary) are accepted direction: each shall have its own approved proposal (Rule D-005) before implementation.
+- **Date:** 2026-10-13
+- **Relevant Requirements:** REQ-RTP-S-001, REQ-RTP-S-002, REQ-RTP-S-004
+- **Related ADRs:** [ADR-102](ADR-102-coverage-guided-fuzz-testing-and-parser-input-hardening.md), [ADR-103](ADR-103-multi-version-platform-adapter-deduplication.md), [ADR-094](ADR-094-quality-engineering-gates.md), [leafrtp-ADR-061](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-061-opt-in-simulation-benchmark-tier.md), [ADR-091](ADR-091-headless-player-protocol-driver-for-devstack.md), [leafrtp-ADR-006](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-006-memory-tracker-active-gc.md), [leafrtp-ADR-009](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-009-chunk-reservation-abstraction.md)
 
 ---
 

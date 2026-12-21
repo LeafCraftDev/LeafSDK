@@ -1,9 +1,9 @@
 # effects-api-ADR-004 — `ValueCoercer` SPI: Per-Platform Type Binding for the Adaptive Reading Order
 
-**Status:** Accepted (2026-05-07)
-**Date:** 2026-05-06
-**Amends:** [`effects-api-ADR-002`](effects-api-ADR-002-type-driven-reading-order.md) (does not supersede)
-**Refines:** [`effects-api-ADR-003`](effects-api-ADR-003-platform-split-bukkit-fabric.md) step 3 (de-Bukkit-ifying `Effect`)
+- **Status:** Accepted (2026-05-07)
+- **Date:** 2026-05-06
+- **Amends:** [`effects-api-ADR-002`](effects-api-ADR-002-type-driven-reading-order.md) (does not supersede)
+- **Refines:** [`effects-api-ADR-003`](effects-api-ADR-003-platform-split-bukkit-fabric.md) step 3 (de-Bukkit-ifying `Effect`)
 
 ---
 

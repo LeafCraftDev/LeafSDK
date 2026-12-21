@@ -1,7 +1,7 @@
 # ADR-103 — Multi-Version Platform Adapter Deduplication and Runtime Coverage Normalization
 
-**Status:** Accepted
-**Date:** 2026-10-02
+- **Status:** Accepted
+- **Date:** 2026-10-02
 
 ## Context
 

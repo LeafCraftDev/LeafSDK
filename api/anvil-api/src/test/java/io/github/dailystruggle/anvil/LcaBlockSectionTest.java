@@ -1101,4 +1101,68 @@ class LcaBlockSectionTest {
             LcaBlockSection.clearThreadLocalScratch();
         }
     }
+
+    @Test
+    @DisplayName("encodeFromPrePalettedOrdinals matches encodeFromRuntimeVoxels bit-exact across uniform, unused, sorted, unsorted, and >256-state cases")
+    void encodeFromPrePalettedOrdinalsMatchesRuntimeVoxelsBitExact() {
+        LcaBlockSection.EncodeScratch scratch = new LcaBlockSection.EncodeScratch();
+
+        // 1. Uniform via all-ordinal-0 and via single-entry palette -> null
+        int[] allZero = new int[4096];
+        assertNull(LcaBlockSection.encodeFromPrePalettedOrdinals(allZero, new int[] {7}, scratch));
+        assertNull(LcaBlockSection.encodeFromPrePalettedOrdinals(allZero, new int[] {7, 99, 123}, scratch));
+
+        // 2. Unused palette entries + unsorted frequencies + ties -> exact wire parity
+        int[] pal = new int[] {100, 200, 300, 400, 500, 600, 700, 800, 900, 1000};
+        int[] ords = new int[4096];
+        int[] voxels = new int[4096];
+        // Make ordinal 3 majority, ordinal 1 and 5 tied, ordinal 0,2,4,6,8 unused!
+        for (int i = 0; i < 4096; i++) {
+            int o;
+            if (i < 50) o = 5;
+            else if (i < 100) o = 1;
+            else if (i < 120) o = 7;
+            else if (i < 130) o = 9;
+            else o = 3;
+            ords[i] = o;
+            voxels[i] = pal[o];
+        }
+        LcaBlockSection expected = LcaBlockSection.encodeFromRuntimeVoxels(voxels, scratch);
+        LcaBlockSection actual = LcaBlockSection.encodeFromPrePalettedOrdinals(ords, pal, scratch);
+        assertNotNull(expected);
+        assertNotNull(actual);
+        assertArrayEquals(expected.paletteRuntimeIds(), actual.paletteRuntimeIds());
+        assertArrayEquals(expected.toWireSectionFrameBytes(), actual.toWireSectionFrameBytes());
+
+        // 3. Already-sorted identity-order palette (skips remap loop)
+        int[] sortedPal = new int[] {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
+        for (int i = 0; i < 4096; i++) {
+            int o = (i < 3000) ? 0 : (1 + ((i - 3000) % 11));
+            ords[i] = o;
+            voxels[i] = sortedPal[o];
+        }
+        LcaBlockSection expId = LcaBlockSection.encodeFromRuntimeVoxels(voxels, scratch);
+        LcaBlockSection actId = LcaBlockSection.encodeFromPrePalettedOrdinals(ords, sortedPal, scratch);
+        assertNotNull(expId);
+        assertNotNull(actId);
+        assertArrayEquals(expId.paletteRuntimeIds(), actId.paletteRuntimeIds());
+        assertArrayEquals(expId.toWireSectionFrameBytes(), actId.toWireSectionFrameBytes());
+
+        // 4. High cardinality (>256 unique states) exercising hash growth and >8-bit flat/roaring
+        int[] bigPal = new int[280];
+        for (int i = 0; i < bigPal.length; i++) {
+            bigPal[i] = 1000 + i * 7;
+        }
+        for (int i = 0; i < 4096; i++) {
+            int o = (i < 2500) ? 0 : (1 + ((i * 13) % 279));
+            ords[i] = o;
+            voxels[i] = bigPal[o];
+        }
+        LcaBlockSection expBig = LcaBlockSection.encodeFromRuntimeVoxels(voxels, scratch);
+        LcaBlockSection actBig = LcaBlockSection.encodeFromPrePalettedOrdinals(ords, bigPal, scratch);
+        assertNotNull(expBig);
+        assertNotNull(actBig);
+        assertArrayEquals(expBig.paletteRuntimeIds(), actBig.paletteRuntimeIds());
+        assertArrayEquals(expBig.toWireSectionFrameBytes(), actBig.toWireSectionFrameBytes());
+    }
 }

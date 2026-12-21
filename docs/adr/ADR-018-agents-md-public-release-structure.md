@@ -1,7 +1,7 @@
 # ADR-018 — `AGENTS.md` Public Release Structure: Thin Router + Canonical Sources
 
-**Status:** Accepted
-**Date:** 2026-04-20
+- **Status:** Accepted
+- **Date:** 2026-04-20
 
 ## Context
 

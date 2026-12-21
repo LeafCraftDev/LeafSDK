@@ -1,7 +1,7 @@
 # ADR-091 — Automated Headless Client for Devstack via Mineflayer
 
-**Status:** Accepted
-**Date:** 2026-09-08  
+- **Status:** Accepted
+- **Date:** 2026-09-08
 
 ## Context
 

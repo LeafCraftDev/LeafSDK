@@ -3,6 +3,7 @@ package io.github.dailystruggle.anvil.audit;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.dailystruggle.anvil.audit.BitEntropyCodec.BitReader;
 import io.github.dailystruggle.anvil.audit.BitEntropyCodec.BitWriter;
@@ -120,5 +121,57 @@ class BitEntropyCodecTest {
     Files.write(pool.metaFile(), raw);
 
     assertThrows(LcauCorruptionException.class, () -> new LcauMetaPool(tempDir));
+  }
+
+  @Test
+  void metaPoolDictionaryAndPriorReferenceEncodingPreservesExactRoundTripAndCompactsHighCardinalityNbt(
+      @TempDir Path tempDir) throws Exception {
+    LcauMetaPool pool = new LcauMetaPool(tempDir);
+    int n = 500;
+    int[] ids = new int[n];
+    byte[][] originals = new byte[n][];
+    long rawTotal = 0L;
+    for (int i = 0; i < n; i++) {
+      String snbt =
+          "{\"id\":\"minecraft:diamond_pickaxe\",\"components\":{\"minecraft:damage\":"
+              + i
+              + ",\"minecraft:custom_name\":\"{\\\"text\\\":\\\"Tool #"
+              + i
+              + "\\\"}\",\"minecraft:enchantments\":{\"levels\":{\"minecraft:efficiency\":5,\"minecraft:unbreaking\":3,\"minecraft:mending\":1}},\"minecraft:repair_cost\":"
+              + (i % 39)
+              + "}}";
+      originals[i] = snbt.getBytes(StandardCharsets.UTF_8);
+      rawTotal += originals[i].length;
+      ids[i] = pool.intern(originals[i]);
+    }
+
+    // Also test binary Mojang NBT payloads with varying integer fields.
+    byte[][] binOriginals = new byte[32][];
+    int[] binIds = new int[32];
+    for (int i = 0; i < 32; i++) {
+      java.util.LinkedHashMap<String, Object> root = new java.util.LinkedHashMap<>();
+      root.put("minecraft:damage", i * 17);
+      root.put("minecraft:repair_cost", i % 7);
+      root.put("minecraft:custom_name", "Pickaxe #" + i);
+      binOriginals[i] = io.github.dailystruggle.anvil.Nbt.writeNamedRoot("", root);
+      rawTotal += binOriginals[i].length;
+      binIds[i] = pool.intern(binOriginals[i]);
+    }
+
+    assertTrue(pool.priorPatchHits() >= 450, "Expected 1-hop prior-reference patches for recurring templates");
+    assertTrue(
+        pool.arenaBytes() < rawTotal / 6L,
+        "Compact in-RAM arena must beat raw bytes by >6x, got arena=" + pool.arenaBytes() + " raw=" + rawTotal);
+    pool.flush();
+    assertTrue(Files.size(pool.metaFile()) < rawTotal / 5L, "Disk meta.lcam must beat raw bytes by >5x");
+
+    LcauMetaPool reloaded = new LcauMetaPool(tempDir);
+    assertEquals(pool.size(), reloaded.size());
+    for (int i = 0; i < n; i++) {
+      assertArrayEquals(originals[i], reloaded.resolve(ids[i]), "Mismatch on SNBT entry " + i);
+    }
+    for (int i = 0; i < 32; i++) {
+      assertArrayEquals(binOriginals[i], reloaded.resolve(binIds[i]), "Mismatch on binary NBT entry " + i);
+    }
   }
 }

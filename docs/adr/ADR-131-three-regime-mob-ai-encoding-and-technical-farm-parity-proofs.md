@@ -1,8 +1,8 @@
 # ADR-131 - Three-Regime Mob AI Encoding Architecture and Technical-Farm TDD Parity Proof Contract
 
-**Status:** Proposed
-**Date:** 2026-11-15
-**Extends:** [ADR-094](ADR-094-quality-engineering-gates.md), [ADR-111](ADR-111-live-server-behaviour-fuzzing.md), [ADR-113](ADR-113-java-17-baseline-and-26x-support-boundary.md), [ADR-115](ADR-115-package-dag-disentanglement-and-decision-preservation-hypergraph.md), [leafanvil-ADR-002](../../resource/LeafAnvil/docs/adr/leafanvil-ADR-002-in-memory-lca-chunk-representation-and-dirty-overlay-compaction.md), [leafsleuth-ADR-002](../../resource/LeafSleuth/docs/adr/leafsleuth-ADR-002-four-pillar-bayesian-stylometric-and-behavioral-profiling.md), [leafsleuth-ADR-005](../../resource/LeafSleuth/docs/adr/leafsleuth-ADR-005-unified-causal-server-forensics-engines.md)
+- **Status:** Proposed
+- **Date:** 2026-11-15
+- **Extends:** [ADR-094](ADR-094-quality-engineering-gates.md), [ADR-111](ADR-111-live-server-behaviour-fuzzing.md), [ADR-113](ADR-113-java-17-baseline-and-26x-support-boundary.md), [ADR-115](ADR-115-package-dag-disentanglement-and-decision-preservation-hypergraph.md), [leafanvil-ADR-002](../../resource/LeafAnvil/docs/adr/leafanvil-ADR-002-in-memory-lca-chunk-representation-and-dirty-overlay-compaction.md), [leafsleuth-ADR-002](../../resource/LeafSleuth/docs/adr/leafsleuth-ADR-002-four-pillar-bayesian-stylometric-and-behavioral-profiling.md), [leafsleuth-ADR-005](../../resource/LeafSleuth/docs/adr/leafsleuth-ADR-005-unified-causal-server-forensics-engines.md)
 
 ---
 

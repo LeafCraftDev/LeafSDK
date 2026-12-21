@@ -1,9 +1,9 @@
 # rtp-proxy-ADR-021 — Seamless In-Play Velocity Transfers with Zero-Trust Hardening
 
-**Status:** Proposed
-**Date:** 2026-10-02
-**Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md), [rtp-proxy-ADR-006](rtp-proxy-ADR-006-velocity-bootstrap.md), [rtp-proxy-ADR-010](rtp-proxy-ADR-010-security-hardening.md), [rtp-proxy-ADR-014](rtp-proxy-ADR-014-backend-owned-rtp-with-network-queue.md)
-**Related:** [rtp-proxy-ADR-020](rtp-proxy-ADR-020-direct-database-cross-server-dispatch.md)
+- **Status:** Proposed
+- **Date:** 2026-10-02
+- **Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md), [rtp-proxy-ADR-006](rtp-proxy-ADR-006-velocity-bootstrap.md), [rtp-proxy-ADR-010](rtp-proxy-ADR-010-security-hardening.md), [rtp-proxy-ADR-014](rtp-proxy-ADR-014-backend-owned-rtp-with-network-queue.md)
+- **Related:** [rtp-proxy-ADR-020](rtp-proxy-ADR-020-direct-database-cross-server-dispatch.md)
 
 ---
 

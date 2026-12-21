@@ -1,7 +1,7 @@
 # rtp-neoforge-ADR-001 — NeoForge Platform Is In Scope (Per-MC-Version Submodule Layout, Mojmap-at-Runtime)
 
-**Status:** Accepted (2026-06-01; D-005 bring-up proposal approved by project lead)
-**Date:** 2026-06-01
+- **Status:** Accepted (2026-06-01; D-005 bring-up proposal approved by project lead)
+- **Date:** 2026-06-01
 
 > Subproject ADR numbering restarts at `001` per the *Self-Updating Protocol* in [`.junie/AGENTS.md`](../../../../.junie/AGENTS.md). This record is the subproject-scoped companion to the project-wide [rtp-neoforge-ADR-002](rtp-neoforge-ADR-002-neoforge-platform-in-scope.md) (NeoForge in-scope, gated). It mirrors the shape of [rtp-fabric-ADR-002](../../../fabric/docs/adr/rtp-fabric-ADR-002-platform-in-scope.md).
 

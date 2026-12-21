@@ -1,9 +1,9 @@
 # rtp-proxy-ADR-015 - Shared Network Waitlist and Dynamic Batched Dispatch
 
-**Status:** Accepted (2026-05-21; Slice 1 Slice 2 landed 2026-05-21)
-**Refines:** [rtp-proxy-ADR-014](rtp-proxy-ADR-014-backend-owned-rtp-with-network-queue.md), [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md)
-**Depends on:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md), [REQ-RTP-NET-015](../../../../plugins/LeafRTP/docs/dev/REQUIREMENTS.md)
-**Tracking:** [`docs/dev/scratch/CHECKLIST-network-waitlist.md`](../../../../docs/dev/scratch/CHECKLIST-network-waitlist.md)
+- **Status:** Accepted (2026-05-21; Slice 1 Slice 2 landed 2026-05-21)
+- **Refines:** [rtp-proxy-ADR-014](rtp-proxy-ADR-014-backend-owned-rtp-with-network-queue.md), [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md)
+- **Depends on:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md), [REQ-RTP-NET-015](../../../../plugins/LeafRTP/docs/dev/REQUIREMENTS.md)
+- **Tracking:** [`docs/dev/scratch/CHECKLIST-network-waitlist.md`](../../../../docs/dev/scratch/CHECKLIST-network-waitlist.md)
 
 ## Context
 

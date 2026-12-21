@@ -1,9 +1,9 @@
 # effects-api-ADR-005 — `effects.yml`: Group-Centric, Stage-Bound Effect Configuration
 
-**Status:** Accepted (2026-05-07; amended 2026-05-07 — directory layout, see *Amendment: Directory Layout & `MultiConfigParser` Fit*; consolidated under `definitions/effects/` per [`leafrtp-ADR-058`](../../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-058-config-folder-consolidation.md) and implemented via `EffectsGroupKeys`, `EffectsResolver`, and `EffectsGroupValidator`)
-**Date:** 2026-05-07
-**Extends:** [`effects-api-ADR-003`](effects-api-ADR-003-platform-split-bukkit-fabric.md) (does not supersede)
-**Related:** [`effects-api-ADR-002`](effects-api-ADR-002-type-driven-reading-order.md), [`effects-api-ADR-004`](effects-api-ADR-004-value-coercer-spi.md), [`leafrtp-ADR-058`](../../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-058-config-folder-consolidation.md), [`leafrtp-ADR-091`](../../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-091-built-in-test-for-configuration-and-the-action-engine.md)
+- **Status:** Accepted (2026-05-07; amended 2026-05-07 — directory layout, see *Amendment: Directory Layout & `MultiConfigParser` Fit*; consolidated under `definitions/effects/` per [`leafrtp-ADR-058`](../../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-058-config-folder-consolidation.md) and implemented via `EffectsGroupKeys`, `EffectsResolver`, and `EffectsGroupValidator`)
+- **Date:** 2026-05-07
+- **Extends:** [`effects-api-ADR-003`](effects-api-ADR-003-platform-split-bukkit-fabric.md) (does not supersede)
+- **Related:** [`effects-api-ADR-002`](effects-api-ADR-002-type-driven-reading-order.md), [`effects-api-ADR-004`](effects-api-ADR-004-value-coercer-spi.md), [`leafrtp-ADR-058`](../../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-058-config-folder-consolidation.md), [`leafrtp-ADR-091`](../../../../../resource/LeafRTP/docs/adr/leafrtp-ADR-091-built-in-test-for-configuration-and-the-action-engine.md)
 
 ## Amendment: Directory Layout & `MultiConfigParser` Fit
 

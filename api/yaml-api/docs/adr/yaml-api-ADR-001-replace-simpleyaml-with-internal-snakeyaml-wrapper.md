@@ -1,9 +1,9 @@
 # yaml-api-ADR-001 — Replace SimpleYaml with an Internal Comment-Preserving YAML Library
 
-**Status:** Accepted
-**Formerly:** ADR-025
-**Date:** 2026-05-01 (initial) / 2026-05-15 (decision reversed: in-house parser
-chosen over a SnakeYAML-backed wrapper; see *Decision History* below)
+- **Status:** Accepted
+- **Formerly:** ADR-025
+- **Date:** 2026-05-01 (initial) / 2026-05-15 (decision reversed: in-house parser
+  chosen over a SnakeYAML-backed wrapper; see *Decision History* below)
 
 > **File name note.** This ADR's filename
 > (`ADR-025-replace-simpleyaml-with-internal-snakeyaml-wrapper.md`) reflects the

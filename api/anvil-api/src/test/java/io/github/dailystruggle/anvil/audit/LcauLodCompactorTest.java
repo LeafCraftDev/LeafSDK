@@ -237,4 +237,143 @@ class LcauLodCompactorTest {
       assertTrue(engine.verify().healthy());
     }
   }
+
+  @Test
+  void containerNettingAndRollbackPreservesDistinctItemMetadata(@TempDir Path dir)
+      throws IOException {
+    int alice = 1;
+    byte[] enchantedMeta = "{\"minecraft:enchantments\":{\"levels\":{\"minecraft:efficiency\":5}}}".getBytes(StandardCharsets.UTF_8);
+    List<AuditEvent> events =
+        List.of(
+            // Alice removes 1 enchanted pickaxe and adds 1 plain pickaxe of the SAME itemStateId (777)
+            new AuditEvent(10L, WORLD, 4, 64, 4, alice, LcauArchiveFormat.ACTION_CONTAINER_REMOVE, 777, 0, 1, enchantedMeta, 0L),
+            new AuditEvent(11L, WORLD, 4, 64, 4, alice, LcauArchiveFormat.ACTION_CONTAINER_ADD, 777, 0, 1, null, 0L));
+
+    List<AuditEvent> folded = LcauLodCompactor.collapseActorSafe(events, LcauLodCompactor.TICKS_PER_HOUR);
+    assertEquals(2, folded.size(), "Enchanted and plain stacks of the same item must not cancel each other");
+    assertTrue(folded.stream().anyMatch(e -> java.util.Arrays.equals(enchantedMeta, e.metaBytes())));
+
+    try (LcauArchiveEngine engine =
+        LcauArchiveEngine.openWritable(dir.resolve("meta-rollback"), AuditConfig.defaults(), null)) {
+      engine.appendRegionEpoch(WORLD, 0, 0, events, 0L, 0L);
+      RollbackPlan plan =
+          engine.planFilteredRollback(
+              WORLD, Set.of(alice), Set.of(), 0, null, 0, 60, 0, 10, 70, 10, 0L, 100L, ConflictPolicy.PRESERVE_NEWER);
+      assertEquals(2, plan.containerDeltas().size());
+      assertTrue(
+          plan.containerDeltas().stream()
+              .anyMatch(d -> d.signedDelta() == 1 && java.util.Arrays.equals(enchantedMeta, d.metaBytes())));
+      assertTrue(
+          plan.containerDeltas().stream()
+              .anyMatch(d -> d.signedDelta() == -1 && d.metaBytes().length == 0));
+    }
+  }
+
+  @Test
+  void blockEntityNbtPreservedAndTier2ProximalEntityKillsCollapseWhileTier1StaysExact(
+      @TempDir Path dir) throws IOException {
+    int alice = 1;
+    java.util.LinkedHashMap<String, Object> chestTag = new java.util.LinkedHashMap<>();
+    chestTag.put("id", "minecraft:chest");
+    chestTag.put("x", 2);
+    chestTag.put("y", 64);
+    chestTag.put("z", 2);
+    byte[] chestNbt = io.github.dailystruggle.anvil.Nbt.writeNamedRoot("", chestTag);
+
+    java.util.LinkedHashMap<String, Object> villagerTag = new java.util.LinkedHashMap<>();
+    villagerTag.put("id", "minecraft:villager");
+    villagerTag.put("CustomName", "\"MendingBob\"");
+    byte[] villagerNbt = io.github.dailystruggle.anvil.Nbt.writeNamedRoot("", villagerTag);
+
+    List<AuditEvent> events = new java.util.ArrayList<>();
+    // Broken chest carrying binary BlockEntity NBT
+    events.add(
+        new AuditEvent(
+            10L, WORLD, 2, 64, 2, alice, LcauArchiveFormat.ACTION_BLOCK_BREAK, 12, 0, 0, chestNbt, 0L));
+    // Tier 1 named villager kill with binary entity NBT
+    events.add(
+        new AuditEvent(
+            11L, WORLD, 3, 64, 3, alice, LcauArchiveFormat.ACTION_ENTITY_KILL, 99, 0, 1, villagerNbt, 0L));
+    // Hanging place & hanging break (both exact, never collapsed)
+    events.add(
+        new AuditEvent(
+            12L, WORLD, 1, 64, 1, alice, LcauArchiveFormat.ACTION_HANGING_PLACE, 0, 88, 1, villagerNbt, 0L));
+    events.add(
+        new AuditEvent(
+            13L, WORLD, 1, 65, 1, alice, LcauArchiveFormat.ACTION_HANGING_BREAK, 88, 0, 1, "minecraft:item_frame".getBytes(StandardCharsets.UTF_8), 0L));
+    // Tier 2: 25 unnamed zombie kills inside the same 4x4x4 octant (x=4..7, y=64..67, z=4..7)
+    byte[] zombieSpec = "minecraft:zombie".getBytes(StandardCharsets.UTF_8);
+    for (int i = 0; i < 25; i++) {
+      events.add(
+          new AuditEvent(
+              20L + i,
+              WORLD,
+              4 + (i % 4),
+              64,
+              4 + ((i / 4) % 4),
+              alice,
+              LcauArchiveFormat.ACTION_ENTITY_KILL,
+              55,
+              0,
+              1,
+              zombieSpec,
+              0L));
+    }
+
+    List<AuditEvent> folded =
+        LcauLodCompactor.collapseActorSafe(events, LcauLodCompactor.TICKS_PER_HOUR);
+    // 1 chest break + 1 Tier-1 villager + 2 hanging + 1 collapsed Tier-2 zombie group (count=25) = 5 events
+    assertEquals(5, folded.size(), "Expected 25 proximal unnamed zombie kills to collapse to 1 event");
+    assertTrue(
+        folded.stream()
+            .anyMatch(
+                e ->
+                    e.action() == LcauArchiveFormat.ACTION_ENTITY_KILL
+                        && e.oldState() == 55
+                        && e.amount() == 25));
+
+    try (LcauArchiveEngine engine =
+        LcauArchiveEngine.openWritable(dir.resolve("entity-be-plan"), AuditConfig.defaults(), null)) {
+      engine.appendRegionEpoch(WORLD, 0, 0, events, 0L, 0L);
+      RollbackPlan plan =
+          engine.planFilteredRollback(
+              WORLD,
+              Set.of(alice),
+              Set.of(),
+              0,
+              null,
+              0,
+              60,
+              0,
+              10,
+              70,
+              10,
+              0L,
+              200L,
+              ConflictPolicy.PRESERVE_NEWER);
+      assertEquals(1, plan.voxelReverts().size());
+      assertTrue(java.util.Arrays.equals(chestNbt, plan.voxelReverts().get(0).restoreBlockEntityNbt()));
+      assertEquals(4, plan.entityReverts().size(), "Expected 1 Tier-1 villager + 2 hanging + 1 collapsed Tier-2 zombie group");
+      assertTrue(
+          plan.entityReverts().stream()
+              .anyMatch(er -> er.hasBinaryNbt() && java.util.Arrays.equals(villagerNbt, er.entityNbt())));
+      assertTrue(
+          plan.entityReverts().stream()
+              .anyMatch(er -> er.action() == LcauArchiveFormat.ACTION_HANGING_PLACE && er.hasBinaryNbt()));
+      assertTrue(
+          plan.entityReverts().stream()
+              .anyMatch(er -> er.action() == LcauArchiveFormat.ACTION_HANGING_BREAK && "minecraft:item_frame".equals(er.entityTypeSpec())));
+      assertTrue(
+          plan.entityReverts().stream()
+              .anyMatch(
+                  er ->
+                      !er.hasBinaryNbt()
+                          && "minecraft:zombie".equals(er.entityTypeSpec())
+                          && er.count() == 25));
+      // Verify legacy 5-arg PlannedVoxelRevert and 3-arg/4-arg RollbackPlan constructors
+      assertEquals(0, new LcauArchiveEngine.PlannedVoxelRevert(0, 0, 0, 1, 2).restoreBlockEntityNbt().length);
+      assertTrue(new RollbackPlan(List.of(), 0, 0).entityReverts().isEmpty());
+      assertTrue(new RollbackPlan(List.of(), 0, 0, List.of()).entityReverts().isEmpty());
+    }
+  }
 }

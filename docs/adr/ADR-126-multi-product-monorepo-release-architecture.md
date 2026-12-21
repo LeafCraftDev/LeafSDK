@@ -1,8 +1,8 @@
 # ADR-126 - Multi-Product Monorepo Release Architecture (`RTP`: Real-Time Process / Program for Minecraft)
 
-**Status:** Accepted
-**Date:** 2026-10-27
-**Extends:** [ADR-108](ADR-108-all-mit-licensing-pro-as-support.md), [leafrtp-ADR-087](../../resource/LeafRTP/docs/adr/leafrtp-ADR-087-release-cadence-contractual-pro-discretionary-lite.md)
+- **Status:** Accepted
+- **Date:** 2026-10-27
+- **Extends:** [ADR-108](ADR-108-all-mit-licensing-pro-as-support.md), [leafrtp-ADR-087](../../resource/LeafRTP/docs/adr/leafrtp-ADR-087-release-cadence-contractual-pro-discretionary-lite.md)
 
 ## Context
 

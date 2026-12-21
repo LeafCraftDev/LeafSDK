@@ -1,9 +1,9 @@
 # ADR-102 — Coverage-Guided Fuzz Testing and Parser Input Hardening
 
-**Status:** Accepted
-**Date:** 2026-10-02
-**Relevant Requirements:** REQ-RTP-SYS-001, REQ-RTP-S-001, REQ-RTP-S-004, REQ-RTP-S-005
-**Related ADRs:** [anvil-api-ADR-001](../../api/anvil-api/docs/adr/anvil-api-ADR-001-anvil-subsystem.md), [anvil-api-ADR-002](../../api/anvil-api/docs/adr/anvil-api-ADR-002-multi-format-region-support.md), [leafrtp-ADR-078](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-078-superseding-adr-024-sla-and-support-tier.md), [ADR-111](ADR-111-live-server-behaviour-fuzzing.md) (live-server behaviour fuzzing tier)
+- **Status:** Accepted
+- **Date:** 2026-10-02
+- **Relevant Requirements:** REQ-RTP-SYS-001, REQ-RTP-S-001, REQ-RTP-S-004, REQ-RTP-S-005
+- **Related ADRs:** [anvil-api-ADR-001](../../api/anvil-api/docs/adr/anvil-api-ADR-001-anvil-subsystem.md), [anvil-api-ADR-002](../../api/anvil-api/docs/adr/anvil-api-ADR-002-multi-format-region-support.md), [leafrtp-ADR-078](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-078-superseding-adr-024-sla-and-support-tier.md), [ADR-111](ADR-111-live-server-behaviour-fuzzing.md) (live-server behaviour fuzzing tier)
 
 ---
 

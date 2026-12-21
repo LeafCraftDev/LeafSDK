@@ -1,8 +1,8 @@
 # tags-api-ADR-001 — Block Tags and Block-State Predicates in Safety Lists
 
-**Status:** Accepted
-**Formerly:** ADR-017
-**Date:** 2026-04-19
+- **Status:** Accepted
+- **Formerly:** ADR-017
+- **Date:** 2026-04-19
 
 ## Context
 

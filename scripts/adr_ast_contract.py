@@ -107,7 +107,7 @@ _JAVA_METHOD_RE = re.compile(
     r"(?:<[^>{;\n]+>[ \t]+)?"
     r"(?:@[A-Za-z0-9_$.]+(?:\([^)\n]*\))?[ \t]+)*"
     r"([A-Za-z_][A-Za-z0-9_$.<>,?\[\]@ ]{0,120}?)[ \t]+"
-    r"([a-zA-Z_][A-Za-z0-9_]*)[ \t]*\(([^)]*)\)[ \t]*(?:throws[ \t]+[^{;]+)?[ \t\r\n]*(?:\{|;)",
+    r"([a-zA-Z_][A-Za-z0-9_]*)[ \t]*\(([^)]*)\)[ \t\r\n]*(?:throws[ \t\r\n]+[^{;]+)?[ \t\r\n]*(?:\{|;)",
     re.MULTILINE,
 )
 _JAVA_FIELD_RE = re.compile(

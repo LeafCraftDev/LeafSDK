@@ -1,10 +1,10 @@
 # rtp-proxy-ADR-010 — Security Hardening (HMAC, `schemaVersion`, Kill Switch)
 
-**Status:** Accepted
-**Accepted:** 2026-05-18
-**Date:** 2026-05-13
-**Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md)
-**Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md), [rtp-proxy-ADR-005](rtp-proxy-ADR-005-redis-binding.md), [rtp-proxy-ADR-007](rtp-proxy-ADR-007-postgres-binding.md), [rtp-proxy-ADR-009](rtp-proxy-ADR-009-generic-sql-binding.md)
+- **Status:** Accepted
+- **Accepted:** 2026-05-18
+- **Date:** 2026-05-13
+- **Refines:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md)
+- **Depends on:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-002](rtp-proxy-ADR-002-network-yml-schema.md), [rtp-proxy-ADR-005](rtp-proxy-ADR-005-redis-binding.md), [rtp-proxy-ADR-007](rtp-proxy-ADR-007-postgres-binding.md), [rtp-proxy-ADR-009](rtp-proxy-ADR-009-generic-sql-binding.md)
 
 ## Amendments
 

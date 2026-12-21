@@ -1,9 +1,9 @@
 # ADR-108 - All-MIT Licensing; Pro as Support, Not Source
 
-**Status:** Accepted (decision 2 amended 2026-10-18 by [leafrtp-ADR-087](../../resource/LeafRTP/docs/adr/leafrtp-ADR-087-release-cadence-contractual-pro-discretionary-lite.md): early-access staging removed)
-**Date:** 2026-10-05
-**Supersedes:** [leafrtp-ADR-044](../../resource/LeafRTP/docs/adr/leafrtp-ADR-044-open-core-dual-licensing.md) (Open-Core Dual Licensing)
-**Amends:** [leafrtp-ADR-078](../../resource/LeafRTP/docs/adr/leafrtp-ADR-078-superseding-adr-024-sla-and-support-tier.md) section 2 ("Commercial Indemnity & Grant")
+- **Status:** Accepted (decision 2 amended 2026-10-18 by [leafrtp-ADR-087](../../resource/LeafRTP/docs/adr/leafrtp-ADR-087-release-cadence-contractual-pro-discretionary-lite.md): early-access staging removed)
+- **Date:** 2026-10-05
+- **Supersedes:** [leafrtp-ADR-044](../../resource/LeafRTP/docs/adr/leafrtp-ADR-044-open-core-dual-licensing.md) (Open-Core Dual Licensing)
+- **Amends:** [leafrtp-ADR-078](../../resource/LeafRTP/docs/adr/leafrtp-ADR-078-superseding-adr-024-sla-and-support-tier.md) section 2 ("Commercial Indemnity & Grant")
 
 ## Context
 

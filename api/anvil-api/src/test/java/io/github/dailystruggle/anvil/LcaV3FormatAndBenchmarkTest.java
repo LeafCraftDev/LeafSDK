@@ -1134,6 +1134,123 @@ class LcaV3FormatAndBenchmarkTest {
         return bs;
     }
 
+    @Test
+    void columnarTicksZeroAllocAndResidualTailRoundTripParity() throws Exception {
+        final int chunkX = -3;
+        final int chunkZ = 7;
+        final int baseX = chunkX << 4;
+        final int baseZ = chunkZ << 4;
+
+        // Case 1: Single unique ID (common water/lava fast-path), in-chunk XZ, priority 0
+        int n1 = 32;
+        String[] ids1 = new String[n1];
+        int[] xs1 = new int[n1], ys1 = new int[n1], zs1 = new int[n1], ts1 = new int[n1], ps1 = new int[n1];
+        for (int i = 0; i < n1; i++) {
+            ids1[i] = "minecraft:water";
+            xs1[i] = baseX + (i & 15);
+            ys1[i] = -32 + i * 3;
+            zs1[i] = baseZ + ((i * 5) & 15);
+            ts1[i] = i * 2;
+            ps1[i] = 0;
+        }
+        byte[] enc1 = LcaV3Codec.encodeColumnarTicksArrays(n1, ids1, xs1, ys1, zs1, ts1, ps1, chunkX, chunkZ);
+        Nbt.NbtList dec1 = LcaV3Codec.decodeColumnarTicksToList(enc1, 0, enc1.length, chunkX, chunkZ);
+        assertEquals(n1, dec1.items.size());
+        for (int i = 0; i < n1; i++) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = (Map<String, Object>) dec1.items.get(i);
+            assertEquals("minecraft:water", m.get("i"));
+            assertEquals(xs1[i], m.get("x"));
+            assertEquals(ys1[i], m.get("y"));
+            assertEquals(zs1[i], m.get("z"));
+            assertEquals(ts1[i], m.get("t"));
+            assertEquals(0, m.get("p"));
+        }
+
+        // Case 2: >16 unique IDs (overflow HashMap path), out-of-chunk XZ, non-zero priority, custom namespace + non-ASCII
+        int n2 = 25;
+        String[] ids2 = new String[n2];
+        int[] xs2 = new int[n2], ys2 = new int[n2], zs2 = new int[n2], ts2 = new int[n2], ps2 = new int[n2];
+        for (int i = 0; i < n2; i++) {
+            ids2[i] = (i == 20) ? "custom:b\u00e9rry_bush" : ("minecraft:block_" + i);
+            xs2[i] = baseX + (i == 5 ? 25 : (i & 15));
+            ys2[i] = 64 - i * 4;
+            zs2[i] = baseZ + (i == 7 ? -9 : (i & 15));
+            ts2[i] = -10 + i * 7;
+            ps2[i] = (i % 3) - 1;
+        }
+        byte[] enc2 = LcaV3Codec.encodeColumnarTicksArrays(n2, ids2, xs2, ys2, zs2, ts2, ps2, chunkX, chunkZ);
+        Nbt.NbtList dec2 = LcaV3Codec.decodeColumnarTicksToList(enc2, 0, enc2.length, chunkX, chunkZ);
+        assertEquals(n2, dec2.items.size());
+        for (int i = 0; i < n2; i++) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = (Map<String, Object>) dec2.items.get(i);
+            assertEquals(ids2[i], m.get("i"));
+            assertEquals(xs2[i], m.get("x"));
+            assertEquals(ys2[i], m.get("y"));
+            assertEquals(zs2[i], m.get("z"));
+            assertEquals(ts2[i], m.get("t"));
+            assertEquals(ps2[i], m.get("p"));
+        }
+
+        // Case 3: Compact residual tail with heightmaps + block ticks + fluid ticks + sparse post-processing
+        long[] hm1 = new long[37];
+        long[] hm2 = new long[37];
+        for (int i = 0; i < 37; i++) {
+            hm1[i] = 0x1020304050607080L ^ (i * 0x9E3779B97F4A7C15L);
+            hm2[i] = hm1[i] ^ 0xFFL;
+        }
+        short[][] sparsePp = new short[24][];
+        sparsePp[4] = new short[] {12, 345, 4095};
+        byte[] tail = LcaRegionWriter.encodeCompactResidualTailV3(
+                chunkX, chunkZ,
+                true, true, true, 1,
+                -1, 0, 0,
+                new String[] {"MOTION_BLOCKING_NO_LEAVES", "WORLD_SURFACE", "CUSTOM_HM_TEST"},
+                new long[][] {hm1, hm2, hm1},
+                ids2, xs2, ys2, zs2, ts2, ps2,
+                ids1, xs1, ys1, zs1, ts1, ps1,
+                sparsePp,
+                null,
+                null
+        );
+        assertTrue(tail.length > 0);
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("lca-p2e-tail-test");
+        try {
+            try (LcaRegionFileStorage storage = new LcaRegionFileStorage(dir)) {
+                String[][] blockPal = new String[24][];
+                String[][] biomePal = new String[24][];
+                for (int s = 0; s < 24; s++) {
+                    blockPal[s] = new String[] {"minecraft:air"};
+                    biomePal[s] = new String[] {"minecraft:plains"};
+                }
+                storage.writeFreshChunkDirect(
+                        chunkX, chunkZ, 4671, 0L, 0L, "minecraft:full",
+                        blockPal, new LcaBlockSection[24], new byte[24][], new int[24],
+                        null, null, null, new long[24][], biomePal, new long[24][],
+                        new byte[24][], new byte[24][], tail);
+                storage.flush();
+                LcaRegionReader.RawChunkFrameWithDirectMeta paired =
+                        storage.readRawChunkFrameWithDirectMeta(chunkX, chunkZ, s -> 0);
+                assertNotNull(paired);
+                LcaDecodedChunkMeta meta = paired.directMeta();
+                assertNotNull(meta);
+                assertTrue(meta.hasResidualNbt());
+                @SuppressWarnings("unchecked")
+                Map<String, Object> parsedResidual =
+                        (Map<String, Object>) Nbt.readNamedRoot(meta.residualNbtBytes()).value;
+                Nbt.NbtList btOut = (Nbt.NbtList) parsedResidual.get("block_ticks");
+                Nbt.NbtList ftOut = (Nbt.NbtList) parsedResidual.get("fluid_ticks");
+                assertEquals(n2, btOut.items.size());
+                assertEquals(n1, ftOut.items.size());
+            }
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+            }
+        }
+    }
+
     private static long mix64(long z) {
         z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
         z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;

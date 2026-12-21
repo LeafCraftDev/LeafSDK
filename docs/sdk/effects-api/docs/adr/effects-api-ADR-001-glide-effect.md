@@ -2,9 +2,9 @@
 
 *(Renumbered from project-wide ADR-029 on 2026-05-05 when subproject ADRs were given per-directory numbering. Prior commits and historical references may still say "ADR-029".)*
 
-**Status:** Accepted
-**Date:** 2026-05-05
-**Implemented:** 2026-05-05 — `effects-api/src/main/java/io/github/dailystruggle/effectsapi/LocalEffects/GlideEffect.java` + `enums/GlideTypeNames.java` + `BukkitListeners/GlideSafetyListener.java` + `events/{PlayerGlideEvent,PlayerLandEvent}.java`; registered in `EffectFactory` and wired through `EffectsAPI.init/disable`.
+- **Status:** Accepted
+- **Date:** 2026-05-05
+- **Implemented:** 2026-05-05 — `effects-api/src/main/java/io/github/dailystruggle/effectsapi/LocalEffects/GlideEffect.java` + `enums/GlideTypeNames.java` + `BukkitListeners/GlideSafetyListener.java` + `events/{PlayerGlideEvent,PlayerLandEvent}.java`; registered in `EffectFactory` and wired through `EffectsAPI.init/disable`.
 
 ## Context
 

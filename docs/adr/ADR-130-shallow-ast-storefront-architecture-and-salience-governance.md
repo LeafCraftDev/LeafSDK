@@ -1,8 +1,8 @@
 # ADR-130 - Shallow-AST Storefront Architecture, Heading-Vector Scoping, and Document Salience Governance
 
-**Status:** Accepted
-**Date:** 2026-10-28
-**Extends:** [ADR-108](ADR-108-all-mit-licensing-pro-as-support.md), [ADR-115](ADR-115-package-dag-disentanglement-and-decision-preservation-hypergraph.md), [ADR-126](ADR-126-multi-product-monorepo-release-architecture.md), [corpus-atlas-ADR-001](../../corpus-atlas/docs/adr/corpus-atlas-ADR-001-scope-preserving-ast-synthesis-and-zero-open-cards.md), [corpus-atlas-ADR-002](../../corpus-atlas/docs/adr/corpus-atlas-ADR-002-method-scoped-ast-macro-comprehension-and-shorthand-ir.md)
+- **Status:** Accepted
+- **Date:** 2026-10-28
+- **Extends:** [ADR-108](ADR-108-all-mit-licensing-pro-as-support.md), [ADR-115](ADR-115-package-dag-disentanglement-and-decision-preservation-hypergraph.md), [ADR-126](ADR-126-multi-product-monorepo-release-architecture.md), [corpus-atlas-ADR-001](../../corpus-atlas/docs/adr/corpus-atlas-ADR-001-scope-preserving-ast-synthesis-and-zero-open-cards.md), [corpus-atlas-ADR-002](../../corpus-atlas/docs/adr/corpus-atlas-ADR-002-method-scoped-ast-macro-comprehension-and-shorthand-ir.md)
 
 ## Context
 

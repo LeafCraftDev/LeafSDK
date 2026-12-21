@@ -1,7 +1,7 @@
 # ADR-000 - Development Workflow
 
-**Status:** Accepted
-**Date:** 2026-07-19
+- **Status:** Accepted
+- **Date:** 2026-07-19
 
 > Numbering note: this record was authored after ADR-073 but is numbered `000` because it is foundational - it documents the workflow under which every other record in this repository is produced. It changes no prior decision.
 

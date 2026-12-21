@@ -1,8 +1,8 @@
 # yaml-api-ADR-003 — Config-Comment Format: Summary Line as Menu Hover Text
 
-**Status:** Accepted (amended 2026-08-14)
-**Formerly:** ADR-064
-**Date:** 2026-06-11
+- **Status:** Accepted (amended 2026-08-14)
+- **Formerly:** ADR-064
+- **Date:** 2026-06-11
 
 ## Context
 

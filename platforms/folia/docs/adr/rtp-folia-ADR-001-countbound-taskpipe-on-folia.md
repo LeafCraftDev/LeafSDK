@@ -1,8 +1,8 @@
 # rtp-folia-ADR-001 — CountBoundTaskPipe Instead of TimeBoundTaskPipe on Folia Regional Threads
 
-**Status:** Accepted
-**Formerly:** ADR-004
-**Date:** 2026-04-15
+- **Status:** Accepted
+- **Formerly:** ADR-004
+- **Date:** 2026-04-15
 
 ## Context
 

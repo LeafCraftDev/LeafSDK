@@ -1,7 +1,7 @@
 # commands-api-ADR-002 - Message-delivery seam via a `MessageSink` SPI
 
-**Status:** Accepted
-**Date:** 2026-06-21
+- **Status:** Accepted
+- **Date:** 2026-06-21
 
 ## Context
 

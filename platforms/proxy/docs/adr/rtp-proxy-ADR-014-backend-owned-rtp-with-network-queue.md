@@ -1,9 +1,9 @@
 # rtp-proxy-ADR-014 - Backend-Owned `/rtp` with Network Wait-Queue (L6)
 
-**Status:** Accepted (2026-05-21)
-**Refines:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-005](rtp-proxy-ADR-005-redis-binding.md), [rtp-proxy-ADR-011](rtp-proxy-ADR-011-sql-network-state-binding.md)
-**Supersedes (in part):** [rtp-proxy-ADR-006](rtp-proxy-ADR-006-velocity-bootstrap.md) section Command Hosting - the Velocity adapter no longer registers a Brigadier `/rtp`; the proxy's role is reduced to dispatch and reservation lifecycle.
-**Depends on:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md), [`MULTI_SERVER_PLAN.md`](../../../../plugins/LeafRTP/docs/dev/MULTI_SERVER_PLAN.md) L6 row.
+- **Status:** Accepted (2026-05-21)
+- **Refines:** [rtp-proxy-ADR-001](rtp-proxy-ADR-001-spi-shape.md), [rtp-proxy-ADR-005](rtp-proxy-ADR-005-redis-binding.md), [rtp-proxy-ADR-011](rtp-proxy-ADR-011-sql-network-state-binding.md)
+  **Supersedes (in part):** [rtp-proxy-ADR-006](rtp-proxy-ADR-006-velocity-bootstrap.md) section Command Hosting - the Velocity adapter no longer registers a Brigadier `/rtp`; the proxy's role is reduced to dispatch and reservation lifecycle.
+- **Depends on:** [leafrtp-ADR-022](../../../../plugins/LeafRTP/docs/adr/leafrtp-ADR-022-network-mode-multi-server-multi-proxy.md), [`MULTI_SERVER_PLAN.md`](../../../../plugins/LeafRTP/docs/dev/MULTI_SERVER_PLAN.md) L6 row.
 
 ## Context
 

@@ -1,8 +1,8 @@
 # ADR-094 — Quality-Engineering Gates: Tiered Logic Tests, Local Static Analysis, and Changed-Line Coverage
 
-**Status:** Accepted
-**Date:** 2026-09-11
-**Amended:** 2026-09-12 (Definition-of-done audit; checklist retirement criteria)
+- **Status:** Accepted
+- **Date:** 2026-09-11
+- **Amended:** 2026-09-12 (Definition-of-done audit; checklist retirement criteria)
 
 ## Context
 

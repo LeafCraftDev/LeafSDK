@@ -1,7 +1,7 @@
 # ADR-010 — Versioned Platform Adapter Submodules
 
-**Status:** Accepted  
-**Date:** 2026-04-15
+- **Status:** Accepted
+- **Date:** 2026-04-15
 
 ---
 

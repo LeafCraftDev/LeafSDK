@@ -1,7 +1,7 @@
 # ADR-115 — Package DAG Disentanglement and Finite Decision-Preservation Hypergraph
 
-**Status:** Accepted
-**Date:** 2026-10-14
+- **Status:** Accepted
+- **Date:** 2026-10-14
 
 ---
 

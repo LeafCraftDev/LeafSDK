@@ -1,8 +1,8 @@
 # maps-api-ADR-003 — `maps-api` Module for Runtime Cartography Chart Generation
 
-**Status:** Accepted (amended 2026-06-04 - REQ-RTP-MAP-004 Lite posture reversed; see *Amendments*)
-**Formerly:** ADR-046
-**Date:** 2026-05-15
+- **Status:** Accepted (amended 2026-06-04 - REQ-RTP-MAP-004 Lite posture reversed; see *Amendments*)
+- **Formerly:** ADR-046
+- **Date:** 2026-05-15
 
 ## Context
 

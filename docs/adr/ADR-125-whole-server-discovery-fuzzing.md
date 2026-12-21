@@ -1,9 +1,9 @@
 # ADR-125 - Whole-Server Discovery Fuzzing: Protocol Discovery, Agentless Observation, Attribution After Detection
 
-**Status:** Accepted. Amends [ADR-111](ADR-111-live-server-behaviour-fuzzing.md) section 2.2 (*Plugin-agnostic* inputs, *Isolation*, *Same-run control* and *Stdlib Python*), and refines section 2.3 (*Attribution*) and section 2.7 (*Action vocabulary*), for a new whole-server mode only. Also amends [stress-test-ADR-001](../../helpers/StressTestRTP/docs/adr/stress-test-ADR-001-platform-neutral-stress-harness.md) decision 6 for server mode only (section 2.6). ADR-122 is itself Proposed: the carve-out takes effect only if both are accepted, and if ADR-122 is rejected the profile fields of section 2.6 are defined by this ADR alone. ADR-111 target mode is unchanged.
-**Date:** 2026-10-23
-**Relevant Requirements:** REQ-RTP-S-002, REQ-RTP-S-004
-**Related ADRs:** [ADR-111](ADR-111-live-server-behaviour-fuzzing.md), [stress-test-ADR-001](../../helpers/StressTestRTP/docs/adr/stress-test-ADR-001-platform-neutral-stress-harness.md), [ADR-091](ADR-091-headless-player-protocol-driver-for-devstack.md), [leafrtp-ADR-061](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-061-opt-in-simulation-benchmark-tier.md), [ADR-094](ADR-094-quality-engineering-gates.md)
+- **Status:** Accepted. Amends [ADR-111](ADR-111-live-server-behaviour-fuzzing.md) section 2.2 (*Plugin-agnostic* inputs, *Isolation*, *Same-run control* and *Stdlib Python*), and refines section 2.3 (*Attribution*) and section 2.7 (*Action vocabulary*), for a new whole-server mode only. Also amends [stress-test-ADR-001](../../helpers/StressTestRTP/docs/adr/stress-test-ADR-001-platform-neutral-stress-harness.md) decision 6 for server mode only (section 2.6). ADR-122 is itself Proposed: the carve-out takes effect only if both are accepted, and if ADR-122 is rejected the profile fields of section 2.6 are defined by this ADR alone. ADR-111 target mode is unchanged.
+- **Date:** 2026-10-23
+- **Relevant Requirements:** REQ-RTP-S-002, REQ-RTP-S-004
+- **Related ADRs:** [ADR-111](ADR-111-live-server-behaviour-fuzzing.md), [stress-test-ADR-001](../../helpers/StressTestRTP/docs/adr/stress-test-ADR-001-platform-neutral-stress-harness.md), [ADR-091](ADR-091-headless-player-protocol-driver-for-devstack.md), [leafrtp-ADR-061](../../plugins/LeafRTP/docs/adr/leafrtp-ADR-061-opt-in-simulation-benchmark-tier.md), [ADR-094](ADR-094-quality-engineering-gates.md)
 
 ---
 

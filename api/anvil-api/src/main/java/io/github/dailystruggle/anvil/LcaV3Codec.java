@@ -128,6 +128,10 @@ final class LcaV3Codec {
         final byte[] lightStagingAlt = new byte[4096];
         final long[] b1OctVoxMasks = new long[64];
         final byte[] b1NzNibbles = new byte[SECTION_VOXELS];
+        byte[] tickStaging = new byte[512];
+        int[] tickIdOrds = new int[256];
+        final String[] tickUniqueIds = new String[16];
+        byte[] tailStaging = new byte[512];
         int[] domainA;
         int[] domainB;
         byte[] claimed;
@@ -1011,6 +1015,66 @@ final class LcaV3Codec {
         return encodeColumnarTicksArrays(count, ids, xs, ys, zs, ts, ps, chunkX, chunkZ);
     }
 
+    static int putZigZagVarLong(byte[] buf, int pos, long signedVal) {
+        long u = (signedVal << 1) ^ (signedVal >> 63);
+        while ((u & ~0x7FL) != 0L) {
+            buf[pos++] = (byte) ((u & 0x7FL) | 0x80L);
+            u >>>= 7;
+        }
+        buf[pos++] = (byte) u;
+        return pos;
+    }
+
+    static int putVarInt(byte[] buf, int pos, int val) {
+        int v = val;
+        while ((v & ~0x7F) != 0) {
+            buf[pos++] = (byte) ((v & 0x7F) | 0x80);
+            v >>>= 7;
+        }
+        buf[pos++] = (byte) v;
+        return pos;
+    }
+
+    static byte[] ensureCapacity(byte[] buf, int required) {
+        if (buf.length >= required) {
+            return buf;
+        }
+        int next = buf.length << 1;
+        while (next < required) {
+            next <<= 1;
+        }
+        return Arrays.copyOf(buf, next);
+    }
+
+    private static int putPrefixedIdUtf8(byte[][] bufRef, int pos, String id) {
+        boolean mcPrefix = id.startsWith("minecraft:");
+        int start = mcPrefix ? 10 : 0;
+        int len = id.length();
+        boolean ascii = true;
+        for (int i = start; i < len; i++) {
+            if (id.charAt(i) >= 0x80) {
+                ascii = false;
+                break;
+            }
+        }
+        if (ascii) {
+            int utfLen = len - start;
+            byte[] buf = ensureCapacity(bufRef[0], pos + 5 + utfLen);
+            bufRef[0] = buf;
+            pos = putVarInt(buf, pos, (utfLen << 1) | (mcPrefix ? 1 : 0));
+            for (int i = start; i < len; i++) {
+                buf[pos++] = (byte) id.charAt(i);
+            }
+            return pos;
+        }
+        byte[] utf = (mcPrefix ? id.substring(10) : id).getBytes(StandardCharsets.UTF_8);
+        byte[] buf = ensureCapacity(bufRef[0], pos + 5 + utf.length);
+        bufRef[0] = buf;
+        pos = putVarInt(buf, pos, (utf.length << 1) | (mcPrefix ? 1 : 0));
+        System.arraycopy(utf, 0, buf, pos, utf.length);
+        return pos + utf.length;
+    }
+
     static byte[] encodeColumnarTicksArrays(
             int count, String[] ids, int[] xs, int[] ys, int[] zs, int[] ts, int[] ps, int chunkX, int chunkZ
     ) {
@@ -1018,10 +1082,9 @@ final class LcaV3Codec {
         int baseZ = chunkZ << 4;
         boolean allInChunkXZ = true;
         boolean allPriorityZero = true;
-        Map<String, Integer> idMap = new LinkedHashMap<>();
-        List<String> uniqueIds = new ArrayList<>();
-        int[] idOrds = new int[count];
-
+        V3Scratch scratch = v3Scratch();
+        String firstId = ids[0];
+        boolean singleUniqueId = true;
         for (int k = 0; k < count; k++) {
             int lx = xs[k] - baseX;
             int lz = zs[k] - baseZ;
@@ -1031,57 +1094,129 @@ final class LcaV3Codec {
             if (ps[k] != 0) {
                 allPriorityZero = false;
             }
-            Integer ord = idMap.get(ids[k]);
-            if (ord == null) {
-                ord = uniqueIds.size();
-                idMap.put(ids[k], ord);
-                uniqueIds.add(ids[k]);
+            if (singleUniqueId && !firstId.equals(ids[k])) {
+                singleUniqueId = false;
             }
-            idOrds[k] = ord;
         }
 
-        ByteArrayOutputStream out = new ByteArrayOutputStream(32 + count * 4);
-        writeVarInt(out, count);
-        int tickFlags = (allInChunkXZ ? 1 : 0) | (allPriorityZero ? 2 : 0);
-        out.write(tickFlags);
-        writeVarInt(out, uniqueIds.size());
-        for (String id : uniqueIds) {
-            boolean mcPrefix = id.startsWith("minecraft:");
-            byte[] utf = (mcPrefix ? id.substring(10) : id).getBytes(StandardCharsets.UTF_8);
-            writeVarInt(out, (utf.length << 1) | (mcPrefix ? 1 : 0));
-            out.write(utf, 0, utf.length);
-        }
-        if (uniqueIds.size() > 1) {
+        int uniqueCount;
+        String[] smallUnique = scratch.tickUniqueIds;
+        List<String> overflowUnique = null;
+        int[] idOrds = null;
+        if (singleUniqueId) {
+            uniqueCount = 1;
+        } else {
+            idOrds = scratch.tickIdOrds;
+            if (idOrds.length < count) {
+                int cap = Math.max(256, idOrds.length << 1);
+                while (cap < count) {
+                    cap <<= 1;
+                }
+                idOrds = new int[cap];
+                if (cap <= 4096) {
+                    scratch.tickIdOrds = idOrds;
+                }
+            }
+            uniqueCount = 0;
+            Map<String, Integer> overflowMap = null;
             for (int k = 0; k < count; k++) {
-                writeVarInt(out, idOrds[k]);
+                String id = ids[k];
+                int found = -1;
+                if (overflowMap == null) {
+                    for (int u = 0; u < uniqueCount; u++) {
+                        if (smallUnique[u].equals(id)) {
+                            found = u;
+                            break;
+                        }
+                    }
+                    if (found < 0) {
+                        if (uniqueCount < smallUnique.length) {
+                            found = uniqueCount;
+                            smallUnique[uniqueCount++] = id;
+                        } else {
+                            overflowMap = new LinkedHashMap<>(32);
+                            overflowUnique = new ArrayList<>(32);
+                            for (int u = 0; u < uniqueCount; u++) {
+                                overflowMap.put(smallUnique[u], u);
+                                overflowUnique.add(smallUnique[u]);
+                            }
+                            found = uniqueCount++;
+                            overflowMap.put(id, found);
+                            overflowUnique.add(id);
+                        }
+                    }
+                } else {
+                    Integer ord = overflowMap.get(id);
+                    if (ord == null) {
+                        found = uniqueCount++;
+                        overflowMap.put(id, found);
+                        overflowUnique.add(id);
+                    } else {
+                        found = ord;
+                    }
+                }
+                idOrds[k] = found;
+            }
+        }
+
+        byte[][] bufRef = new byte[][] {ensureCapacity(scratch.tickStaging, 32 + count * 6)};
+        int pos = 0;
+        pos = putVarInt(bufRef[0], pos, count);
+        int tickFlags = (allInChunkXZ ? 1 : 0) | (allPriorityZero ? 2 : 0);
+        bufRef[0][pos++] = (byte) tickFlags;
+        pos = putVarInt(bufRef[0], pos, uniqueCount);
+        if (singleUniqueId) {
+            pos = putPrefixedIdUtf8(bufRef, pos, firstId);
+        } else if (overflowUnique == null) {
+            for (int u = 0; u < uniqueCount; u++) {
+                pos = putPrefixedIdUtf8(bufRef, pos, smallUnique[u]);
+                smallUnique[u] = null;
+            }
+        } else {
+            for (int u = 0; u < smallUnique.length; u++) {
+                smallUnique[u] = null;
+            }
+            for (int u = 0; u < uniqueCount; u++) {
+                pos = putPrefixedIdUtf8(bufRef, pos, overflowUnique.get(u));
+            }
+        }
+        // Worst-case bytes per tick: 5 (ord) + 20 (x,z) + 10 (y) + 10 (t) + 10 (p) = 55; usually ~5.
+        int perTickUpper = (uniqueCount > 1 ? 5 : 0) + (allInChunkXZ ? 1 : 20) + 20 + (allPriorityZero ? 0 : 10);
+        byte[] buf = ensureCapacity(bufRef[0], pos + count * perTickUpper);
+        if (uniqueCount > 1) {
+            for (int k = 0; k < count; k++) {
+                pos = putVarInt(buf, pos, idOrds[k]);
             }
         }
         if (allInChunkXZ) {
             for (int k = 0; k < count; k++) {
-                out.write(((xs[k] - baseX) << 4) | (zs[k] - baseZ));
+                buf[pos++] = (byte) (((xs[k] - baseX) << 4) | (zs[k] - baseZ));
             }
         } else {
             for (int k = 0; k < count; k++) {
-                writeZigZagVarLong(out, (long) xs[k] - baseX);
-                writeZigZagVarLong(out, (long) zs[k] - baseZ);
+                pos = putZigZagVarLong(buf, pos, (long) xs[k] - baseX);
+                pos = putZigZagVarLong(buf, pos, (long) zs[k] - baseZ);
             }
         }
         long prevY = 0L;
         for (int k = 0; k < count; k++) {
-            writeZigZagVarLong(out, ys[k] - prevY);
+            pos = putZigZagVarLong(buf, pos, ys[k] - prevY);
             prevY = ys[k];
         }
         long prevT = 0L;
         for (int k = 0; k < count; k++) {
-            writeZigZagVarLong(out, ts[k] - prevT);
+            pos = putZigZagVarLong(buf, pos, ts[k] - prevT);
             prevT = ts[k];
         }
         if (!allPriorityZero) {
             for (int k = 0; k < count; k++) {
-                writeZigZagVarLong(out, ps[k]);
+                pos = putZigZagVarLong(buf, pos, ps[k]);
             }
         }
-        return out.toByteArray();
+        if (buf.length <= 16_384) {
+            scratch.tickStaging = buf;
+        }
+        return Arrays.copyOf(buf, pos);
     }
 
     private static final class ColumnarTickColumns {

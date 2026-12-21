@@ -1,7 +1,7 @@
 # commands-api-ADR-003 - Registration seam via a `CommandRegistrar` (Bukkit), neutral command roots
 
-**Status:** Accepted
-**Date:** 2026-06-21
+- **Status:** Accepted
+- **Date:** 2026-06-21
 
 ## Context
 

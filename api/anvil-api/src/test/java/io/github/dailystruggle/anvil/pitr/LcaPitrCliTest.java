@@ -203,4 +203,262 @@ class LcaPitrCliTest {
     assertNotNull(view);
     assertEquals("minecraft:oak_stairs", view.blockIdAt(3, 1, 2));
   }
+
+  @Test
+  void checkoutMergesBlockEntitiesBiomesPlayerDatAndFiltersBoxScope(@TempDir Path tmp)
+      throws IOException {
+    Path archiveDir = tmp.resolve("pitr-full");
+    Path checkoutWorld = tmp.resolve("checkout-world");
+    Path checkoutBox = tmp.resolve("checkout-box");
+
+    int[][] chunk0 = new int[24][4096];
+    Arrays.fill(chunk0[4], 1); // stone
+    chunk0[4][0] = 12; // chest
+    int[][] chunk1 = new int[24][4096];
+    Arrays.fill(chunk1[4], 15); // diamond_ore (outside box 0..15)
+
+    java.util.LinkedHashMap<String, Object> chestTag = new java.util.LinkedHashMap<>();
+    chestTag.put("id", "minecraft:chest");
+    chestTag.put("x", 0);
+    chestTag.put("y", 0);
+    chestTag.put("z", 0);
+    byte[] chestNbt = io.github.dailystruggle.anvil.Nbt.writeNamedRoot("", chestTag);
+
+    java.util.List<LcaPitrCli.SectionBiomes> biomes = new java.util.ArrayList<>(24);
+    for (int s = 0; s < 24; s++) {
+      biomes.add(new LcaPitrCli.SectionBiomes(java.util.List.of("minecraft:cherry_grove"), null));
+    }
+    byte[] biomeBlob = LcaPitrCli.encodeBiomesMetadata(biomes);
+    byte[] playerDat = "PLAYER_DAT_PAYLOAD".getBytes(StandardCharsets.UTF_8);
+    byte[] advJson = "{\"minecraft:story/root\":{\"done\":true}}".getBytes(StandardCharsets.UTF_8);
+    byte[] statsJson = "{\"stats\":{\"minecraft:custom\":{\"minecraft:jump\":42}}}".getBytes(StandardCharsets.UTF_8);
+    byte[] levelDat = "LEVEL_DAT_BYTES".getBytes(StandardCharsets.UTF_8);
+    byte[] raidsDat = "RAIDS_DAT_BYTES".getBytes(StandardCharsets.UTF_8);
+
+    java.util.LinkedHashMap<String, Object> entityChunkTag = new java.util.LinkedHashMap<>();
+    entityChunkTag.put("DataVersion", 4189);
+    entityChunkTag.put("Position", new int[] {0, 0});
+    byte[] entityChunkNbt = io.github.dailystruggle.anvil.Nbt.writeNamedRoot("", entityChunkTag);
+
+    java.util.LinkedHashMap<String, Object> poiChunkTag = new java.util.LinkedHashMap<>();
+    poiChunkTag.put("DataVersion", 4189);
+    byte[] poiChunkNbt = io.github.dailystruggle.anvil.Nbt.writeNamedRoot("", poiChunkTag);
+
+    try (LcpArchiveEngine engine = LcpArchiveEngine.openWritable(archiveDir, PitrConfig.defaults())) {
+      engine
+          .beginEpoch(1_700_000_000_000L, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, chunk0)
+          .putChunkVoxels("minecraft:overworld", 1, 0, chunk1)
+          .putLayerNbt(
+              LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK,
+              "minecraft:overworld",
+              0,
+              0,
+              0,
+              Map.of("0,0,0", chestNbt, LcaPitrCli.BIOMES_METADATA_KEY, biomeBlob))
+          .putLayerNbt(
+              LcpArchiveFormat.LAYER_ENTITY_POI,
+              "minecraft:overworld",
+              0,
+              0,
+              0,
+              Map.of("entities", entityChunkNbt, "poi", poiChunkNbt))
+          .putLayerNbt(
+              LcpArchiveFormat.LAYER_PLAYERDATA,
+              "global",
+              0,
+              0,
+              1,
+              Map.of(
+                  "11111111-2222-3333-4444-555555555555.dat", playerDat,
+                  "advancements/11111111-2222-3333-4444-555555555555.json", advJson,
+                  "stats/11111111-2222-3333-4444-555555555555.json", statsJson))
+          .putLayerNbt(
+              LcpArchiveFormat.LAYER_PLAYERDATA,
+              LcaPitrCli.WORLD_META_WORLD_ID,
+              0,
+              0,
+              0,
+              Map.of("level.dat", levelDat, "data/raids.dat", raidsDat))
+          .commit();
+    }
+
+    ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+    int rc =
+        LcaPitrCli.run(
+            new String[] {
+              "--checkout",
+              "--archive",
+              archiveDir.toString(),
+              "--epoch",
+              "1",
+              "--out",
+              checkoutWorld.toString()
+            },
+            new PrintStream(outBuf, true, StandardCharsets.UTF_8),
+            new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+    assertEquals(0, rc, errBuf.toString(StandardCharsets.UTF_8));
+
+    Path lcaFile = checkoutWorld.resolve("minecraft_overworld").resolve("region").resolve("r.0.0.lca");
+    byte[] lcaBytes = Files.readAllBytes(lcaFile);
+    AnvilChunkView view0 = LcaRegionReader.readChunkView(lcaBytes, 0, 0);
+    assertNotNull(view0);
+    assertEquals("minecraft:cherry_grove", view0.getBiomeAt(0, 0, 0));
+    byte[] rawChunkNbt = LcaRegionReader.INSTANCE.readChunkNbtBytes(lcaBytes, 0, 0);
+    java.util.LinkedHashMap<String, Object> root =
+        io.github.dailystruggle.anvil.Nbt.readRootCompound(rawChunkNbt);
+    assertTrue(root.containsKey("block_entities"), "Expected merged block_entities inside exported .lca");
+    assertTrue(root.containsKey("Heightmaps"), "Expected computed Heightmaps inside exported .lca");
+    Path entLca = checkoutWorld.resolve("minecraft_overworld").resolve("entities").resolve("r.0.0.lca");
+    Path poiLca = checkoutWorld.resolve("minecraft_overworld").resolve("poi").resolve("r.0.0.lca");
+    assertTrue(Files.isRegularFile(entLca), "Expected playable entities/r.0.0.lca");
+    assertTrue(Files.isRegularFile(poiLca), "Expected playable poi/r.0.0.lca");
+    assertTrue(LcaRegionReader.INSTANCE.isChunkGenerated(Files.readAllBytes(entLca), 0, 0));
+    assertTrue(LcaRegionReader.INSTANCE.isChunkGenerated(Files.readAllBytes(poiLca), 0, 0));
+
+    Path exportedPlayerDat =
+        checkoutWorld.resolve("playerdata").resolve("11111111-2222-3333-4444-555555555555.dat");
+    assertTrue(Files.isRegularFile(exportedPlayerDat));
+    assertArrayEquals(playerDat, Files.readAllBytes(exportedPlayerDat));
+    assertArrayEquals(
+        advJson,
+        Files.readAllBytes(
+            checkoutWorld.resolve("advancements").resolve("11111111-2222-3333-4444-555555555555.json")));
+    assertArrayEquals(
+        statsJson,
+        Files.readAllBytes(
+            checkoutWorld.resolve("stats").resolve("11111111-2222-3333-4444-555555555555.json")));
+    assertArrayEquals(levelDat, Files.readAllBytes(checkoutWorld.resolve("level.dat")));
+    assertArrayEquals(raidsDat, Files.readAllBytes(checkoutWorld.resolve("data").resolve("raids.dat")));
+
+    // --box 0,0,0,15,15,15 must export chunk (0,0) and exclude chunk (1,0)
+    outBuf.reset();
+    errBuf.reset();
+    rc =
+        LcaPitrCli.run(
+            new String[] {
+              "--checkout",
+              "--archive",
+              archiveDir.toString(),
+              "--epoch",
+              "1",
+              "--box",
+              "0,0,0,15,15,15",
+              "--out",
+              checkoutBox.toString()
+            },
+            new PrintStream(outBuf, true, StandardCharsets.UTF_8),
+            new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+    assertEquals(0, rc, errBuf.toString(StandardCharsets.UTF_8));
+    byte[] boxBytes =
+        Files.readAllBytes(
+            checkoutBox.resolve("minecraft_overworld").resolve("region").resolve("r.0.0.lca"));
+    assertTrue(LcaRegionReader.INSTANCE.isChunkGenerated(boxBytes, 0, 0));
+    assertTrue(!LcaRegionReader.INSTANCE.isChunkGenerated(boxBytes, 1, 0), "Chunk (1,0) must be excluded by --box");
+  }
+
+  @Test
+  void checkoutHandlesHeightmapBlockClassesAndRejectsUnsafePathsAndMalformedNbt(@TempDir Path tmp)
+      throws IOException {
+    Path archiveDir = tmp.resolve("pitr-edge");
+    Path outDir = tmp.resolve("checkout-edge");
+    Files.createDirectories(archiveDir);
+    // Palette covering air variants, water, lava, leaves, and solid stone for Heightmaps coverage
+    Files.writeString(
+        archiveDir.resolve(LcaPitrCli.STATE_PALETTE_FILE_NAME),
+        "0\tminecraft:air\n"
+            + "1\tminecraft:stone\n"
+            + "2\tminecraft:water[level=0]\n"
+            + "3\tminecraft:oak_leaves[persistent=true]\n"
+            + "4\tminecraft:cave_air\n"
+            + "5\tminecraft:lava[level=0]\n"
+            + "6\tminecraft:void_air\n",
+        StandardCharsets.UTF_8);
+
+    int[][] chunk = new int[24][4096];
+    // Column (0,0): stone at y=0, water at y=2, oak_leaves at y=4, cave_air at y=5, void_air at y=6
+    chunk[4][(0 << 8) | 0] = 1;
+    chunk[4][(2 << 8) | 0] = 2;
+    chunk[4][(4 << 8) | 0] = 3;
+    chunk[4][(5 << 8) | 0] = 4;
+    chunk[4][(6 << 8) | 0] = 6;
+    // Column (1,0): lava at y=3
+    chunk[4][(3 << 8) | 1] = 5;
+
+    byte[] badNbt = new byte[] {10, 0, 0, 99, 99}; // truncated invalid tag
+    try (LcpArchiveEngine engine = LcpArchiveEngine.openWritable(archiveDir, PitrConfig.defaults())) {
+      engine
+          .beginEpoch(1_700_000_000_000L, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, chunk)
+          .putLayerNbt(
+              LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK,
+              "minecraft:overworld",
+              0,
+              0,
+              0,
+              Map.of(
+                  LcaPitrCli.BIOMES_METADATA_KEY, new byte[] {99, 1, 2}, // invalid biome version
+                  "bad_be", badNbt))
+          .putLayerNbt(
+              LcpArchiveFormat.LAYER_ENTITY_POI,
+              "minecraft:overworld",
+              0,
+              0,
+              0,
+              Map.of("entities", badNbt, "poi", "not-nbt".getBytes(StandardCharsets.UTF_8)))
+          .putLayerNbt(
+              LcpArchiveFormat.LAYER_PLAYERDATA,
+              "global",
+              0,
+              0,
+              2,
+              Map.of(
+                  "../escape.dat", new byte[] {1},
+                  "advancements/sub/bad.json", new byte[] {1},
+                  "stats/sub/bad.json", new byte[] {1},
+                  "weird.txt", new byte[] {1}))
+          .putLayerNbt(
+              LcpArchiveFormat.LAYER_PLAYERDATA,
+              LcaPitrCli.WORLD_META_WORLD_ID,
+              0,
+              0,
+              0,
+              Map.of(
+                  "../escape.dat", new byte[] {1},
+                  "data/sub/bad.dat", new byte[] {1},
+                  "other.txt", new byte[] {1}))
+          .commit();
+    }
+
+    ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+    ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+    int rc =
+        LcaPitrCli.run(
+            new String[] {
+              "--checkout",
+              "--archive",
+              archiveDir.toString(),
+              "--epoch",
+              "1",
+              "--out",
+              outDir.toString()
+            },
+            new PrintStream(outBuf, true, StandardCharsets.UTF_8),
+            new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+    assertEquals(0, rc, errBuf.toString(StandardCharsets.UTF_8));
+    assertTrue(!Files.exists(outDir.resolve("escape.dat")));
+    assertTrue(!Files.exists(outDir.resolve("other.txt")));
+    assertTrue(!Files.exists(outDir.resolve("minecraft_overworld").resolve("entities").resolve("r.0.0.lca")));
+    assertTrue(!Files.exists(outDir.resolve("minecraft_overworld").resolve("poi").resolve("r.0.0.lca")));
+    // Also verify invalid --box syntax returns exit code 2
+    assertEquals(
+        2,
+        LcaPitrCli.run(
+            new String[] {
+              "--checkout", "--archive", archiveDir.toString(), "--epoch", "1", "--box", "bad", "--out", outDir.toString()
+            },
+            new PrintStream(outBuf, true, StandardCharsets.UTF_8),
+            new PrintStream(errBuf, true, StandardCharsets.UTF_8)));
+  }
 }

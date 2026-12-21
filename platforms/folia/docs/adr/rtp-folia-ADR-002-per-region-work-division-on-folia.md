@@ -1,8 +1,8 @@
  d# ADR-112 - Per-Region Work Division on Folia
 
-**Status:** Accepted
-**Formerly:** ADR-112
-**Date:** 2026-10-14
+- **Status:** Accepted
+- **Formerly:** ADR-112
+- **Date:** 2026-10-14
 
 ## Context
 

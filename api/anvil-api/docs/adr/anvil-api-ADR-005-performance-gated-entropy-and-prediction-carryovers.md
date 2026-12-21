@@ -1,9 +1,9 @@
 # anvil-api-ADR-005 - Performance-Gated Evaluation of Adaptive Entropy, 2D Prediction & Non-Mutating Cost Estimation Carryovers for `.lca`
 
-**Status:** Accepted (Empirical Verdicts Recorded: **Accept `B1`, `D`, & `E`**; **Reject `A1`, `A2`, `B2`, `C1`, `C2`, `C3`**; amended by [anvil-api-ADR-008](anvil-api-ADR-008-single-authoritative-on-disk-lca-format.md))
-**Date:** 2026-11-20
-**Extends:** [anvil-api-ADR-003](anvil-api-ADR-003-hilbert-roaring-gray-chunk-archive.md) (`.lca` Binary Specification), [anvil-api-ADR-004](anvil-api-ADR-004-overlaid-eikonal-light-columnar-residuals-and-adaptive-rank-exclusion.md) (`formatVersion = 0x0003` / `ICD v3`)
-**Related:** [ICD.md](../ICD.md), [leafanvil-ADR-004](../../../../resource/LeafAnvil/docs/adr/leafanvil-ADR-004-pumpkinmc-rust-lca-direct-section-bridge-and-golden-fixtures.md) (Five-Axis Performance Contract), [leaf-video-ADR-005](../../../../leaf-video/docs/adr/leaf-video-ADR-005-declarative-consolidation-color-invariant-atlases-and-modulated-matrix-noise-panes.md) (`Engine-A2` / `Engine-C3` Entropy & Prediction Primitives), [ADR-115](../../../../docs/adr/ADR-115-package-dag-disentanglement-and-decision-preservation-hypergraph.md)
+- **Status:** Accepted (Empirical Verdicts Recorded: **Accept `B1`, `D`, & `E`**; **Reject `A1`, `A2`, `B2`, `C1`, `C2`, `C3`**; amended by [anvil-api-ADR-008](anvil-api-ADR-008-single-authoritative-on-disk-lca-format.md))
+- **Date:** 2026-11-20
+- **Extends:** [anvil-api-ADR-003](anvil-api-ADR-003-hilbert-roaring-gray-chunk-archive.md) (`.lca` Binary Specification), [anvil-api-ADR-004](anvil-api-ADR-004-overlaid-eikonal-light-columnar-residuals-and-adaptive-rank-exclusion.md) (`formatVersion = 0x0003` / `ICD v3`)
+- **Related:** [ICD.md](../ICD.md), [leafanvil-ADR-004](../../../../resource/LeafAnvil/docs/adr/leafanvil-ADR-004-pumpkinmc-rust-lca-direct-section-bridge-and-golden-fixtures.md) (Five-Axis Performance Contract), [leaf-video-ADR-005](../../../../leaf-video/docs/adr/leaf-video-ADR-005-declarative-consolidation-color-invariant-atlases-and-modulated-matrix-noise-panes.md) (`Engine-A2` / `Engine-C3` Entropy & Prediction Primitives), [ADR-115](../../../../docs/adr/ADR-115-package-dag-disentanglement-and-decision-preservation-hypergraph.md)
 
 ---
 

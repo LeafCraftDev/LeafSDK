@@ -334,6 +334,123 @@ public final class LcaBlockSection {
     }
 
     /**
+     * Encodes 4,096 pre-paletted YZX ordinals ({@code 0..paletteRuntimeIds.length - 1}) backed by
+     * a unique runtime-ID palette into an immutable {@link LcaBlockSection} without re-deduplicating
+     * runtime IDs. Drops unused palette entries, sorts majority-first (tie-breaking ascending by
+     * runtime ID), and returns {@code null} for uniform or invalid inputs.
+     */
+    public static LcaBlockSection encodeFromPrePalettedOrdinals(
+            int[] ordinals4096,
+            int[] paletteRuntimeIds,
+            EncodeScratch scratch
+    ) {
+        if (ordinals4096 == null
+                || ordinals4096.length < SECTION_VOXELS
+                || paletteRuntimeIds == null
+                || paletteRuntimeIds.length <= 1) {
+            return null;
+        }
+        EncodeScratch ws = scratch != null ? scratch : acquireEncodeScratch();
+        EncodedPayloadResult out = ws.internalOut;
+        try {
+            if (!encodeFromPrePalettedOrdinalsToScratch(ordinals4096, paletteRuntimeIds, ws, out)) {
+                return null;
+            }
+            return sliceValidatedPayload(
+                    out.payloadBuf,
+                    out.payloadOffset,
+                    out.payloadOffset + out.payloadLength,
+                    out.curveId,
+                    out.blockMode,
+                    out.octreeMask64,
+                    out.paletteRuntimeIds);
+        } finally {
+            out.reset();
+            if (scratch == null) {
+                releaseEncodeScratch(ws);
+            }
+        }
+    }
+
+    /**
+     * Encodes 4,096 pre-paletted YZX ordinals directly into {@code scratch.encoded} and populates
+     * {@code out} with zero runtime-ID deduplication.
+     *
+     * @return {@code true} if encoded (non-uniform); {@code false} if uniform or invalid
+     */
+    public static boolean encodeFromPrePalettedOrdinalsToScratch(
+            int[] ordinals4096,
+            int[] paletteRuntimeIds,
+            EncodeScratch scratch,
+            EncodedPayloadResult out
+    ) {
+        Objects.requireNonNull(scratch, "scratch");
+        Objects.requireNonNull(out, "out");
+        if (ordinals4096 == null
+                || ordinals4096.length < SECTION_VOXELS
+                || paletteRuntimeIds == null
+                || paletteRuntimeIds.length <= 1) {
+            out.reset();
+            return false;
+        }
+        int palLen = paletteRuntimeIds.length;
+        scratch.ensureUniqueCapacity(palLen);
+        int[] freqs = scratch.freqs;
+        Arrays.fill(freqs, 0, palLen, 0);
+        boolean anyOutOfRange = false;
+        for (int i = 0; i < SECTION_VOXELS; i++) {
+            int ord = ordinals4096[i];
+            if (ord < 0 || ord >= palLen) {
+                anyOutOfRange = true;
+                freqs[0]++;
+            } else {
+                freqs[ord]++;
+            }
+        }
+        int[] order = scratch.order;
+        int activeCount = 0;
+        for (int k = 0; k < palLen; k++) {
+            if (freqs[k] > 0) {
+                order[activeCount++] = k;
+            }
+        }
+        if (activeCount <= 1) {
+            out.reset();
+            return false;
+        }
+        sortPaletteOrder(order, activeCount, freqs, paletteRuntimeIds);
+
+        int[] sortedIds = new int[activeCount];
+        int[] oldToNew = scratch.oldToNew;
+        boolean isIdentity = !anyOutOfRange && activeCount == palLen;
+        for (int i = 0; i < activeCount; i++) {
+            int old = order[i];
+            sortedIds[i] = paletteRuntimeIds[old];
+            oldToNew[old] = i;
+            if (old != i) {
+                isIdentity = false;
+            }
+        }
+        int[] yzxOrd;
+        if (isIdentity) {
+            yzxOrd = ordinals4096;
+        } else {
+            yzxOrd = scratch.yzxOrd;
+            if (anyOutOfRange) {
+                for (int i = 0; i < SECTION_VOXELS; i++) {
+                    int ord = ordinals4096[i];
+                    yzxOrd[i] = oldToNew[(ord >= 0 && ord < palLen) ? ord : 0];
+                }
+            } else {
+                for (int i = 0; i < SECTION_VOXELS; i++) {
+                    yzxOrd[i] = oldToNew[ordinals4096[i]];
+                }
+            }
+        }
+        return encodeSortedOrdinalsToScratch(yzxOrd, sortedIds, scratch, out);
+    }
+
+    /**
      * Encodes 4,096 runtime voxels directly into {@code scratch.encoded} and populates {@code out}
      * with zero intermediate {@link LcaBlockSection} or frame {@code byte[]} allocations.
      *
@@ -350,25 +467,18 @@ public final class LcaBlockSection {
             out.reset();
             return false;
         }
-        int first = voxels4096[0];
-        boolean uniform = true;
-        for (int i = 1; i < SECTION_VOXELS; i++) {
-            if (voxels4096[i] != first) {
-                uniform = false;
-                break;
-            }
-        }
-        if (uniform) {
-            out.reset();
-            return false;
-        }
 
-        // Build distinct palette + frequencies (small linear scan for common <=32-state sections,
-        // switching to epoch-stamped open-addressed table for high-cardinality sections).
+        // Single-pass uniformity + palette/frequency build with 1-entry run-length cache and
+        // epoch-stamped hash table activation at uniqueCount == 8.
         int[] uniqueIds = scratch.uniqueIds;
         int[] freqs = scratch.freqs;
         int[] rawIdx = scratch.rawIdx;
-        int uniqueCount = 0;
+        int lastSt = voxels4096[0];
+        uniqueIds[0] = lastSt;
+        freqs[0] = 1;
+        rawIdx[0] = 0;
+        int lastIdx = 0;
+        int uniqueCount = 1;
 
         boolean useHash = false;
         int[] hashKeys = null;
@@ -377,8 +487,13 @@ public final class LcaBlockSection {
         int hashMask = 0;
         int hashEpoch = 0;
 
-        for (int i = 0; i < SECTION_VOXELS; i++) {
+        for (int i = 1; i < SECTION_VOXELS; i++) {
             int st = voxels4096[i];
+            if (st == lastSt) {
+                freqs[lastIdx]++;
+                rawIdx[i] = lastIdx;
+                continue;
+            }
             int found = -1;
             if (!useHash) {
                 for (int j = 0; j < uniqueCount; j++) {
@@ -388,7 +503,7 @@ public final class LcaBlockSection {
                     }
                 }
                 if (found < 0) {
-                    if (uniqueCount == 32) {
+                    if (uniqueCount == 8) {
                         hashEpoch = scratch.prepareHashTable(uniqueCount);
                         hashKeys = scratch.hashKeys;
                         hashVals = scratch.hashVals;
@@ -400,11 +515,15 @@ public final class LcaBlockSection {
                         uniqueIds[found] = st;
                         freqs[found] = 1;
                         rawIdx[i] = found;
+                        lastSt = st;
+                        lastIdx = found;
                         continue;
                     }
                 } else {
                     freqs[found]++;
                     rawIdx[i] = found;
+                    lastSt = st;
+                    lastIdx = found;
                     continue;
                 }
             }
@@ -443,6 +562,8 @@ public final class LcaBlockSection {
                 freqs[found]++;
             }
             rawIdx[i] = found;
+            lastSt = st;
+            lastIdx = found;
         }
         if (uniqueCount <= 1) {
             out.reset();
@@ -458,16 +579,34 @@ public final class LcaBlockSection {
 
         int[] sortedIds = new int[uniqueCount];
         int[] oldToNew = scratch.oldToNew;
+        boolean isIdentity = true;
         for (int i = 0; i < uniqueCount; i++) {
             int old = order[i];
             sortedIds[i] = uniqueIds[old];
             oldToNew[old] = i;
+            if (old != i) {
+                isIdentity = false;
+            }
         }
-        int[] yzxOrd = scratch.yzxOrd;
-        for (int i = 0; i < SECTION_VOXELS; i++) {
-            yzxOrd[i] = oldToNew[rawIdx[i]];
+        int[] yzxOrd;
+        if (isIdentity) {
+            yzxOrd = rawIdx;
+        } else {
+            yzxOrd = scratch.yzxOrd;
+            for (int i = 0; i < SECTION_VOXELS; i++) {
+                yzxOrd[i] = oldToNew[rawIdx[i]];
+            }
         }
+        return encodeSortedOrdinalsToScratch(yzxOrd, sortedIds, scratch, out);
+    }
 
+    private static boolean encodeSortedOrdinalsToScratch(
+            int[] yzxOrd,
+            int[] sortedIds,
+            EncodeScratch scratch,
+            EncodedPayloadResult out
+    ) {
+        int uniqueCount = sortedIds.length;
         byte[] encoded = scratch.encoded;
         int endPos = LcaSectionCodec.encodeSectionBlockContainersV2(yzxOrd, uniqueCount, encoded, 0);
         if (endPos <= 1) {

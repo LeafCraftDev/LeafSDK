@@ -6830,75 +6830,103 @@ public final class LcaRegionWriter {
                 return new byte[0];
             }
 
-            ByteArrayOutputStream tailOut = new ByteArrayOutputStream(64 + mbnlLen + payloadNbt.length);
-            tailOut.write((flags >>> 8) & 0xFF);
-            tailOut.write(flags & 0xFF);
+            int maxLen = 20 + mbnlLen + payloadNbt.length;
+            if ((flags & 512) != 0) {
+                maxLen += 1;
+                for (int h = 0; h < secHmKeys.size(); h++) {
+                    String hmKey = secHmKeys.get(h);
+                    int code = LcaSectionCodec.encodeStandardHeightmapCode(hmKey);
+                    maxLen += 6 + secHmPayloads.get(h).length;
+                    if (code == 0xFF) {
+                        maxLen += 5 + hmKey.length() * 3;
+                    }
+                }
+            }
+            if (extFlags != 0) {
+                maxLen += 5;
+                if (extBlockTicks != null) maxLen += 5 + extBlockTicks.length;
+                if (extFluidTicks != null) maxLen += 5 + extFluidTicks.length;
+                if (extBlockEntities != null) maxLen += 5 + extBlockEntities.length;
+                if (extSparsePostProcessing != null) maxLen += 5 + extSparsePostProcessing.length;
+                if (extDictStructures != null) maxLen += 5 + extDictStructures.length;
+            }
+            LcaV3Codec.V3Scratch scratch = LcaV3Codec.v3Scratch();
+            byte[] buf = LcaV3Codec.ensureCapacity(scratch.tailStaging, maxLen);
+            int pos = 0;
+            buf[pos++] = (byte) ((flags >>> 8) & 0xFF);
+            buf[pos++] = (byte) (flags & 0xFF);
             if ((flags & 8192) != 0) {
-                byte[] vBuf = new byte[5];
-                int mLen = LcaSectionCodec.writeVarIntToBuf(vBuf, 0, mbnlLen);
-                tailOut.write(vBuf, 0, mLen);
-                tailOut.write(mbnlPrefix, 0, mbnlLen);
+                pos = LcaV3Codec.putVarInt(buf, pos, mbnlLen);
+                System.arraycopy(mbnlPrefix, 0, buf, pos, mbnlLen);
+                pos += mbnlLen;
             }
             if ((flags & 32) != 0) {
-                tailOut.write(ppEmptyCount & 0xFF);
+                buf[pos++] = (byte) (ppEmptyCount & 0xFF);
             }
             if ((flags & 64) != 0) {
-                byte[] vBuf = new byte[5];
-                int vLen = LcaSectionCodec.writeVarIntToBuf(vBuf, 0, starlightVer);
-                tailOut.write(vBuf, 0, vLen);
+                pos = LcaV3Codec.putVarInt(buf, pos, starlightVer);
             }
             if ((flags & 128) != 0) {
-                tailOut.write(lowBoundaryFlags & 0xFF);
+                buf[pos++] = (byte) (lowBoundaryFlags & 0xFF);
             }
             if ((flags & 256) != 0) {
-                tailOut.write(highBoundaryFlags & 0xFF);
+                buf[pos++] = (byte) (highBoundaryFlags & 0xFF);
             }
             if ((flags & 512) != 0) {
-                tailOut.write(secHmKeys.size() & 0xFF);
-                byte[] vBuf = new byte[5];
+                buf[pos++] = (byte) (secHmKeys.size() & 0xFF);
                 for (int h = 0; h < secHmKeys.size(); h++) {
                     String hmKey = secHmKeys.get(h);
                     byte[] pay = secHmPayloads.get(h);
                     int code = LcaSectionCodec.encodeStandardHeightmapCode(hmKey);
-                    tailOut.write(code & 0xFF);
+                    buf[pos++] = (byte) (code & 0xFF);
                     if (code == 0xFF) {
                         byte[] kUtf = hmKey.getBytes(StandardCharsets.UTF_8);
-                        int kLen = LcaSectionCodec.writeVarIntToBuf(vBuf, 0, kUtf.length);
-                        tailOut.write(vBuf, 0, kLen);
-                        tailOut.writeBytes(kUtf);
+                        buf = LcaV3Codec.ensureCapacity(buf, pos + 5 + kUtf.length + 5 + pay.length);
+                        pos = LcaV3Codec.putVarInt(buf, pos, kUtf.length);
+                        System.arraycopy(kUtf, 0, buf, pos, kUtf.length);
+                        pos += kUtf.length;
                     }
-                    int pLen = LcaSectionCodec.writeVarIntToBuf(vBuf, 0, pay.length);
-                    tailOut.write(vBuf, 0, pLen);
-                    tailOut.writeBytes(pay);
+                    pos = LcaV3Codec.putVarInt(buf, pos, pay.length);
+                    System.arraycopy(pay, 0, buf, pos, pay.length);
+                    pos += pay.length;
                 }
             }
             if (extFlags != 0) {
-                LcaV3Codec.writeVarInt(tailOut, extFlags);
+                pos = LcaV3Codec.putVarInt(buf, pos, extFlags);
                 if (extBlockTicks != null) {
-                    LcaV3Codec.writeVarInt(tailOut, extBlockTicks.length);
-                    tailOut.writeBytes(extBlockTicks);
+                    pos = LcaV3Codec.putVarInt(buf, pos, extBlockTicks.length);
+                    System.arraycopy(extBlockTicks, 0, buf, pos, extBlockTicks.length);
+                    pos += extBlockTicks.length;
                 }
                 if (extFluidTicks != null) {
-                    LcaV3Codec.writeVarInt(tailOut, extFluidTicks.length);
-                    tailOut.writeBytes(extFluidTicks);
+                    pos = LcaV3Codec.putVarInt(buf, pos, extFluidTicks.length);
+                    System.arraycopy(extFluidTicks, 0, buf, pos, extFluidTicks.length);
+                    pos += extFluidTicks.length;
                 }
                 if (extBlockEntities != null) {
-                    LcaV3Codec.writeVarInt(tailOut, extBlockEntities.length);
-                    tailOut.writeBytes(extBlockEntities);
+                    pos = LcaV3Codec.putVarInt(buf, pos, extBlockEntities.length);
+                    System.arraycopy(extBlockEntities, 0, buf, pos, extBlockEntities.length);
+                    pos += extBlockEntities.length;
                 }
                 if (extSparsePostProcessing != null) {
-                    LcaV3Codec.writeVarInt(tailOut, extSparsePostProcessing.length);
-                    tailOut.writeBytes(extSparsePostProcessing);
+                    pos = LcaV3Codec.putVarInt(buf, pos, extSparsePostProcessing.length);
+                    System.arraycopy(extSparsePostProcessing, 0, buf, pos, extSparsePostProcessing.length);
+                    pos += extSparsePostProcessing.length;
                 }
                 if (extDictStructures != null) {
-                    LcaV3Codec.writeVarInt(tailOut, extDictStructures.length);
-                    tailOut.writeBytes(extDictStructures);
+                    pos = LcaV3Codec.putVarInt(buf, pos, extDictStructures.length);
+                    System.arraycopy(extDictStructures, 0, buf, pos, extDictStructures.length);
+                    pos += extDictStructures.length;
                 }
             }
             if (payloadNbt.length > 0) {
-                tailOut.writeBytes(payloadNbt);
+                System.arraycopy(payloadNbt, 0, buf, pos, payloadNbt.length);
+                pos += payloadNbt.length;
             }
-            return tailOut.toByteArray();
+            if (buf.length <= 16_384) {
+                scratch.tailStaging = buf;
+            }
+            return Arrays.copyOf(buf, pos);
         }
 
         private static boolean isEmptyNbtList(Object val) {

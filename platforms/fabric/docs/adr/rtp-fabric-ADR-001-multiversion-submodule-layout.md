@@ -2,8 +2,8 @@
 
 *(Renumbered from project-wide ADR-027 on 2026-05-05 when subproject ADRs were given per-directory numbering. Prior commits and historical references may still say "ADR-027".)*
 
-**Status:** Accepted
-**Date:** 2026-05-01
+- **Status:** Accepted
+- **Date:** 2026-05-01
 
 ## Context
 

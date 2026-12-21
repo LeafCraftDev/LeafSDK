@@ -1,9 +1,9 @@
 # anvil-api-ADR-006 - Factored `0x0003` Layer 2 Dictionary, Pure-ID Layer 3 Micro-Palettes, Legacy `v2` Quarantine & Dominant-Pinned Local Gray Bitplanes
 
-**Status:** Accepted & Implemented (Java `:anvil-api` & `:resource:LeafAnvil:leafanvil-common` `0x0003` + `ICD.md` `LCA-ICD-3.0`; amended by [anvil-api-ADR-008](anvil-api-ADR-008-single-authoritative-on-disk-lca-format.md))
-**Date:** 2026-11-21
-**Extends:** [anvil-api-ADR-004](anvil-api-ADR-004-overlaid-eikonal-light-columnar-residuals-and-adaptive-rank-exclusion.md) (Format Version `0x0003` (`ICD v3`)), [anvil-api-ADR-005](anvil-api-ADR-005-performance-gated-entropy-and-prediction-carryovers.md) (Performance-Gated Entropy & Prediction Carryovers)
-**Related:** [ICD.md](../ICD.md) (`LCA-ICD-3.0`), [anvil-api-ADR-003](anvil-api-ADR-003-hilbert-roaring-gray-chunk-archive.md) (`.lca` Binary Specification), [leafanvil-ADR-003](../../../../resource/LeafAnvil/docs/adr/leafanvil-ADR-003-negotiated-lca-chunk-network-streaming-and-delta-sync.md) (`LcaWireStreamProtocol`), [leafanvil-ADR-005](../../../../resource/LeafAnvil/docs/adr/leafanvil-ADR-005-dual-mode-javaagent-direct-section-bridge-and-netty-wire-pipeline.md) (`RawChunkFrameSnapshot`), [ADR-115](../../../../docs/adr/ADR-115-package-dag-disentanglement-and-decision-preservation-hypergraph.md)
+- **Status:** Accepted & Implemented (Java `:anvil-api` & `:resource:LeafAnvil:leafanvil-common` `0x0003` + `ICD.md` `LCA-ICD-3.0`; amended by [anvil-api-ADR-008](anvil-api-ADR-008-single-authoritative-on-disk-lca-format.md))
+- **Date:** 2026-11-21
+- **Extends:** [anvil-api-ADR-004](anvil-api-ADR-004-overlaid-eikonal-light-columnar-residuals-and-adaptive-rank-exclusion.md) (Format Version `0x0003` (`ICD v3`)), [anvil-api-ADR-005](anvil-api-ADR-005-performance-gated-entropy-and-prediction-carryovers.md) (Performance-Gated Entropy & Prediction Carryovers)
+- **Related:** [ICD.md](../ICD.md) (`LCA-ICD-3.0`), [anvil-api-ADR-003](anvil-api-ADR-003-hilbert-roaring-gray-chunk-archive.md) (`.lca` Binary Specification), [leafanvil-ADR-003](../../../../resource/LeafAnvil/docs/adr/leafanvil-ADR-003-negotiated-lca-chunk-network-streaming-and-delta-sync.md) (`LcaWireStreamProtocol`), [leafanvil-ADR-005](../../../../resource/LeafAnvil/docs/adr/leafanvil-ADR-005-dual-mode-javaagent-direct-section-bridge-and-netty-wire-pipeline.md) (`RawChunkFrameSnapshot`), [ADR-115](../../../../docs/adr/ADR-115-package-dag-disentanglement-and-decision-preservation-hypergraph.md)
 
 ## Context
 

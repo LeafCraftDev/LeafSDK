@@ -2,6 +2,7 @@ package io.github.dailystruggle.anvil.audit;
 
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.AuditEvent;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -43,6 +44,26 @@ public final class LcauLodCompactor {
 
   private record PosKey(String worldId, int x, int y, int z) {}
 
+  private record ProximalKillKey(
+      String worldId, int actorId, int octX, int octY, int octZ, int entityTypeId, String metaKey) {}
+
+  private static final class ProximalKillRun {
+    final AuditEvent first;
+    long latestTick;
+    long totalCount;
+
+    ProximalKillRun(AuditEvent first) {
+      this.first = first;
+      this.latestTick = first.tick();
+      this.totalCount = Math.max(1, first.amount());
+    }
+
+    void add(AuditEvent e) {
+      this.latestTick = e.tick();
+      this.totalCount += Math.max(1, e.amount());
+    }
+  }
+
   private static final class VoxelRun {
     final int actorId;
     final AuditEvent first;
@@ -55,6 +76,34 @@ public final class LcauLodCompactor {
     }
   }
 
+  private static final class ContainerItemKey {
+    final int itemStateId;
+    final byte[] metaBytes;
+    final int hash;
+
+    ContainerItemKey(int itemStateId, byte[] metaBytes) {
+      this.itemStateId = itemStateId;
+      this.metaBytes = metaBytes == null ? new byte[0] : metaBytes;
+      this.hash = 31 * itemStateId + Arrays.hashCode(this.metaBytes);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof ContainerItemKey other)) {
+        return false;
+      }
+      return itemStateId == other.itemStateId && Arrays.equals(metaBytes, other.metaBytes);
+    }
+
+    @Override
+    public int hashCode() {
+      return hash;
+    }
+  }
+
   private static final class ContainerRun {
     final int actorId;
     final String worldId;
@@ -63,7 +112,7 @@ public final class LcauLodCompactor {
     final int z;
     long latestTick;
     final long rootCauseId;
-    final Map<Integer, Long> netByItem = new LinkedHashMap<>();
+    final Map<ContainerItemKey, Long> netByItem = new LinkedHashMap<>();
 
     ContainerRun(AuditEvent first) {
       this.actorId = first.actorId();
@@ -82,7 +131,7 @@ public final class LcauLodCompactor {
           e.action() == LcauArchiveFormat.ACTION_CONTAINER_ADD
               ? (long) e.amount()
               : -(long) e.amount();
-      this.netByItem.merge(e.oldState(), signed, Long::sum);
+      this.netByItem.merge(new ContainerItemKey(e.oldState(), e.metaBytes()), signed, Long::sum);
     }
   }
 
@@ -138,7 +187,9 @@ public final class LcauLodCompactor {
     }
     Map<ActorChunkKey, Integer> counts = new HashMap<>();
     for (AuditEvent e : events) {
-      if (!e.isVoxelMutation() && !e.isContainerMutation()) {
+      if (!e.isVoxelMutation()
+          && !e.isContainerMutation()
+          && !isTier2ProximalEntityKill(e)) {
         continue;
       }
       ActorChunkKey key =
@@ -172,6 +223,7 @@ public final class LcauLodCompactor {
       List<AuditEvent> out) {
     Map<PosKey, VoxelRun> activeVoxels = new LinkedHashMap<>();
     Map<PosKey, ContainerRun> activeContainers = new LinkedHashMap<>();
+    Map<ProximalKillKey, ProximalKillRun> activeProximalKills = new LinkedHashMap<>();
 
     for (int i = start; i < end; i++) {
       AuditEvent e = sorted.get(i);
@@ -211,6 +263,27 @@ public final class LcauLodCompactor {
           flushContainerRun(cur, out);
           activeContainers.put(pk, new ContainerRun(e));
         }
+      } else if (isTier2ProximalEntityKill(e) && isCollapsible(e, onlyCollapseKeys)) {
+        byte[] meta = e.metaBytes();
+        String metaKey =
+            (meta != null && meta.length > 0)
+                ? new String(meta, java.nio.charset.StandardCharsets.UTF_8)
+                : "";
+        ProximalKillKey kk =
+            new ProximalKillKey(
+                e.worldId(),
+                e.actorId(),
+                Math.floorDiv(e.x(), 4),
+                Math.floorDiv(e.y(), 4),
+                Math.floorDiv(e.z(), 4),
+                e.oldState(),
+                metaKey);
+        ProximalKillRun cur = activeProximalKills.get(kk);
+        if (cur == null) {
+          activeProximalKills.put(kk, new ProximalKillRun(e));
+        } else {
+          cur.add(e);
+        }
       } else {
         out.add(e);
       }
@@ -221,6 +294,29 @@ public final class LcauLodCompactor {
     for (ContainerRun run : activeContainers.values()) {
       flushContainerRun(run, out);
     }
+    for (ProximalKillRun run : activeProximalKills.values()) {
+      int clamped = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, run.totalCount));
+      AuditEvent f = run.first;
+      out.add(
+          new AuditEvent(
+              run.latestTick,
+              f.worldId(),
+              f.x(),
+              f.y(),
+              f.z(),
+              f.actorId(),
+              f.action(),
+              f.oldState(),
+              f.newState(),
+              clamped,
+              f.metaBytes(),
+              f.rootCauseId()));
+    }
+  }
+
+  private static boolean isTier2ProximalEntityKill(AuditEvent e) {
+    return e.action() == LcauArchiveFormat.ACTION_ENTITY_KILL
+        && !LcauArchiveEngine.isBinaryCompoundNbt(e.metaBytes());
   }
 
   private static boolean isCollapsible(AuditEvent e, Set<ActorChunkKey> onlyCollapseKeys) {
@@ -247,6 +343,10 @@ public final class LcauLodCompactor {
             : (oldState != 0 && newState == 0
                 ? LcauArchiveFormat.ACTION_BLOCK_BREAK
                 : LcauArchiveFormat.ACTION_BLOCK_CHANGE);
+    byte[] preservedMeta =
+        run.first.metaBytes() != null && LcauArchiveEngine.isBinaryCompoundNbt(run.first.metaBytes())
+            ? run.first.metaBytes()
+            : run.latest.metaBytes();
     out.add(
         new AuditEvent(
             run.latest.tick(),
@@ -259,12 +359,12 @@ public final class LcauLodCompactor {
             oldState,
             newState,
             0,
-            run.latest.metaBytes(),
+            preservedMeta,
             run.first.rootCauseId()));
   }
 
   private static void flushContainerRun(ContainerRun run, List<AuditEvent> out) {
-    for (Map.Entry<Integer, Long> entry : run.netByItem.entrySet()) {
+    for (Map.Entry<ContainerItemKey, Long> entry : run.netByItem.entrySet()) {
       long net = entry.getValue();
       if (net == 0L) {
         continue;
@@ -274,6 +374,7 @@ public final class LcauLodCompactor {
               ? LcauArchiveFormat.ACTION_CONTAINER_ADD
               : LcauArchiveFormat.ACTION_CONTAINER_REMOVE;
       int amount = (int) Math.min(Integer.MAX_VALUE, Math.abs(net));
+      ContainerItemKey cik = entry.getKey();
       out.add(
           new AuditEvent(
               run.latestTick,
@@ -283,10 +384,10 @@ public final class LcauLodCompactor {
               run.z,
               run.actorId,
               action,
-              entry.getKey(),
+              cik.itemStateId,
               0,
               amount,
-              null,
+              cik.metaBytes.length > 0 ? cik.metaBytes : null,
               run.rootCauseId));
     }
   }

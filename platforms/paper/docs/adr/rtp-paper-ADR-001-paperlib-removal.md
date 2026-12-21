@@ -1,8 +1,8 @@
 # rtp-paper-ADR-001 — Removal of PaperLib in Favour of Native Paper APIs
 
-**Status:** Accepted (amended 2026-10-08, see Amendments 1 and 2)
-**Formerly:** ADR-005
-**Date:** 2026-04-15
+- **Status:** Accepted (amended 2026-10-08, see Amendments 1 and 2)
+- **Formerly:** ADR-005
+- **Date:** 2026-04-15
 
 ## Amendment 2 (2026-10-08): Same-tick teleport for resident destinations (`teleportPath`)
 

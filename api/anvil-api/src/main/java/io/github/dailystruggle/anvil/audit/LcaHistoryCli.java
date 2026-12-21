@@ -406,6 +406,9 @@ public final class LcaHistoryCli {
     if (scope != null && scope.startsWith("region:")) {
       delegate.add("--region");
       delegate.add(scope.substring("region:".length()));
+    } else if (scope != null && scope.startsWith("box:")) {
+      delegate.add("--box");
+      delegate.add(scope.substring("box:".length()));
     }
     return LcaPitrCli.run(delegate.toArray(String[]::new), out, err);
   }

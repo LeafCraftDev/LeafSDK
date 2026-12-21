@@ -465,6 +465,92 @@ class LcpSkipPointWeavingTest {
     assertThrows(IllegalStateException.class, () -> engine.resolveIndexAtOrBeforeTick(1L));
   }
 
+  @Test
+  void dyadicSkipPointTowerResolvesInOLogWHopsAndDetectsCyclesFailClosed(@TempDir Path dir)
+      throws IOException {
+    PitrConfig cfg = defaultConfig(48, 14, 30);
+    long baseWall = 1_700_000_000_000L;
+    int chunks = 24;
+    int epochs = 48;
+    int[][] expectedState = new int[epochs + 1][chunks];
+
+    try (LcpArchiveEngine engine = LcpArchiveEngine.openWritable(dir, cfg)) {
+      LcpArchiveEngine.EpochBuilder ep1 = engine.beginEpoch(baseWall, EpochTier.WARM).withAnchorTick(100L);
+      for (int cx = 0; cx < chunks; cx++) {
+        ep1.putChunkVoxels("minecraft:overworld", cx, 0, uniformChunk(10 + cx));
+        expectedState[1][cx] = 10 + cx;
+      }
+      EpochSnapshot s1 = ep1.commit();
+      assertEquals(SkipKind.FULL, s1.skipKind());
+      assertEquals(0L, s1.baseEpochId());
+
+      for (int e = 2; e <= epochs; e++) {
+        System.arraycopy(expectedState[e - 1], 0, expectedState[e], 0, chunks);
+        int mutatedCx = (e * 5) % chunks;
+        int newState = 100 + e;
+        expectedState[e][mutatedCx] = newState;
+        EpochSnapshot snap =
+            engine
+                .beginEpoch(baseWall + (e - 1L) * 3_600_000L, EpochTier.WARM)
+                .withAnchorTick(e * 72_000L)
+                .putChunkVoxels("minecraft:overworld", mutatedCx, 0, uniformChunk(newState))
+                .commit();
+        int r = (e - 1) % LcpArchiveEngine.DYADIC_ANCHOR_STRIDE;
+        if (r == 0) {
+          assertEquals(SkipKind.FULL, snap.skipKind(), "Anchor epoch " + e + " must be FULL");
+          assertEquals(0L, snap.baseEpochId());
+        } else {
+          assertEquals(SkipKind.WARM_1H_REVERSE_DIFF, snap.skipKind(), "Non-anchor epoch " + e);
+          assertEquals(e - Integer.lowestOneBit(r), snap.baseEpochId(), "Dyadic base for epoch " + e);
+          assertTrue(
+              snap.entries().size() < chunks,
+              "Dyadic delta epoch " + e + " should store fewer than " + chunks + " entries");
+        }
+      }
+      assertTrue(engine.verify().healthy());
+    }
+
+    // Reopen read-only and verify L_inf = 0 across all 48 epochs including worst-case r=23 (4 hops).
+    try (LcpArchiveEngine ro = LcpArchiveEngine.openReadOnly(dir, cfg)) {
+      for (int e = 1; e <= epochs; e++) {
+        for (int cx = 0; cx < chunks; cx++) {
+          int[][] out = ro.checkoutChunkVoxels("minecraft:overworld", cx, 0, e);
+          assertNotNull(out, "Missing chunk " + cx + " at epoch " + e);
+          assertEquals(expectedState[e][cx], out[0][0], "Mismatch at epoch=" + e + " cx=" + cx);
+        }
+      }
+      // Verify diffBox works seamlessly across dyadic delta epochs.
+      var diff = ro.diffBox("minecraft:overworld", 1L, 24L, 0, -64, 0, chunks * 16 - 1, -60, 15, -4, 4);
+      assertFalse(diff.diffs().isEmpty());
+    }
+
+    // Inject synthetic cycle (epoch 2 -> base 3, epoch 3 -> base 2) and assert fail-closed S-004.
+    Path mapsDir = dir.resolve("maps");
+    EpochSnapshot s2 = LcpEpochMap.readEpoch(mapsDir, 2L);
+    EpochSnapshot s3 = LcpEpochMap.readEpoch(mapsDir, 3L);
+    LcpEpochMap.writeEpoch(
+        mapsDir,
+        new EpochSnapshot(
+            2L, s2.wallTimeMillis(), s2.tier(), s2.parentEpochId(), s2.watermarksHash(),
+            Map.of(), 0, false, s2.anchorTick(), SkipKind.WARM_1H_REVERSE_DIFF, 3L));
+    LcpEpochMap.writeEpoch(
+        mapsDir,
+        new EpochSnapshot(
+            3L, s3.wallTimeMillis(), s3.tier(), s3.parentEpochId(), s3.watermarksHash(),
+            Map.of(), 0, false, s3.anchorTick(), SkipKind.WARM_1H_REVERSE_DIFF, 2L));
+    try (LcpArchiveEngine cyc = LcpArchiveEngine.openReadOnly(dir, cfg)) {
+      EpochSnapshot bad = cyc.loadEpoch(2L);
+      assertThrows(
+          LcpArchiveFormat.LcpCorruptionException.class,
+          () -> cyc.materializeEntries(bad));
+      assertThrows(
+          LcpArchiveFormat.LcpCorruptionException.class,
+          () ->
+              cyc.resolveMapEntry(
+                  bad, new CoordKey(LcpArchiveFormat.LAYER_VOXEL, "minecraft:overworld", 0, 0, 0, 0)));
+    }
+  }
+
   private static int[][] uniformChunk(int stateId) {
     int[][] sections = new int[4][4096];
     for (int s = 0; s < 4; s++) {

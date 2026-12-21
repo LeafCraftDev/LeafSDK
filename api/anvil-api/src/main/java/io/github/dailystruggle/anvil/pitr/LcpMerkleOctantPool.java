@@ -48,8 +48,26 @@ public final class LcpMerkleOctantPool {
   public static final int SEC_MODE_STAR_DELTA = 1;
   public static final int SEC_MODE_FLAT_PALETTE = 2;
   public static final int SEC_MODE_RAW_PACKED = 3;
+  /** Sparse RLE-coalesced block-level voxel delta ({@code VoxelDelta4D}) with bounded dyadic chain. */
+  public static final int SEC_MODE_VOXEL_DELTA_4D = 4;
+  /** Section-wide palette + YZX RLE flat anchor (zero {@code 4x4x4} octant splitting overhead). */
+  public static final int SEC_MODE_FLAT_RLE = 5;
+  /** Dominant-pinned 1-bit RLE mask + rank-excluded bit-packed non-dominant flat anchor. */
+  public static final int SEC_MODE_DOM_BITPLANE = 6;
+
+  /** Maximum chunk roots packed into one {@code CODEC_CHUNK_ROOT_TABLE} slab. */
+  public static final int MAX_CHUNK_ROOT_TABLE_ENTRIES = 256;
+  private static final int CHUNK_ROOT_TABLE_CACHE_LIMIT = 256;
+  private static final int MAX_BOUNDARY_VOXEL_CACHE = 512;
+  private static final int MAX_BOUNDARY_PARSED_CACHE = 512;
+  private static final long BIT_PACKED_CHUNK_ROOT = 1L << 62;
+  private static final long CHUNK_ROOT_SLAB_ID_MASK = 0x0000_FFFF_FFFF_FFFFL;
 
   private static final int MAX_FLAT_PALETTE_SIZE = 512;
+  /** Strictly 1-hop delta (<= 2 slab reads total, preserving goldleaf-ADR-054 Theorem C). */
+  private static final int MAX_VOXEL_DELTA_DEPTH = 1;
+  private static final int MAX_VOXEL_CHAIN_GUARD = 32;
+  private static final int SECTION_CACHE_LIMIT = 512;
 
   /** High-bit tag identifying an embedded octant slot inside a section slab. */
   private static final long BIT_BUNDLED = 1L << 62;
@@ -71,7 +89,10 @@ public final class LcpMerkleOctantPool {
       int sectionMode) {
 
     public boolean isFlatSection() {
-      return sectionMode == SEC_MODE_FLAT_PALETTE || sectionMode == SEC_MODE_RAW_PACKED;
+      return sectionMode == SEC_MODE_FLAT_PALETTE
+          || sectionMode == SEC_MODE_RAW_PACKED
+          || sectionMode == SEC_MODE_FLAT_RLE
+          || sectionMode == SEC_MODE_DOM_BITPLANE;
     }
   }
 
@@ -198,22 +219,113 @@ public final class LcpMerkleOctantPool {
         }
         return out;
       }
+      if (mode == SEC_MODE_FLAT_RLE || mode == SEC_MODE_DOM_BITPLANE) {
+        int[] full = decodeFlatAnchorSection(this);
+        return extractOctantMortonFromSection(full, octIdx);
+      }
       throw new LcpCorruptionException("Not a flat section mode: " + mode);
     }
   }
 
   private final LcpSlabPool pool;
+  private final Object boundaryCacheLock = new Object();
+  private final Map<Long, int[]> boundarySectionVoxelCache =
+      new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, int[]> eldest) {
+          return size() > MAX_BOUNDARY_VOXEL_CACHE;
+        }
+      };
+  private final Map<Long, ParsedSection> boundaryParsedSectionCache =
+      new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, ParsedSection> eldest) {
+          return size() > MAX_BOUNDARY_PARSED_CACHE;
+        }
+      };
   private final Map<Long, LcpArchiveFormat.Hash128> sectionVoxelHashByBlockId = new HashMap<>();
   private final Map<Long, long[]> chunkRootSectionsByBlockId = new HashMap<>();
+  private final Map<Long, long[][]> chunkRootTableCache = new HashMap<>(64);
+  private final Map<Long, int[]> recentSectionVoxels = new HashMap<>(128);
   private long inlineUniformOctants;
   private long pooledNonUniformOctants;
   private long starDeltaSectionsEmitted;
+  private long voxelDelta4dSectionsEmitted;
   private long fullAnchorSectionsEmitted;
   private long flatPaletteSectionsEmitted;
+  private long flatRleSectionsEmitted;
+  private long domBitplaneSectionsEmitted;
   private long rawPackedSectionsEmitted;
 
   public LcpMerkleOctantPool(LcpSlabPool pool) {
     this.pool = Objects.requireNonNull(pool, "pool");
+  }
+
+  /** Clears all bounded read-through boundary and table caches (called on compaction and close, {@code S-002}). */
+  public void clearReadCaches() {
+    synchronized (boundaryCacheLock) {
+      boundarySectionVoxelCache.clear();
+      boundaryParsedSectionCache.clear();
+      chunkRootTableCache.clear();
+      chunkRootSectionsByBlockId.clear();
+      recentSectionVoxels.clear();
+    }
+  }
+
+  private int[] getCachedBoundarySectionVoxels(long secId) {
+    if (pool.locationOf(secId) == null) {
+      return null;
+    }
+    synchronized (boundaryCacheLock) {
+      return boundarySectionVoxelCache.get(secId);
+    }
+  }
+
+  private void putCachedBoundarySectionVoxels(long secId, int[] voxels) {
+    synchronized (boundaryCacheLock) {
+      boundarySectionVoxelCache.put(secId, voxels);
+    }
+  }
+
+  private ParsedSection getCachedBoundaryParsedSection(long secId) {
+    if (pool.locationOf(secId) == null) {
+      return null;
+    }
+    synchronized (boundaryCacheLock) {
+      return boundaryParsedSectionCache.get(secId);
+    }
+  }
+
+  private void putCachedBoundaryParsedSection(long secId, ParsedSection parsed) {
+    synchronized (boundaryCacheLock) {
+      boundaryParsedSectionCache.put(secId, parsed);
+    }
+  }
+
+  /** Returns {@code true} iff {@code chunkRootRef} addresses a slot inside a packed {@code ChunkRootTable}. */
+  public static boolean isPackedChunkRootRef(long chunkRootRef) {
+    return chunkRootRef > 0L && (chunkRootRef & BIT_PACKED_CHUNK_ROOT) != 0L;
+  }
+
+  /** Extracts the underlying physical slab block ID for either a standalone or packed chunk root ref. */
+  public static long chunkRootSlabBlockId(long chunkRootRef) {
+    return isPackedChunkRootRef(chunkRootRef) ? (chunkRootRef & CHUNK_ROOT_SLAB_ID_MASK) : chunkRootRef;
+  }
+
+  /** Extracts the slot index within a packed {@code ChunkRootTable} slab (0 for standalone roots). */
+  public static int chunkRootSlotIndex(long chunkRootRef) {
+    return isPackedChunkRootRef(chunkRootRef) ? (int) ((chunkRootRef >>> 48) & 0x3FFFL) : 0;
+  }
+
+  /** Encodes a positive bit-62 tagged reference to {@code slotIdx} inside {@code tableSlabBlockId}. */
+  public static long packedChunkRootRef(long tableSlabBlockId, int slotIdx) {
+    if (tableSlabBlockId <= 0L || (tableSlabBlockId & ~CHUNK_ROOT_SLAB_ID_MASK) != 0L) {
+      throw new IllegalArgumentException("tableSlabBlockId out of 48-bit range: " + tableSlabBlockId);
+    }
+    if (slotIdx < 0 || slotIdx > 0x3FFF) {
+      throw new IllegalArgumentException("slotIdx out of 14-bit range: " + slotIdx);
+    }
+    return BIT_PACKED_CHUNK_ROOT | ((long) slotIdx << 48) | tableSlabBlockId;
   }
 
   /** Encodes an inline negative uniform ref for a non-negative {@code globalStateId}. */
@@ -419,6 +531,9 @@ public final class LcpMerkleOctantPool {
       long secId = slabBlockId(octantRef);
       int octIdx = bundleSlotIndex(octantRef);
       ParsedSection parsed = readParsedSection(secId, false);
+      if (parsed.mode() == SEC_MODE_VOXEL_DELTA_4D) {
+        return extractOctantMortonFromSection(decodeSection(secId), octIdx);
+      }
       return parsed.decodeFlatOctantStrict(octIdx);
     }
     LcpSlabPool.DecodedSlab slab = pool.readSlab(octantRef);
@@ -574,13 +689,46 @@ public final class LcpMerkleOctantPool {
     }
     byte[] fullMerklePayload = encodeFullSectionPayload(fullLocalRefs, fullEmbedded, merkleHash);
 
-    // Build Candidate 2: Star-anchored CoW delta against starAnchorSectionId (<= 2 reads).
+    // Build full-anchor candidates first so deltas compete against the true best full anchor.
+    byte[] bestFullPayload = fullMerklePayload;
+    int winningFullMode = SEC_MODE_FULL_RLE;
+
+    byte[] flatRlePayload = tryEncodeFlatRleSection(sectionVoxels, merkleHash);
+    if (flatRlePayload != null && flatRlePayload.length < bestFullPayload.length) {
+      bestFullPayload = flatRlePayload;
+      winningFullMode = SEC_MODE_FLAT_RLE;
+    }
+
+    byte[] domBitplanePayload = tryEncodeDomBitplaneSection(sectionVoxels, merkleHash);
+    if (domBitplanePayload != null && domBitplanePayload.length < bestFullPayload.length) {
+      bestFullPayload = domBitplanePayload;
+      winningFullMode = SEC_MODE_DOM_BITPLANE;
+    }
+
+    byte[] flatPayload = tryEncodeFlatPaletteSection(octants, merkleHash);
+    if (flatPayload != null && flatPayload.length < bestFullPayload.length) {
+      bestFullPayload = flatPayload;
+      winningFullMode = SEC_MODE_FLAT_PALETTE;
+    }
+
+    byte[] rawPayload = encodeRawPackedSection(octants, merkleHash);
+    if (rawPayload.length < bestFullPayload.length) {
+      bestFullPayload = rawPayload;
+      winningFullMode = SEC_MODE_RAW_PACKED;
+    }
+
+    // Build 1-hop delta candidates (<= 2 slab reads total, preserving goldleaf-ADR-054 Theorem C):
+    // (a) STAR_DELTA (for FULL_RLE anchors) and (b) sparse RLE-coalesced VoxelDelta4D against root.
+    byte[] bestDeltaPayload = null;
+    long bestDeltaParentId = 0L;
+    int bestDeltaMode = -1;
+
     if (starAnchorSectionId > 0L) {
       ParsedSection baseParsed = readParsedSection(starAnchorSectionId, false);
-      long trueAnchorId =
-          baseParsed.starAnchorBlockId() > 0L ? baseParsed.starAnchorBlockId() : starAnchorSectionId;
+      long trueAnchorId = resolveRootSectionAnchorId(starAnchorSectionId, baseParsed);
       ParsedSection anchorParsed =
           trueAnchorId == starAnchorSectionId ? baseParsed : readParsedSection(trueAnchorId, false);
+
       if (anchorParsed.mode() == SEC_MODE_FULL_RLE) {
         long dirtyMask = 0L;
         int dirtyCount = 0;
@@ -625,52 +773,77 @@ public final class LcpMerkleOctantPool {
           return trueAnchorId;
         }
         if (dirtyCount <= LcpArchiveFormat.MAX_STAR_DELTA_OCTANTS) {
-          byte[] deltaPayload =
+          bestDeltaPayload =
               encodeStarDeltaSectionPayload(
                   trueAnchorId, dirtyMask, dirtyRefs, deltaEmbedded, merkleHash);
-          if (deltaPayload.length
-              <= fullMerklePayload.length * LcpArchiveFormat.MAX_DELTA_ANCHOR_RATIO) {
-            starDeltaSectionsEmitted++;
-            long id =
-                pool.putSlab(
-                    LcpArchiveFormat.LAYER_VOXEL,
-                    LcpArchiveFormat.CODEC_MERKLE_SECTION,
-                    trueAnchorId,
-                    0,
-                    deltaPayload);
-            sectionVoxelHashByBlockId.put(id, voxelHash);
-            return id;
-          }
+          bestDeltaParentId = trueAnchorId;
+          bestDeltaMode = SEC_MODE_STAR_DELTA;
         }
+      }
+
+      // Sparse RLE-coalesced VoxelDelta4D against 1-hop root anchor (<= 2 slab reads).
+      int[] rootVoxels = getOrDecodeSectionVoxels(trueAnchorId);
+      long rootDirtyMask = computeDirtyOctantMask(rootVoxels, sectionVoxels);
+      if (rootDirtyMask == 0L) {
+        return trueAnchorId;
+      }
+      if (Long.bitCount(rootDirtyMask) <= LcpArchiveFormat.MAX_STAR_DELTA_OCTANTS) {
+        byte[] vd = LcpDictNbtCodec.encodeVoxelDelta4D(rootVoxels, sectionVoxels);
+        byte[] starVoxelPayload =
+            encodeVoxelDelta4dSectionPayload(trueAnchorId, rootDirtyMask, vd, merkleHash);
+        if (bestDeltaPayload == null || starVoxelPayload.length < bestDeltaPayload.length) {
+          bestDeltaPayload = starVoxelPayload;
+          bestDeltaParentId = trueAnchorId;
+          bestDeltaMode = SEC_MODE_VOXEL_DELTA_4D;
+        }
+      }
+
+      boolean fitsWithinAlignedFull =
+          bestDeltaMode == SEC_MODE_VOXEL_DELTA_4D
+              && LcpArchiveFormat.alignSlabSize(
+                      LcpArchiveFormat.SLAB_HEADER_BYTES + bestDeltaPayload.length)
+                  <= LcpArchiveFormat.alignSlabSize(
+                      LcpArchiveFormat.SLAB_HEADER_BYTES + bestFullPayload.length);
+      if (bestDeltaPayload != null
+          && (bestDeltaPayload.length
+                  <= bestFullPayload.length * LcpArchiveFormat.MAX_DELTA_ANCHOR_RATIO
+              || fitsWithinAlignedFull)) {
+        starDeltaSectionsEmitted++;
+        if (bestDeltaMode == SEC_MODE_VOXEL_DELTA_4D) {
+          voxelDelta4dSectionsEmitted++;
+        }
+        long id =
+            pool.putSlab(
+                LcpArchiveFormat.LAYER_VOXEL,
+                LcpArchiveFormat.CODEC_MERKLE_SECTION,
+                bestDeltaParentId,
+                0,
+                bestDeltaPayload);
+        sectionVoxelHashByBlockId.put(id, voxelHash);
+        cacheSectionVoxels(id, sectionVoxels);
+        return id;
       }
     }
 
-    // Build Candidate 3 (FLAT_PALETTE) and Candidate 4 (RAW_PACKED) for minimax section dominance.
-    byte[] bestPayload = fullMerklePayload;
-    int winningMode = SEC_MODE_FULL_RLE;
-
-    byte[] flatPayload = tryEncodeFlatPaletteSection(octants, merkleHash);
-    if (flatPayload != null && flatPayload.length < bestPayload.length) {
-      bestPayload = flatPayload;
-      winningMode = SEC_MODE_FLAT_PALETTE;
-    }
-
-    byte[] rawPayload = encodeRawPackedSection(octants, merkleHash);
-    if (rawPayload.length < bestPayload.length) {
-      bestPayload = rawPayload;
-      winningMode = SEC_MODE_RAW_PACKED;
-    }
-
     fullAnchorSectionsEmitted++;
-    if (winningMode == SEC_MODE_FLAT_PALETTE) {
+    if (winningFullMode == SEC_MODE_FLAT_PALETTE) {
       flatPaletteSectionsEmitted++;
-    } else if (winningMode == SEC_MODE_RAW_PACKED) {
+    } else if (winningFullMode == SEC_MODE_FLAT_RLE) {
+      flatRleSectionsEmitted++;
+    } else if (winningFullMode == SEC_MODE_DOM_BITPLANE) {
+      domBitplaneSectionsEmitted++;
+    } else if (winningFullMode == SEC_MODE_RAW_PACKED) {
       rawPackedSectionsEmitted++;
     }
     long id =
         pool.putSlab(
-            LcpArchiveFormat.LAYER_VOXEL, LcpArchiveFormat.CODEC_MERKLE_SECTION, 0L, 0, bestPayload);
+            LcpArchiveFormat.LAYER_VOXEL,
+            LcpArchiveFormat.CODEC_MERKLE_SECTION,
+            0L,
+            0,
+            bestFullPayload);
     sectionVoxelHashByBlockId.put(id, voxelHash);
+    cacheSectionVoxels(id, sectionVoxels);
     return id;
   }
 
@@ -1127,6 +1300,14 @@ public final class LcpMerkleOctantPool {
         }
         throw new LcpCorruptionException("Missing flat octant backing section blockId=" + secId);
       }
+      if (ps.mode() == SEC_MODE_VOXEL_DELTA_4D) {
+        LcpDictNbtCodec.applyVoxelDelta4D(
+            new int[SECTION_VOXELS],
+            ps.rawSlabPayload(),
+            ps.dataBaseOffset(),
+            ps.rawSlabPayload().length - ps.dataBaseOffset());
+        return;
+      }
       ps.decodeFlatOctantStrict(bundleSlotIndex(octantRef));
       return;
     }
@@ -1247,6 +1428,39 @@ public final class LcpMerkleOctantPool {
           sectionRef, mode, storedHash, 0L, octs, 0, null, dataBaseOffset, payload, null, minState, bitWidth);
     }
 
+    if (mode == SEC_MODE_VOXEL_DELTA_4D) {
+      long parentId = LcpArchiveFormat.readVarLong(buf);
+      if (buf.remaining() < 8) {
+        throw new LcpCorruptionException("Truncated VOXEL_DELTA_4D dirtyMask");
+      }
+      long dirtyMask = buf.getLong();
+      long[] octs = new long[SECTION_OCTANTS];
+      for (int o = 0; o < SECTION_OCTANTS; o++) {
+        if (((dirtyMask >>> o) & 1L) != 0L) {
+          octs[o] = flatOctantRef(sectionRef, o);
+        }
+      }
+      return new ParsedSection(
+          sectionRef, mode, storedHash, parentId, octs, 0, null, dataBaseOffset, payload, null, 0, 0);
+    }
+
+    if (mode == SEC_MODE_FLAT_RLE || mode == SEC_MODE_DOM_BITPLANE) {
+      int paletteSize = LcpArchiveFormat.readVarInt(buf);
+      if (paletteSize < 2 || paletteSize > MAX_FLAT_PALETTE_SIZE) {
+        throw new LcpCorruptionException("Invalid flat anchor paletteSize: " + paletteSize);
+      }
+      int[] palette = new int[paletteSize];
+      for (int p = 0; p < paletteSize; p++) {
+        palette[p] = LcpArchiveFormat.readVarInt(buf);
+      }
+      long[] octs = new long[SECTION_OCTANTS];
+      for (int o = 0; o < SECTION_OCTANTS; o++) {
+        octs[o] = flatOctantRef(sectionRef, o);
+      }
+      return new ParsedSection(
+          sectionRef, mode, storedHash, 0L, octs, 0, null, dataBaseOffset, payload, palette, 0, 0);
+    }
+
     throw new LcpCorruptionException("Unknown SectionMerkleNode mode: " + mode);
   }
 
@@ -1264,6 +1478,11 @@ public final class LcpMerkleOctantPool {
     if (parsed.mode() == SEC_MODE_RAW_PACKED) {
       int sliceBytes = (OCTANT_VOXELS * parsed.rawBitWidth() + 7) >>> 3;
       return parsed.dataBaseOffset() + slotIdx * (4 + sliceBytes) + 4;
+    }
+    if (parsed.mode() == SEC_MODE_VOXEL_DELTA_4D
+        || parsed.mode() == SEC_MODE_FLAT_RLE
+        || parsed.mode() == SEC_MODE_DOM_BITPLANE) {
+      return parsed.dataBaseOffset();
     }
     return parsed.slotPayloadOffset(slotIdx);
   }
@@ -1294,13 +1513,54 @@ public final class LcpMerkleOctantPool {
       return new DecodedSectionNode(
           merged, parsed.merkleHash64(), parsed.starAnchorBlockId(), 2, SEC_MODE_STAR_DELTA);
     }
+    if (parsed.mode() == SEC_MODE_VOXEL_DELTA_4D) {
+      List<ParsedSection> chain = collectVoxelDeltaChain(parsed, false);
+      ParsedSection root = chain.get(chain.size() - 1);
+      long[] merged = Arrays.copyOf(root.octantRefs(), SECTION_OCTANTS);
+      for (int idx = chain.size() - 2; idx >= 0; idx--) {
+        ParsedSection step = chain.get(idx);
+        for (int o = 0; o < SECTION_OCTANTS; o++) {
+          if (step.octantRefs()[o] != 0L) {
+            merged[o] = step.octantRefs()[o];
+          }
+        }
+      }
+      return new DecodedSectionNode(
+          merged, parsed.merkleHash64(), parsed.starAnchorBlockId(), chain.size(), SEC_MODE_VOXEL_DELTA_4D);
+    }
+    if (parsed.mode() == SEC_MODE_FLAT_RLE || parsed.mode() == SEC_MODE_DOM_BITPLANE) {
+      int[] full = decodeFlatAnchorSection(parsed);
+      long[] octs = new long[SECTION_OCTANTS];
+      for (int o = 0; o < SECTION_OCTANTS; o++) {
+        int baseY = ((o >>> 4) & 3) << 2;
+        int baseZ = ((o >>> 2) & 3) << 2;
+        int baseX = (o & 3) << 2;
+        int first = full[(baseY << 8) | (baseZ << 4) | baseX];
+        boolean uniform = true;
+        for (int dy = 0; dy < 4 && uniform; dy++) {
+          int yOff = (baseY | dy) << 8;
+          for (int dz = 0; dz < 4 && uniform; dz++) {
+            int yzOff = yOff | ((baseZ | dz) << 4);
+            for (int dx = 0; dx < 4; dx++) {
+              if (full[yzOff | (baseX | dx)] != first) {
+                uniform = false;
+                break;
+              }
+            }
+          }
+        }
+        octs[o] = uniform ? inlineUniformRef(first) : flatOctantRef(sectionRef, o);
+      }
+      return new DecodedSectionNode(octs, parsed.merkleHash64(), 0L, 1, parsed.mode());
+    }
     return new DecodedSectionNode(
         parsed.octantRefs(), parsed.merkleHash64(), 0L, 1, parsed.mode());
   }
 
   /**
    * Decodes a full {@code 16x16x16} section strictly ({@code L_inf = 0}) in at most {@code 2}
-   * sequential slab reads ({@code 1} for full/flat sections, {@code 2} for star deltas).
+   * sequential slab reads ({@code 1} for full/flat sections, {@code 2} for star deltas,
+   * {@code <= 5} for dyadic {@code VoxelDelta4D}).
    */
   public int[] decodeSection(long sectionRef) throws IOException {
     int[] voxels = new int[SECTION_VOXELS];
@@ -1309,6 +1569,23 @@ public final class LcpMerkleOctantPool {
       return voxels;
     }
     ParsedSection parsed = readParsedSection(sectionRef, false);
+    if (parsed.mode() == SEC_MODE_FLAT_RLE || parsed.mode() == SEC_MODE_DOM_BITPLANE) {
+      return decodeFlatAnchorSection(parsed);
+    }
+    if (parsed.mode() == SEC_MODE_VOXEL_DELTA_4D) {
+      List<ParsedSection> chain = collectVoxelDeltaChain(parsed, false);
+      int[] baseVoxels = decodeSectionFromParsedRoot(chain.get(chain.size() - 1));
+      for (int idx = chain.size() - 2; idx >= 0; idx--) {
+        ParsedSection step = chain.get(idx);
+        baseVoxels =
+            LcpDictNbtCodec.applyVoxelDelta4D(
+                baseVoxels,
+                step.rawSlabPayload(),
+                step.dataBaseOffset(),
+                step.rawSlabPayload().length - step.dataBaseOffset());
+      }
+      return baseVoxels;
+    }
     if (parsed.mode() == SEC_MODE_FLAT_PALETTE || parsed.mode() == SEC_MODE_RAW_PACKED) {
       for (int oct = 0; oct < SECTION_OCTANTS; oct++) {
         scatterOctantIntoSection(voxels, oct, parsed.decodeFlatOctantStrict(oct));
@@ -1377,7 +1654,7 @@ public final class LcpMerkleOctantPool {
     long[] secondaryIds = new long[Math.max(16, primaryCount * 2)];
     int secondaryCount = 0;
     for (ParsedSection ps : parsedSections.values()) {
-      if (ps.mode() == SEC_MODE_STAR_DELTA) {
+      if (ps.mode() == SEC_MODE_STAR_DELTA || ps.mode() == SEC_MODE_VOXEL_DELTA_4D) {
         long anchorId = ps.starAnchorBlockId();
         if (anchorId > 0L && !parsedSections.containsKey(anchorId)) {
           if (secondaryCount == secondaryIds.length) {
@@ -1482,6 +1759,14 @@ public final class LcpMerkleOctantPool {
       ParsedSection parsed = parsedSections.get(ref);
       if (parsed == null) {
         throw new LcpCorruptionException("Missing section slab blockId=" + ref);
+      }
+      if (parsed.mode() == SEC_MODE_FLAT_RLE || parsed.mode() == SEC_MODE_DOM_BITPLANE) {
+        out[s] = decodeFlatAnchorSection(parsed);
+        continue;
+      }
+      if (parsed.mode() == SEC_MODE_VOXEL_DELTA_4D) {
+        out[s] = decodeVoxelDelta4dFromPrefetched(parsed, parsedSections, standaloneOctants);
+        continue;
       }
       int[] voxels = new int[SECTION_VOXELS];
       if (parsed.mode() == SEC_MODE_FLAT_PALETTE || parsed.mode() == SEC_MODE_RAW_PACKED) {
@@ -1602,6 +1887,60 @@ public final class LcpMerkleOctantPool {
       return voxels;
     }
     ParsedSection parsed = readParsedSection(sectionRef, true);
+    if (parsed.mode() == SEC_MODE_FLAT_RLE || parsed.mode() == SEC_MODE_DOM_BITPLANE) {
+      try {
+        return decodeFlatAnchorSection(parsed);
+      } catch (LcpCorruptionException ex) {
+        faults.add(
+            new LcpFault(
+                LcpArchiveFormat.LAYER_VOXEL,
+                worldId,
+                rx,
+                rz,
+                chunkLocalIdx,
+                sectionY,
+                -1,
+                epochId,
+                sectionRef,
+                ex.getMessage()));
+        return voxels;
+      }
+    }
+    if (parsed.mode() == SEC_MODE_VOXEL_DELTA_4D) {
+      // Try full strict decode first; if delta payload is corrupt, decode healthy parent anchor
+      // and quarantine strictly the octants marked dirty in the SEC-DED protected header (PITR-04).
+      try {
+        return decodeSection(sectionRef);
+      } catch (LcpCorruptionException ex) {
+        int[] parentVoxels =
+            decodeSectionResilient(
+                parsed.starAnchorBlockId(),
+                worldId,
+                rx,
+                rz,
+                chunkLocalIdx,
+                sectionY,
+                epochId,
+                faults);
+        for (int oct = 0; oct < SECTION_OCTANTS; oct++) {
+          if (parsed.octantRefs()[oct] != 0L) {
+            faults.add(
+                new LcpFault(
+                    LcpArchiveFormat.LAYER_VOXEL,
+                    worldId,
+                    rx,
+                    rz,
+                    chunkLocalIdx,
+                    sectionY,
+                    oct,
+                    epochId,
+                    sectionRef,
+                    ex.getMessage()));
+          }
+        }
+        return parentVoxels;
+      }
+    }
     if (parsed.mode() == SEC_MODE_FLAT_PALETTE || parsed.mode() == SEC_MODE_RAW_PACKED) {
       for (int oct = 0; oct < SECTION_OCTANTS; oct++) {
         try {
@@ -1777,29 +2116,80 @@ public final class LcpMerkleOctantPool {
             0L,
             0,
             out.toByteArray());
-    chunkRootSectionsByBlockId.put(id, Arrays.copyOf(sectionRefs, sectionRefs.length));
+    synchronized (boundaryCacheLock) {
+      chunkRootSectionsByBlockId.put(id, Arrays.copyOf(sectionRefs, sectionRefs.length));
+    }
     return id;
   }
 
-  /** Decodes a {@code ChunkMerkleRoot} into its array of section refs. */
-  public long[] decodeChunkRoot(long chunkRootId) throws IOException {
-    long[] cached = chunkRootSectionsByBlockId.get(chunkRootId);
-    if (cached != null && pool.locationOf(chunkRootId) != null) {
-      return Arrays.copyOf(cached, cached.length);
+  /**
+   * Packs {@code sectionRefsList} ({@code >= 1} chunks) into a single {@code CODEC_CHUNK_ROOT_TABLE}
+   * slab (or a standalone {@code CODEC_CHUNK_MERKLE_ROOT} when {@code size == 1}) and returns one
+   * positive reference per input chunk.
+   */
+  public long[] putChunkRootTable(List<long[]> sectionRefsList) throws IOException {
+    Objects.requireNonNull(sectionRefsList, "sectionRefsList");
+    if (sectionRefsList.isEmpty()) {
+      return new long[0];
     }
-    return decodeChunkRootFromSlab(pool.readSlab(chunkRootId));
+    if (sectionRefsList.size() == 1) {
+      return new long[] {putChunkRoot(sectionRefsList.get(0))};
+    }
+    if (sectionRefsList.size() > 0x3FFF) {
+      throw new IllegalArgumentException(
+          "ChunkRootTable entry count exceeds 16383: " + sectionRefsList.size());
+    }
+    ByteArrayOutputStream out = new ByteArrayOutputStream(sectionRefsList.size() * 24 + 8);
+    LcpArchiveFormat.writeVarInt(out, sectionRefsList.size());
+    long[][] copyTable = new long[sectionRefsList.size()][];
+    for (int idx = 0; idx < sectionRefsList.size(); idx++) {
+      long[] sectionRefs = sectionRefsList.get(idx);
+      if (sectionRefs == null || sectionRefs.length < 1 || sectionRefs.length > 64) {
+        throw new IllegalArgumentException("Invalid sectionCount in table slot " + idx);
+      }
+      copyTable[idx] = Arrays.copyOf(sectionRefs, sectionRefs.length);
+      writeChunkRootRle(out, sectionRefs);
+    }
+    long tableSlabId =
+        pool.putSlab(
+            LcpArchiveFormat.LAYER_VOXEL,
+            LcpArchiveFormat.CODEC_CHUNK_ROOT_TABLE,
+            0L,
+            0,
+            out.toByteArray());
+    cacheChunkRootTable(tableSlabId, copyTable);
+    long[] refs = new long[sectionRefsList.size()];
+    for (int idx = 0; idx < refs.length; idx++) {
+      refs[idx] = packedChunkRootRef(tableSlabId, idx);
+    }
+    return refs;
   }
 
-  /** Decodes an already-fetched {@code ChunkMerkleRoot} slab in RAM with zero disk I/O. */
-  long[] decodeChunkRootFromSlab(LcpSlabPool.DecodedSlab slab) throws LcpCorruptionException {
-    if (slab.codecKind() != LcpArchiveFormat.CODEC_CHUNK_MERKLE_ROOT) {
-      throw new LcpCorruptionException(
-          "Expected CODEC_CHUNK_MERKLE_ROOT for blockId="
-              + slab.sourceBlockId()
-              + ", got "
-              + slab.codecKind());
+  private void cacheChunkRootTable(long tableSlabId, long[][] table) {
+    synchronized (boundaryCacheLock) {
+      if (chunkRootTableCache.size() >= CHUNK_ROOT_TABLE_CACHE_LIMIT) {
+        chunkRootTableCache.clear();
+      }
+      chunkRootTableCache.put(tableSlabId, table);
     }
-    ByteBuffer buf = LcpArchiveFormat.wrapLe(slab.payload());
+  }
+
+  private static void writeChunkRootRle(ByteArrayOutputStream out, long[] sectionRefs) {
+    LcpArchiveFormat.writeVarInt(out, sectionRefs.length);
+    int i = 0;
+    while (i < sectionRefs.length) {
+      long ref = sectionRefs[i];
+      int run = 1;
+      while (i + run < sectionRefs.length && sectionRefs[i + run] == ref) {
+        run++;
+      }
+      LcpArchiveFormat.writeVarInt(out, run);
+      LcpArchiveFormat.writeZigZagVarLong(out, ref);
+      i += run;
+    }
+  }
+
+  private static long[] readChunkRootRle(ByteBuffer buf) throws LcpCorruptionException {
     int sectionCount = LcpArchiveFormat.readVarInt(buf);
     if (sectionCount < 1 || sectionCount > 64) {
       throw new LcpCorruptionException("Invalid ChunkMerkleRoot sectionCount: " + sectionCount);
@@ -1817,6 +2207,76 @@ public final class LcpMerkleOctantPool {
       }
     }
     return refs;
+  }
+
+  /** Decodes a {@code ChunkMerkleRoot} or packed {@code ChunkRootTable} entry into its section refs. */
+  public long[] decodeChunkRoot(long chunkRootId) throws IOException {
+    if (isPackedChunkRootRef(chunkRootId)) {
+      long tableSlabId = chunkRootSlabBlockId(chunkRootId);
+      int slotIdx = chunkRootSlotIndex(chunkRootId);
+      long[][] cachedTable;
+      synchronized (boundaryCacheLock) {
+        cachedTable = chunkRootTableCache.get(tableSlabId);
+      }
+      if (cachedTable == null || pool.locationOf(tableSlabId) == null) {
+        cachedTable = decodeChunkRootTableFromSlab(pool.readSlab(tableSlabId));
+        cacheChunkRootTable(tableSlabId, cachedTable);
+      }
+      if (slotIdx < 0 || slotIdx >= cachedTable.length) {
+        throw new LcpCorruptionException(
+            "Packed ChunkRootTable slot out of bounds: slot="
+                + slotIdx
+                + " size="
+                + cachedTable.length
+                + " tableSlabId="
+                + tableSlabId);
+      }
+      return Arrays.copyOf(cachedTable[slotIdx], cachedTable[slotIdx].length);
+    }
+    long[] cached;
+    synchronized (boundaryCacheLock) {
+      cached = chunkRootSectionsByBlockId.get(chunkRootId);
+    }
+    if (cached != null && pool.locationOf(chunkRootId) != null) {
+      return Arrays.copyOf(cached, cached.length);
+    }
+    return decodeChunkRootFromSlab(pool.readSlab(chunkRootId));
+  }
+
+  /** Decodes an already-fetched {@code ChunkRootTable} slab in RAM with zero disk I/O. */
+  long[][] decodeChunkRootTableFromSlab(LcpSlabPool.DecodedSlab slab) throws LcpCorruptionException {
+    if (slab.codecKind() != LcpArchiveFormat.CODEC_CHUNK_ROOT_TABLE) {
+      throw new LcpCorruptionException(
+          "Expected CODEC_CHUNK_ROOT_TABLE for blockId="
+              + slab.sourceBlockId()
+              + ", got "
+              + slab.codecKind());
+    }
+    ByteBuffer buf = LcpArchiveFormat.wrapLe(slab.payload());
+    int entryCount = LcpArchiveFormat.readVarInt(buf);
+    if (entryCount < 1 || entryCount > 0x3FFF) {
+      throw new LcpCorruptionException("Invalid ChunkRootTable entryCount: " + entryCount);
+    }
+    long[][] table = new long[entryCount][];
+    for (int i = 0; i < entryCount; i++) {
+      table[i] = readChunkRootRle(buf);
+    }
+    if (buf.hasRemaining()) {
+      throw new LcpCorruptionException("Trailing bytes in CODEC_CHUNK_ROOT_TABLE payload");
+    }
+    return table;
+  }
+
+  /** Decodes an already-fetched {@code ChunkMerkleRoot} slab in RAM with zero disk I/O. */
+  long[] decodeChunkRootFromSlab(LcpSlabPool.DecodedSlab slab) throws LcpCorruptionException {
+    if (slab.codecKind() != LcpArchiveFormat.CODEC_CHUNK_MERKLE_ROOT) {
+      throw new LcpCorruptionException(
+          "Expected CODEC_CHUNK_MERKLE_ROOT for blockId="
+              + slab.sourceBlockId()
+              + ", got "
+              + slab.codecKind());
+    }
+    return readChunkRootRle(LcpArchiveFormat.wrapLe(slab.payload()));
   }
 
   /**
@@ -1845,6 +2305,12 @@ public final class LcpMerkleOctantPool {
       return true;
     }
     if (isInlineUniform(octRefA) || isInlineUniform(octRefB)) {
+      if (isInlineUniform(octRefA) && isFlatOctantRef(octRefB)) {
+        return isUniformMorton(decodeOctantMorton(octRefB), uniformStateId(octRefA));
+      }
+      if (isInlineUniform(octRefB) && isFlatOctantRef(octRefA)) {
+        return isUniformMorton(decodeOctantMorton(octRefA), uniformStateId(octRefB));
+      }
       return false;
     }
     if (isBundledOctantRef(octRefA) && isBundledOctantRef(octRefB)) {
@@ -1909,9 +2375,31 @@ public final class LcpMerkleOctantPool {
       if (cached != null) {
         return cached;
       }
+      ParsedSection shared = owner.getCachedBoundaryParsedSection(sectionRef);
+      if (shared != null) {
+        parsedSections.put(sectionRef, shared);
+        return shared;
+      }
       ParsedSection parsed = owner.readParsedSection(sectionRef, false);
       parsedSections.put(sectionRef, parsed);
+      owner.putCachedBoundaryParsedSection(sectionRef, parsed);
       return parsed;
+    }
+
+    private int[] getOrDecodeFullSectionForBoundary(long secId, ParsedSection ps)
+        throws IOException {
+      int[] cached = owner.getCachedBoundarySectionVoxels(secId);
+      if (cached != null) {
+        return cached;
+      }
+      int[] decoded;
+      if (ps.mode() == SEC_MODE_FLAT_RLE || ps.mode() == SEC_MODE_DOM_BITPLANE) {
+        decoded = decodeFlatAnchorSection(ps);
+      } else {
+        decoded = owner.decodeSection(secId);
+      }
+      owner.putCachedBoundarySectionVoxels(secId, decoded);
+      return decoded;
     }
 
     private long resolveOctantRefForSection(long secRef, int octIdx) throws IOException {
@@ -1931,6 +2419,25 @@ public final class LcpMerkleOctantPool {
         }
         return anchor.octantRefs()[octIdx];
       }
+      if (parsed.mode() == SEC_MODE_VOXEL_DELTA_4D) {
+        ParsedSection cur = parsed;
+        Set<Long> visited = new HashSet<>(8);
+        for (int hop = 0; hop <= MAX_VOXEL_CHAIN_GUARD; hop++) {
+          if (!visited.add(cur.sectionBlockId())) {
+            throw new LcpCorruptionException(
+                "Cycle detected in VOXEL_DELTA_4D chain at blockId=" + cur.sectionBlockId());
+          }
+          long deltaRef = cur.octantRefs()[octIdx];
+          if (deltaRef != 0L) {
+            return deltaRef;
+          }
+          if (cur.mode() != SEC_MODE_VOXEL_DELTA_4D || cur.starAnchorBlockId() <= 0L) {
+            return cur.octantRefs()[octIdx];
+          }
+          cur = getParsedSection(cur.starAnchorBlockId());
+        }
+        throw new LcpCorruptionException("VOXEL_DELTA_4D chain exceeded max depth at " + secRef);
+      }
       return parsed.octantRefs()[octIdx];
     }
 
@@ -1945,8 +2452,17 @@ public final class LcpMerkleOctantPool {
         morton =
             owner.decodeOctantPayloadBytes(ps.extractSlotPayloadStrict(bundleSlotIndex(octRef)));
       } else if (isFlatOctantRef(octRef)) {
-        ParsedSection ps = getParsedSection(slabBlockId(octRef));
-        morton = ps.decodeFlatOctantStrict(bundleSlotIndex(octRef));
+        long secId = slabBlockId(octRef);
+        ParsedSection ps = getParsedSection(secId);
+        if (ps.mode() == SEC_MODE_VOXEL_DELTA_4D
+            || ps.mode() == SEC_MODE_FLAT_RLE
+            || ps.mode() == SEC_MODE_DOM_BITPLANE) {
+          morton =
+              extractOctantMortonFromSection(
+                  getOrDecodeFullSectionForBoundary(secId, ps), bundleSlotIndex(octRef));
+        } else {
+          morton = ps.decodeFlatOctantStrict(bundleSlotIndex(octRef));
+        }
       } else {
         morton = owner.decodeOctantMorton(octRef);
       }
@@ -1971,6 +2487,18 @@ public final class LcpMerkleOctantPool {
         return uniformStateId(secRef);
       }
       int ly = Math.floorMod(y, 16);
+      int[] flatVoxels = owner.getCachedBoundarySectionVoxels(secRef);
+      if (flatVoxels != null) {
+        return flatVoxels[(ly << 8) | ((lz & 15) << 4) | (lx & 15)];
+      }
+      ParsedSection ps = getParsedSection(secRef);
+      int mode = ps.mode();
+      if (mode == SEC_MODE_FLAT_RLE
+          || mode == SEC_MODE_DOM_BITPLANE
+          || mode == SEC_MODE_VOXEL_DELTA_4D) {
+        flatVoxels = getOrDecodeFullSectionForBoundary(secRef, ps);
+        return flatVoxels[(ly << 8) | ((lz & 15) << 4) | (lx & 15)];
+      }
       int octIdx = octantIndex(lx & 15, ly, lz & 15);
       long octRef = resolveOctantRefForSection(secRef, octIdx);
       if (isInlineUniform(octRef)) {
@@ -2009,6 +2537,12 @@ public final class LcpMerkleOctantPool {
         return true;
       }
       if (isInlineUniform(octA) || isInlineUniform(octB)) {
+        if (isInlineUniform(octA) && isFlatOctantRef(octB)) {
+          return isUniformMorton(getDecodedOctantMorton(octB), uniformStateId(octA));
+        }
+        if (isInlineUniform(octB) && isFlatOctantRef(octA)) {
+          return isUniformMorton(getDecodedOctantMorton(octA), uniformStateId(octB));
+        }
         return false;
       }
       if (isBundledOctantRef(octA) && isBundledOctantRef(octB)) {
@@ -2024,7 +2558,26 @@ public final class LcpMerkleOctantPool {
 
   /** Marks all pool block IDs transitively reachable from {@code chunkRootId} for compaction. */
   public void collectReachableBlockIds(long chunkRootId, Set<Long> liveIds) throws IOException {
-    if (chunkRootId <= 0L || !liveIds.add(chunkRootId)) {
+    collectReachableBlockIds(chunkRootId, liveIds, null);
+  }
+
+  /**
+   * Collects all physical slab block IDs reachable from {@code chunkRootId} (unwrapping packed
+   * {@code ChunkRootTable} refs so {@code liveIds} strictly contains physical slab IDs, {@code S-002}).
+   */
+  public void collectReachableBlockIds(
+      long chunkRootId, Set<Long> liveIds, Set<Long> visitedRootRefs) throws IOException {
+    if (chunkRootId <= 0L) {
+      return;
+    }
+    if (visitedRootRefs != null) {
+      if (!visitedRootRefs.add(chunkRootId)) {
+        return;
+      }
+      liveIds.add(chunkRootSlabBlockId(chunkRootId));
+    } else if (isPackedChunkRootRef(chunkRootId)) {
+      liveIds.add(chunkRootSlabBlockId(chunkRootId));
+    } else if (!liveIds.add(chunkRootId)) {
       return;
     }
     long[] secRefs = decodeChunkRoot(chunkRootId);
@@ -2034,6 +2587,23 @@ public final class LcpMerkleOctantPool {
         continue;
       }
       liveIds.add(secRef);
+      ParsedSection ps = readParsedSection(secRef, false);
+      if (ps.mode() == SEC_MODE_VOXEL_DELTA_4D) {
+        List<ParsedSection> chain = collectVoxelDeltaChain(ps, false);
+        for (ParsedSection step : chain) {
+          liveIds.add(step.sectionBlockId());
+          if (step.starAnchorBlockId() > 0L) {
+            liveIds.add(step.starAnchorBlockId());
+          }
+          for (long octRef : step.octantRefs()) {
+            long backingId = slabBlockId(octRef);
+            if (backingId > 0L) {
+              liveIds.add(backingId);
+            }
+          }
+        }
+        continue;
+      }
       DecodedSectionNode node = decodeSectionNode(secRef);
       if (node.starAnchorBlockId() > 0L) {
         liveIds.add(node.starAnchorBlockId());
@@ -2045,6 +2615,435 @@ public final class LcpMerkleOctantPool {
         }
       }
     }
+  }
+
+  private void cacheSectionVoxels(long blockId, int[] sectionVoxels) {
+    synchronized (boundaryCacheLock) {
+      if (recentSectionVoxels.size() >= SECTION_CACHE_LIMIT) {
+        recentSectionVoxels.clear();
+      }
+      recentSectionVoxels.put(blockId, Arrays.copyOf(sectionVoxels, SECTION_VOXELS));
+    }
+  }
+
+  private int[] getOrDecodeSectionVoxels(long sectionId) throws IOException {
+    int[] cached;
+    synchronized (boundaryCacheLock) {
+      cached = recentSectionVoxels.get(sectionId);
+    }
+    if (cached != null && pool.locationOf(sectionId) != null) {
+      return cached;
+    }
+    int[] decoded = decodeSection(sectionId);
+    cacheSectionVoxels(sectionId, decoded);
+    return decoded;
+  }
+
+  private long resolveRootSectionAnchorId(long sectionId, ParsedSection parsed) throws IOException {
+    if (parsed.starAnchorBlockId() <= 0L) {
+      return sectionId;
+    }
+    if (parsed.mode() == SEC_MODE_STAR_DELTA) {
+      return parsed.starAnchorBlockId();
+    }
+    List<ParsedSection> chain = collectVoxelDeltaChain(parsed, false);
+    return chain.get(chain.size() - 1).sectionBlockId();
+  }
+
+  private List<ParsedSection> collectVoxelDeltaChain(
+      ParsedSection leaf, boolean allowTier4Recovery) throws IOException {
+    List<ParsedSection> chain = new ArrayList<>(6);
+    Set<Long> visited = new HashSet<>(8);
+    ParsedSection cur = leaf;
+    while (true) {
+      if (!visited.add(cur.sectionBlockId())) {
+        throw new LcpCorruptionException(
+            "Cycle detected in VOXEL_DELTA_4D chain at blockId=" + cur.sectionBlockId());
+      }
+      chain.add(cur);
+      if (cur.mode() != SEC_MODE_VOXEL_DELTA_4D || cur.starAnchorBlockId() <= 0L) {
+        break;
+      }
+      if (chain.size() > MAX_VOXEL_CHAIN_GUARD) {
+        throw new LcpCorruptionException(
+            "VOXEL_DELTA_4D chain exceeded max depth at blockId=" + leaf.sectionBlockId());
+      }
+      cur = readParsedSection(cur.starAnchorBlockId(), allowTier4Recovery);
+    }
+    return chain;
+  }
+
+  private int[] decodeSectionFromParsedRoot(ParsedSection root) throws IOException {
+    if (root.mode() == SEC_MODE_FLAT_RLE || root.mode() == SEC_MODE_DOM_BITPLANE) {
+      return decodeFlatAnchorSection(root);
+    }
+    if (root.mode() == SEC_MODE_FLAT_PALETTE || root.mode() == SEC_MODE_RAW_PACKED) {
+      int[] voxels = new int[SECTION_VOXELS];
+      for (int oct = 0; oct < SECTION_OCTANTS; oct++) {
+        scatterOctantIntoSection(voxels, oct, root.decodeFlatOctantStrict(oct));
+      }
+      return voxels;
+    }
+    return decodeSection(root.sectionBlockId());
+  }
+
+  private int[] decodeVoxelDelta4dFromPrefetched(
+      ParsedSection leaf,
+      Map<Long, ParsedSection> parsedSections,
+      Map<Long, LcpSlabPool.DecodedSlab> standaloneOctants)
+      throws IOException {
+    List<ParsedSection> chain = new ArrayList<>(6);
+    Set<Long> visited = new HashSet<>(8);
+    ParsedSection cur = leaf;
+    while (true) {
+      if (!visited.add(cur.sectionBlockId())) {
+        throw new LcpCorruptionException(
+            "Cycle detected in VOXEL_DELTA_4D chain at blockId=" + cur.sectionBlockId());
+      }
+      chain.add(cur);
+      if (cur.mode() != SEC_MODE_VOXEL_DELTA_4D || cur.starAnchorBlockId() <= 0L) {
+        break;
+      }
+      if (chain.size() > MAX_VOXEL_CHAIN_GUARD) {
+        throw new LcpCorruptionException(
+            "VOXEL_DELTA_4D chain exceeded max depth at blockId=" + leaf.sectionBlockId());
+      }
+      ParsedSection parent = parsedSections.get(cur.starAnchorBlockId());
+      if (parent == null) {
+        parent = readParsedSection(cur.starAnchorBlockId(), false);
+        parsedSections.put(cur.starAnchorBlockId(), parent);
+      }
+      cur = parent;
+    }
+    ParsedSection root = chain.get(chain.size() - 1);
+    int[] voxels;
+    if (root.mode() == SEC_MODE_FLAT_RLE || root.mode() == SEC_MODE_DOM_BITPLANE) {
+      voxels = decodeFlatAnchorSection(root);
+    } else if (root.mode() == SEC_MODE_FLAT_PALETTE || root.mode() == SEC_MODE_RAW_PACKED) {
+      voxels = new int[SECTION_VOXELS];
+      for (int oct = 0; oct < SECTION_OCTANTS; oct++) {
+        scatterOctantIntoSection(voxels, oct, root.decodeFlatOctantStrict(oct));
+      }
+    } else if (root.mode() == SEC_MODE_FULL_RLE) {
+      voxels = new int[SECTION_VOXELS];
+      for (int oct = 0; oct < SECTION_OCTANTS; oct++) {
+        scatterOctantIntoSection(
+            voxels,
+            oct,
+            decodeOctantFromPrefetched(root.octantRefs()[oct], parsedSections, standaloneOctants));
+      }
+    } else {
+      voxels = decodeSection(root.sectionBlockId());
+    }
+    for (int idx = chain.size() - 2; idx >= 0; idx--) {
+      ParsedSection step = chain.get(idx);
+      voxels =
+          LcpDictNbtCodec.applyVoxelDelta4D(
+              voxels,
+              step.rawSlabPayload(),
+              step.dataBaseOffset(),
+              step.rawSlabPayload().length - step.dataBaseOffset());
+    }
+    return voxels;
+  }
+
+  private static long computeDirtyOctantMask(int[] baseVoxels, int[] targetVoxels) {
+    long mask = 0L;
+    for (int yzx = 0; yzx < SECTION_VOXELS; yzx++) {
+      if (baseVoxels[yzx] != targetVoxels[yzx]) {
+        int y = (yzx >>> 8) & 15;
+        int z = (yzx >>> 4) & 15;
+        int x = yzx & 15;
+        mask |= (1L << octantIndex(x, y, z));
+      }
+    }
+    return mask;
+  }
+
+  private static int[] extractOctantMortonFromSection(int[] voxels, int octIdx) {
+    int[] out = new int[OCTANT_VOXELS];
+    int baseY = ((octIdx >>> 4) & 3) << 2;
+    int baseZ = ((octIdx >>> 2) & 3) << 2;
+    int baseX = (octIdx & 3) << 2;
+    for (int m = 0; m < OCTANT_VOXELS; m++) {
+      int lx = baseX | LcpArchiveFormat.mortonX(m);
+      int ly = baseY | LcpArchiveFormat.mortonY(m);
+      int lz = baseZ | LcpArchiveFormat.mortonZ(m);
+      out[m] = voxels[(ly << 8) | (lz << 4) | lx];
+    }
+    return out;
+  }
+
+  private static byte[] encodeVoxelDelta4dSectionPayload(
+      long parentId, long dirtyMask, byte[] voxelDeltaBytes, long merkleHash) {
+    ByteArrayOutputStream ctrl = new ByteArrayOutputStream(32);
+    ctrl.write(SEC_MODE_VOXEL_DELTA_4D);
+    LcpArchiveFormat.writeLeLong(ctrl, merkleHash);
+    LcpArchiveFormat.writeVarLong(ctrl, parentId);
+    LcpArchiveFormat.writeLeLong(ctrl, dirtyMask);
+    ByteArrayOutputStream out = new ByteArrayOutputStream(ctrl.size() + 32 + voxelDeltaBytes.length);
+    writeSecDedBlob(out, ctrl.toByteArray());
+    out.write(voxelDeltaBytes, 0, voxelDeltaBytes.length);
+    return out.toByteArray();
+  }
+
+  private static byte[] tryEncodeFlatRleSection(int[] sectionVoxels, long merkleHash) {
+    Map<Integer, Integer> stateToIdx = new LinkedHashMap<>();
+    int[] palette = new int[MAX_FLAT_PALETTE_SIZE];
+    int paletteSize = 0;
+    for (int i = 0; i < SECTION_VOXELS; i++) {
+      int st = sectionVoxels[i];
+      if (!stateToIdx.containsKey(st)) {
+        if (paletteSize >= MAX_FLAT_PALETTE_SIZE) {
+          return null;
+        }
+        stateToIdx.put(st, paletteSize);
+        palette[paletteSize++] = st;
+      }
+    }
+    if (paletteSize < 2) {
+      return null;
+    }
+    ByteArrayOutputStream ctrl = new ByteArrayOutputStream(16 + paletteSize * 2);
+    ctrl.write(SEC_MODE_FLAT_RLE);
+    LcpArchiveFormat.writeLeLong(ctrl, merkleHash);
+    LcpArchiveFormat.writeVarInt(ctrl, paletteSize);
+    for (int p = 0; p < paletteSize; p++) {
+      LcpArchiveFormat.writeVarInt(ctrl, palette[p]);
+    }
+    ByteArrayOutputStream body = new ByteArrayOutputStream(512);
+    int i = 0;
+    while (i < SECTION_VOXELS) {
+      int st = sectionVoxels[i];
+      int j = i + 1;
+      while (j < SECTION_VOXELS && sectionVoxels[j] == st) {
+        j++;
+      }
+      int runLen = j - i;
+      int idx = stateToIdx.get(st);
+      if (runLen == 1) {
+        LcpArchiveFormat.writeVarInt(body, idx << 1);
+      } else {
+        LcpArchiveFormat.writeVarInt(body, (idx << 1) | 1);
+        LcpArchiveFormat.writeVarInt(body, runLen - 2);
+      }
+      i = j;
+    }
+    ByteArrayOutputStream out = new ByteArrayOutputStream(ctrl.size() + 32 + body.size());
+    writeSecDedBlob(out, ctrl.toByteArray());
+    byte[] bodyBytes = body.toByteArray();
+    out.write(bodyBytes, 0, bodyBytes.length);
+    return out.toByteArray();
+  }
+
+  private static int[] decodeFlatRleSection(byte[] raw, int dataBaseOffset, int[] palette)
+      throws LcpCorruptionException {
+    if (palette == null || palette.length < 2) {
+      throw new LcpCorruptionException("Missing FLAT_RLE palette");
+    }
+    ByteBuffer buf = ByteBuffer.wrap(raw, dataBaseOffset, raw.length - dataBaseOffset);
+    int[] out = new int[SECTION_VOXELS];
+    int cursor = 0;
+    while (cursor < SECTION_VOXELS) {
+      if (!buf.hasRemaining()) {
+        throw new LcpCorruptionException("Truncated FLAT_RLE stream at cursor=" + cursor);
+      }
+      int token = LcpArchiveFormat.readVarInt(buf);
+      int idx = token >>> 1;
+      int runLen = (token & 1) == 0 ? 1 : (LcpArchiveFormat.readVarInt(buf) + 2);
+      if (idx < 0 || idx >= palette.length || runLen < 1 || cursor + runLen > SECTION_VOXELS) {
+        throw new LcpCorruptionException(
+            "Corrupt FLAT_RLE entry idx=" + idx + " runLen=" + runLen + " cursor=" + cursor);
+      }
+      int st = palette[idx];
+      Arrays.fill(out, cursor, cursor + runLen, st);
+      cursor += runLen;
+    }
+    return out;
+  }
+
+  private static int[] decodeFlatAnchorSection(ParsedSection ps) throws LcpCorruptionException {
+    if (ps.mode() == SEC_MODE_DOM_BITPLANE) {
+      return decodeDomBitplaneSection(ps.rawSlabPayload(), ps.dataBaseOffset(), ps.flatPalette());
+    }
+    return decodeFlatRleSection(ps.rawSlabPayload(), ps.dataBaseOffset(), ps.flatPalette());
+  }
+
+  private static byte[] tryEncodeDomBitplaneSection(int[] sectionVoxels, long merkleHash) {
+    Map<Integer, Integer> freq = new LinkedHashMap<>();
+    for (int i = 0; i < SECTION_VOXELS; i++) {
+      int st = sectionVoxels[i];
+      Integer c = freq.get(st);
+      if (c == null) {
+        if (freq.size() >= MAX_FLAT_PALETTE_SIZE) {
+          return null;
+        }
+        freq.put(st, 1);
+      } else {
+        freq.put(st, c + 1);
+      }
+    }
+    if (freq.size() < 2) {
+      return null;
+    }
+    int dominantState = sectionVoxels[0];
+    int dominantCount = -1;
+    for (Map.Entry<Integer, Integer> e : freq.entrySet()) {
+      if (e.getValue() > dominantCount) {
+        dominantCount = e.getValue();
+        dominantState = e.getKey();
+      }
+    }
+    if (dominantCount * 4 < SECTION_VOXELS) {
+      return null;
+    }
+    int paletteSize = freq.size();
+    int[] palette = new int[paletteSize];
+    palette[0] = dominantState;
+    Map<Integer, Integer> remToIdx = new HashMap<>(paletteSize * 2);
+    int remPos = 0;
+    for (int st : freq.keySet()) {
+      if (st != dominantState) {
+        palette[1 + remPos] = st;
+        remToIdx.put(st, remPos);
+        remPos++;
+      }
+    }
+    ByteArrayOutputStream ctrl = new ByteArrayOutputStream(16 + paletteSize * 2);
+    ctrl.write(SEC_MODE_DOM_BITPLANE);
+    LcpArchiveFormat.writeLeLong(ctrl, merkleHash);
+    LcpArchiveFormat.writeVarInt(ctrl, paletteSize);
+    for (int p = 0; p < paletteSize; p++) {
+      LcpArchiveFormat.writeVarInt(ctrl, palette[p]);
+    }
+    ByteArrayOutputStream body = new ByteArrayOutputStream(384);
+    int curBit = sectionVoxels[0] == dominantState ? 1 : 0;
+    body.write(curBit);
+    int i = 0;
+    while (i < SECTION_VOXELS) {
+      int j = i + 1;
+      while (j < SECTION_VOXELS && ((sectionVoxels[j] == dominantState ? 1 : 0) == curBit)) {
+        j++;
+      }
+      LcpArchiveFormat.writeVarInt(body, j - i);
+      curBit ^= 1;
+      i = j;
+    }
+    int nonDomCount = SECTION_VOXELS - dominantCount;
+    if (remPos > 1 && nonDomCount > 0) {
+      int bits = Math.max(1, 32 - Integer.numberOfLeadingZeros(remPos - 1));
+      byte[] packed = new byte[(nonDomCount * bits + 7) >>> 3];
+      int bitPos = 0;
+      for (int k = 0; k < SECTION_VOXELS; k++) {
+        int st = sectionVoxels[k];
+        if (st == dominantState) {
+          continue;
+        }
+        int idx = remToIdx.get(st);
+        for (int b = 0; b < bits; b++) {
+          if (((idx >>> b) & 1) != 0) {
+            packed[bitPos >>> 3] |= (byte) (1 << (bitPos & 7));
+          }
+          bitPos++;
+        }
+      }
+      body.write(packed, 0, packed.length);
+    }
+    ByteArrayOutputStream out = new ByteArrayOutputStream(ctrl.size() + 32 + body.size());
+    writeSecDedBlob(out, ctrl.toByteArray());
+    byte[] bodyBytes = body.toByteArray();
+    out.write(bodyBytes, 0, bodyBytes.length);
+    return out.toByteArray();
+  }
+
+  private static int[] decodeDomBitplaneSection(byte[] raw, int dataBaseOffset, int[] palette)
+      throws LcpCorruptionException {
+    if (palette == null || palette.length < 2) {
+      throw new LcpCorruptionException("Missing DOM_BITPLANE palette");
+    }
+    if (dataBaseOffset < 0 || dataBaseOffset >= raw.length) {
+      throw new LcpCorruptionException("Truncated DOM_BITPLANE body");
+    }
+    ByteBuffer buf =
+        ByteBuffer.wrap(raw, dataBaseOffset, raw.length - dataBaseOffset)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    int firstBit = buf.get() & 0xFF;
+    if (firstBit != 0 && firstBit != 1) {
+      throw new LcpCorruptionException("Invalid DOM_BITPLANE start bit: " + firstBit);
+    }
+    int dominantState = palette[0];
+    int remCount = palette.length - 1;
+    int[] out = new int[SECTION_VOXELS];
+    int curBit = firstBit;
+    int cursor = 0;
+    int nonDomCount = 0;
+    while (cursor < SECTION_VOXELS) {
+      int runLen = LcpArchiveFormat.readVarInt(buf);
+      if (runLen < 1 || cursor + runLen > SECTION_VOXELS) {
+        throw new LcpCorruptionException("Invalid DOM_BITPLANE mask runLen: " + runLen);
+      }
+      if (curBit == 1) {
+        Arrays.fill(out, cursor, cursor + runLen, dominantState);
+      } else {
+        Arrays.fill(out, cursor, cursor + runLen, -1);
+        nonDomCount += runLen;
+      }
+      curBit ^= 1;
+      cursor += runLen;
+    }
+    if (remCount == 1) {
+      if (buf.hasRemaining()) {
+        throw new LcpCorruptionException("Trailing bytes in 2-state DOM_BITPLANE section");
+      }
+      int altState = palette[1];
+      for (int k = 0; k < SECTION_VOXELS; k++) {
+        if (out[k] == -1) {
+          out[k] = altState;
+        }
+      }
+      return out;
+    }
+    int bits = Math.max(1, 32 - Integer.numberOfLeadingZeros(remCount - 1));
+    int expectedPackedBytes = (nonDomCount * bits + 7) >>> 3;
+    if (buf.remaining() != expectedPackedBytes) {
+      throw new LcpCorruptionException(
+          "DOM_BITPLANE non-dominant stream length mismatch: expected="
+              + expectedPackedBytes
+              + " actual="
+              + buf.remaining());
+    }
+    byte[] packed = new byte[expectedPackedBytes];
+    buf.get(packed);
+    int bitPos = 0;
+    for (int k = 0; k < SECTION_VOXELS; k++) {
+      if (out[k] != -1) {
+        continue;
+      }
+      int idx = 0;
+      for (int b = 0; b < bits; b++) {
+        if (((packed[bitPos >>> 3] >>> (bitPos & 7)) & 1) != 0) {
+          idx |= (1 << b);
+        }
+        bitPos++;
+      }
+      if (idx >= remCount) {
+        throw new LcpCorruptionException("Out-of-bounds DOM_BITPLANE palette index: " + idx);
+      }
+      out[k] = palette[1 + idx];
+    }
+    return out;
+  }
+
+  public long voxelDelta4dSectionsEmitted() {
+    return voxelDelta4dSectionsEmitted;
+  }
+
+  public long flatRleSectionsEmitted() {
+    return flatRleSectionsEmitted;
+  }
+
+  public long domBitplaneSectionsEmitted() {
+    return domBitplaneSectionsEmitted;
   }
 
   public long inlineUniformOctants() {
@@ -2073,6 +3072,15 @@ public final class LcpMerkleOctantPool {
 
   public LcpSlabPool pool() {
     return pool;
+  }
+
+  private static boolean isUniformMorton(int[] morton64, int expectedState) {
+    for (int i = 0; i < OCTANT_VOXELS; i++) {
+      if (morton64[i] != expectedState) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static int readLeInt(byte[] b, int off) {

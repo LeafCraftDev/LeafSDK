@@ -573,4 +573,642 @@ class LcpFormatAndFaultIsolationTest {
       assertEquals(0, pool.openReadChannelCount());
     }
   }
+
+  @Test
+  void xorParityStripeHealsSingleSlabCorruptionAndFailsClosedOnDoubleSlabCorruption(
+      @TempDir Path dir) throws IOException {
+    Path poolDir = dir.resolve("pool");
+    int k = LcpArchiveFormat.DEFAULT_PARITY_STRIPE_K;
+    int count = k * 2;
+    long[] ids = new long[count];
+    byte[][] payloads = new byte[count][];
+    try (LcpSlabPool pool = new LcpSlabPool(poolDir, 1024L * 1024L, 4096)) {
+      for (int i = 0; i < count; i++) {
+        // First K slabs are 16 B (size bucket 0, matching CHUNK_MERKLE_ROOT -> exact 64 B alignment);
+        // next K slabs are 200..350 B (size bucket 1, all <= 512 B).
+        byte[] pl = new byte[i < k ? 16 : (200 + (i - k) * 10)];
+        for (int b = 0; b < pl.length; b++) {
+          pl[b] = (byte) ((i * 31 + b * 13) & 0xFF);
+        }
+        payloads[i] = pl;
+        ids[i] =
+            pool.putSlab(
+                LcpArchiveFormat.LAYER_VOXEL, LcpArchiveFormat.CODEC_MERKLE_OCTANT, 0L, 0, pl);
+      }
+      assertEquals(64, pool.locationOf(ids[0]).alignedLength());
+      assertEquals(0L, pool.locationOf(ids[0]).fileOffset() % LcpArchiveFormat.SLAB_ALIGNMENT);
+      assertEquals(2, pool.parityStripeCount());
+      pool.flush();
+    }
+
+    // Corrupt 1 slab in stripe 0 (index 3) and 2 slabs in stripe 1 (indices k+1 and k+2).
+    LcpSlabPool.ReverseScanReport scan = LcpSlabPool.reverseScanSegments(poolDir);
+    LcpSlabPool.BlockLocation loc3 = scan.recoveredLocations().get(ids[3]);
+    LcpSlabPool.BlockLocation loc9 = scan.recoveredLocations().get(ids[k + 1]);
+    LcpSlabPool.BlockLocation loc10 = scan.recoveredLocations().get(ids[k + 2]);
+    assertNotNull(loc3);
+    assertNotNull(loc9);
+    assertNotNull(loc10);
+    Path segPath = LcpSlabPool.segmentPath(poolDir, loc3.segmentId());
+    byte[] raw = Files.readAllBytes(segPath);
+    raw[(int) loc3.fileOffset() + LcpArchiveFormat.SLAB_HEADER_BYTES + 10] ^= (byte) 0xFF;
+    raw[(int) loc9.fileOffset() + LcpArchiveFormat.SLAB_HEADER_BYTES + 10] ^= (byte) 0xFF;
+    raw[(int) loc10.fileOffset() + LcpArchiveFormat.SLAB_HEADER_BYTES + 10] ^= (byte) 0xFF;
+    Files.write(segPath, raw);
+
+    try (LcpSlabPool reopened = new LcpSlabPool(poolDir, 1024L * 1024L, 4096)) {
+      assertEquals(2, reopened.parityStripeCount());
+      // Single-slab corruption in stripe 0 heals transparently via XOR parity.
+      LcpSlabPool.DecodedSlab healed = reopened.readSlab(ids[3]);
+      assertArrayEquals(payloads[3], healed.payload());
+      assertTrue(reopened.parityRepairs() >= 1L);
+
+      // Batch read also heals stripe 0 seamlessly.
+      Map<Long, LcpSlabPool.DecodedSlab> batch = reopened.readSlabsBatch(new long[] {ids[0], ids[3], ids[7]});
+      assertArrayEquals(payloads[3], batch.get(ids[3]).payload());
+
+      // Double-slab corruption in stripe 1 fails closed (S-004).
+      assertThrows(LcpCorruptionException.class, () -> reopened.readSlab(ids[k + 1]));
+      assertThrows(LcpCorruptionException.class, () -> reopened.readSlab(ids[k + 2]));
+    }
+  }
+
+  @Test
+  void dictNbtSnapshotV2TokenCodingRoundTripsAndShrinksRawUncompressedNbt() throws IOException {
+    Map<String, byte[]> playerMap = new LinkedHashMap<>();
+    StringBuilder adv = new StringBuilder("{");
+    for (int i = 0; i < 40; i++) {
+      if (i > 0) {
+        adv.append(',');
+      }
+      adv.append("\"minecraft:story/adv_")
+          .append(i)
+          .append("\":{\"criteria\":{\"done\":\"2026-12-21\"},\"done\":true}");
+    }
+    adv.append("}");
+    StringBuilder stats = new StringBuilder("{\"stats\":{\"minecraft:mined\":{");
+    for (int i = 0; i < 30; i++) {
+      if (i > 0) {
+        stats.append(',');
+      }
+      stats.append("\"minecraft:deepslate_block_").append(i).append("\":").append(100 + i);
+    }
+    stats.append("}}}");
+    playerMap.put("advancements/player-1.json", adv.toString().getBytes(StandardCharsets.UTF_8));
+    playerMap.put("stats/player-1.json", stats.toString().getBytes(StandardCharsets.UTF_8));
+
+    byte[] encoded = LcpDictNbtCodec.encodeDictNbtSnapshot(playerMap);
+    long rawSum =
+        playerMap.values().stream().mapToLong(v -> v.length).sum();
+    assertTrue(
+        encoded.length < rawSum,
+        "Zero-LZ token-coded snapshot should shrink repeated NBT/JSON tokens: encoded="
+            + encoded.length
+            + " raw="
+            + rawSum);
+    assertByteMapEquals(playerMap, LcpDictNbtCodec.decodeDictNbtSnapshot(encoded));
+
+    // Malformed DictNbt v2 and VoxelDelta4D streams fail closed (S-004).
+    java.io.ByteArrayOutputStream badTokCount = new java.io.ByteArrayOutputStream();
+    LcpArchiveFormat.writeVarInt(badTokCount, 0x01_00_00_00);
+    LcpArchiveFormat.writeVarInt(badTokCount, 300);
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.decodeDictNbtSnapshot(badTokCount.toByteArray()));
+
+    java.io.ByteArrayOutputStream badTruncTok = new java.io.ByteArrayOutputStream();
+    LcpArchiveFormat.writeVarInt(badTruncTok, 0x01_00_00_00);
+    LcpArchiveFormat.writeVarInt(badTruncTok, 1);
+    LcpArchiveFormat.writeVarInt(badTruncTok, 50);
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.decodeDictNbtSnapshot(badTruncTok.toByteArray()));
+
+    // VoxelDelta4D contiguous RLE vs single-voxel fallback + slice bounds fail-closed checks.
+    int[] secA = new int[4096];
+    int[] secB = new int[4096];
+    Arrays.fill(secA, 1);
+    Arrays.fill(secB, 1);
+    Arrays.fill(secB, 100, 140, 7); // contiguous run -> RLE 0x03
+    byte[] rleVd = LcpDictNbtCodec.encodeVoxelDelta4D(secA, secB);
+    assertArrayEquals(secB, LcpDictNbtCodec.applyVoxelDelta4D(secA, rleVd));
+
+    int[] secC = Arrays.copyOf(secA, 4096);
+    secC[5] = 9;
+    secC[999] = 10; // non-contiguous -> plain 0x01
+    byte[] plainVd = LcpDictNbtCodec.encodeVoxelDelta4D(secA, secC);
+    assertArrayEquals(secC, LcpDictNbtCodec.applyVoxelDelta4D(secA, plainVd));
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.applyVoxelDelta4D(secA, rleVd, -1, rleVd.length));
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.applyVoxelDelta4D(secA, new byte[] {1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 5}));
+  }
+
+  @Test
+  void compactionRebuildsParityStripesAndHealRecoversCorruptDataSlabViaXorParity(@TempDir Path dir)
+      throws IOException {
+    Path srcDir = dir.resolve("src");
+    Path healedDir = dir.resolve("healed");
+    int[][] chunk = new int[4][4096];
+    for (int y = 0; y < 16; y++) {
+      for (int z = 0; z < 16; z++) {
+        for (int x = 0; x < 16; x++) {
+          chunk[1][(y << 8) | (z << 4) | x] = (y < 8) ? 1 : 0;
+        }
+      }
+    }
+    long targetBlockId = -1L;
+    try (LcpArchiveEngine engine = LcpArchiveEngine.openWritable(srcDir, PitrConfig.defaults())) {
+      // Write enough epochs/chunks to populate >= 1 full K=8 XOR parity stripe.
+      for (int e = 1; e <= 10; e++) {
+        chunk[1][e * 17] = 10 + e;
+        engine
+            .beginEpoch(1_700_000_000_000L + e * 60_000L, EpochTier.HOT)
+            .putChunkVoxels("minecraft:overworld", e % 3, 0, chunk)
+            .commit();
+      }
+      assertTrue(engine.slabPool().parityStripeCount() >= 1);
+      // Rewrite live blocks into a fresh segment to exercise compaction parity regeneration.
+      List<Long> protectedIds = engine.slabPool().allParityProtectedMemberIds();
+      assertFalse(protectedIds.isEmpty());
+      targetBlockId = protectedIds.get(0);
+      int segId = engine.slabPool().locationOf(targetBlockId).segmentId();
+      engine
+          .slabPool()
+          .rewriteLiveBlocksToFreshSegment(
+              java.util.Set.of(segId), engine.slabPool().allLocations().keySet(), 0L);
+      assertTrue(engine.slabPool().parityStripeCount() >= 1);
+      targetBlockId = engine.slabPool().allParityProtectedMemberIds().get(0);
+    }
+
+    // Corrupt that single parity-protected slab on disk and verify heal() recovers it losslessly.
+    LcpSlabPool.BlockLocation loc =
+        LcpSlabPool.reverseScanSegments(srcDir.resolve("pool")).recoveredLocations().get(targetBlockId);
+    assertNotNull(loc);
+    Path segFile = LcpSlabPool.segmentPath(srcDir.resolve("pool"), loc.segmentId());
+    byte[] segBytes = Files.readAllBytes(segFile);
+    segBytes[(int) loc.fileOffset() + LcpArchiveFormat.SLAB_HEADER_BYTES] ^= (byte) 0xFF;
+    Files.write(segFile, segBytes);
+
+    try (LcpArchiveEngine ro = LcpArchiveEngine.openReadOnly(srcDir, PitrConfig.defaults())) {
+      LcpArchiveEngine.HealReport report = ro.heal(healedDir);
+      assertTrue(report.epochsRecovered() >= 10);
+      assertTrue(ro.slabPool().parityRepairs() >= 1L);
+    }
+    try (LcpArchiveEngine healed = LcpArchiveEngine.openReadOnly(healedDir, PitrConfig.defaults())) {
+      assertTrue(healed.verify().healthy());
+    }
+  }
+
+  @Test
+  void allSectionModesDecodeVerifyAndResilientlyQuarantineCleanly(@TempDir Path dir)
+      throws IOException {
+    // Section 0: uniform; Section 1: layered terrain (FLAT_RLE + VOXEL_DELTA_4D);
+    // Section 2: high-entropy >512 distinct states (RAW_PACKED);
+    // Section 3: noisy 4-state checkerboard (FULL_RLE / FLAT_PALETTE + STAR_DELTA).
+    int[][] secs = new int[4][4096];
+    Arrays.fill(secs[0], 7);
+    for (int y = 0; y < 16; y++) {
+      for (int z = 0; z < 16; z++) {
+        for (int x = 0; x < 16; x++) {
+          int yzx = (y << 8) | (z << 4) | x;
+          secs[1][yzx] = (y < 8) ? 1 : 0;
+          secs[2][yzx] = (yzx * 13) % 700 + 1;
+          secs[3][yzx] = ((x + y + z) & 1) == 0 ? (LcpMerkleOctantPool.octantIndex(x, y, z) % 9 + 1) : 2;
+        }
+      }
+    }
+    long flatRleSecId;
+    try (LcpArchiveEngine engine = LcpArchiveEngine.openWritable(dir, PitrConfig.defaults())) {
+      engine.beginEpoch(1_700_000_000_000L, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, secs)
+          .commit();
+      long r1 = engine.resolveChunkRootId("minecraft:overworld", 0, 0, 1L);
+      flatRleSecId = engine.merklePool().decodeChunkRoot(r1)[1];
+
+      // Mutate 1 voxel in section 1 (VOXEL_DELTA_4D) and 1 voxel in section 3 (STAR_DELTA / VOXEL_DELTA_4D).
+      secs[1][10] = 42;
+      secs[3][0] = 99;
+      engine.beginEpoch(1_700_000_060_000L, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, secs)
+          .commit();
+
+      long r2 = engine.resolveChunkRootId("minecraft:overworld", 0, 0, 2L);
+      int[][] dec2 = engine.checkoutChunkVoxels("minecraft:overworld", 0, 0, 2L);
+      for (int s = 0; s < 4; s++) {
+        assertArrayEquals(secs[s], dec2[s], "Mismatch at section " + s);
+      }
+      assertEquals(42, engine.merklePool().decodeVoxel(r2, 10, -48, 0, -4));
+      LcpMerkleOctantPool.BoundaryLookupContext ctx = engine.merklePool().newBoundaryLookupContext();
+      assertEquals(42, ctx.decodeVoxel(r2, 10, -48, 0, -4));
+      assertTrue(ctx.octantsEqualAt(r1, r2, 1, 63));
+      assertFalse(ctx.octantsEqualAt(r1, r2, 1, 2));
+      assertTrue(engine.merklePool().octantsEqual(
+          engine.merklePool().resolveOctantRef(r1, 1, 63),
+          LcpMerkleOctantPool.inlineUniformRef(0)));
+      assertTrue(engine.verify().healthy());
+
+      // Exercise putSectionFromOctantRefs + LcpCompactor live-block walk over FLAT_RLE/VOXEL_DELTA_4D.
+      long[] octRefs = new long[64];
+      Arrays.fill(octRefs, LcpMerkleOctantPool.inlineUniformRef(1));
+      octRefs[0] = engine.merklePool().putOctant(secs[3], 0);
+      long assembled = engine.merklePool().putSectionFromOctantRefs(octRefs, 0L);
+      assertTrue(assembled > 0L);
+      assertEquals(secs[3][0], engine.merklePool().decodeSection(assembled)[0]);
+      engine.compact(1_700_000_060_000L, java.util.Set.of());
+    }
+
+    // Corrupt payload of the FLAT_RLE anchor -> resilient decode records fault without uncaught exception.
+    LcpSlabPool.BlockLocation loc =
+        LcpSlabPool.reverseScanSegments(dir.resolve("pool")).recoveredLocations().get(flatRleSecId);
+    assertNotNull(loc);
+    Path segFile = LcpSlabPool.segmentPath(dir.resolve("pool"), loc.segmentId());
+    byte[] segBytes = Files.readAllBytes(segFile);
+    int relOff;
+    try (LcpArchiveEngine ro = LcpArchiveEngine.openReadOnly(dir, PitrConfig.defaults())) {
+      relOff = ro.merklePool().embeddedOctantPayloadOffset(flatRleSecId, 0);
+    }
+    Arrays.fill(
+        segBytes,
+        (int) loc.fileOffset() + LcpArchiveFormat.SLAB_HEADER_BYTES + relOff,
+        (int) loc.fileOffset() + LcpArchiveFormat.SLAB_HEADER_BYTES + loc.payloadLength(),
+        (byte) 0xFF);
+    Files.write(segFile, segBytes);
+    try (LcpArchiveEngine ro = LcpArchiveEngine.openReadOnly(dir, PitrConfig.defaults())) {
+      List<LcpFault> faults = new ArrayList<>();
+      ro.merklePool().decodeSectionResilient(flatRleSecId, "minecraft:overworld", 0, 0, 0, -3, 1L, faults);
+      assertFalse(faults.isEmpty());
+    }
+  }
+
+  @Test
+  void sharedTokenDictPackedChunkRootTablesDomBitplaneAndTargetedDiffBoxRoundTripAndHeal(
+      @TempDir Path dir) throws IOException {
+    Path srcDir = dir.resolve("src");
+    Path healedDir = dir.resolve("healed");
+
+    // 1) SharedTokenDict mirror failover + missing-dict fail-closed guard (S-004).
+    LcpDictNbtCodec.SharedTokenDict dict = new LcpDictNbtCodec.SharedTokenDict();
+    Map<String, byte[]> sampleA = new java.util.TreeMap<>();
+    Map<String, byte[]> sampleB = new java.util.TreeMap<>();
+    String repeatedJson =
+        "{\"minecraft:enchantments\":{\"minecraft:unbreaking\":3,\"minecraft:mending\":1},\"minecraft:custom_name\":\"GodKit\"}";
+    for (int i = 0; i < 6; i++) {
+      sampleA.put("slot." + i, (repeatedJson + i).getBytes(StandardCharsets.UTF_8));
+      sampleB.put("slot." + i, (repeatedJson + (i + 1)).getBytes(StandardCharsets.UTF_8));
+    }
+    sampleB.put("slot.99", (repeatedJson + "extra").getBytes(StandardCharsets.UTF_8));
+    byte[] snapBytes = LcpDictNbtCodec.encodeDictNbtSnapshot(sampleA, dict);
+    byte[] diffBytes = LcpDictNbtCodec.encodeDictNbtDiff(sampleA, sampleB, dict);
+    // Single-entry snapshot after dict is populated strictly prefers SharedTokenDict over inline v2.
+    Map<String, byte[]> singleEntry = Map.of("slot.0", sampleA.get("slot.0"));
+    byte[] singleSnapBytes = LcpDictNbtCodec.encodeDictNbtSnapshot(singleEntry, dict);
+    assertFalse(dict.isEmpty());
+    assertByteMapEquals(sampleA, LcpDictNbtCodec.decodeDictNbtSnapshot(snapBytes, dict));
+    assertByteMapEquals(singleEntry, LcpDictNbtCodec.decodeDictNbtSnapshot(singleSnapBytes, dict));
+    assertByteMapEquals(sampleB, LcpDictNbtCodec.applyDictNbtDiff(sampleA, diffBytes, dict));
+    assertThrows(
+        LcpCorruptionException.class, () -> LcpDictNbtCodec.decodeDictNbtSnapshot(singleSnapBytes));
+    assertThrows(
+        LcpCorruptionException.class, () -> LcpDictNbtCodec.applyDictNbtDiff(sampleA, diffBytes));
+
+    Path dictFile = dir.resolve("dict.lcpd");
+    dict.saveAtomicIfDirty(dictFile);
+    // Corrupt head copy -> tail mirror must recover cleanly.
+    byte[] rawDict = Files.readAllBytes(dictFile);
+    rawDict[8] ^= (byte) 0xFF;
+    Files.write(dictFile, rawDict);
+    LcpDictNbtCodec.SharedTokenDict recoveredDict = LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(dictFile);
+    assertEquals(dict.size(), recoveredDict.size());
+    assertByteMapEquals(sampleA, LcpDictNbtCodec.decodeDictNbtSnapshot(snapBytes, recoveredDict));
+
+    // 2) Full engine round-trip: multi-chunk packed ChunkRootTable, DOM_BITPLANE (2-state & 5-state),
+    // SharedTokenDict on L1..L3, compaction liveness, verify(), heal(), and targeted diffBox().
+    int[][] chunk0 = new int[4][4096];
+    int[][] chunk1 = new int[4][4096];
+    for (int i = 0; i < 4096; i++) {
+      chunk0[0][i] = (i % 29 == 0) ? 2 : 1; // 2-state dominant terrain (~96.5% stone + sparse ore)
+      chunk0[1][i] = (i % 17 == 0) ? (3 + (i % 4)) : 1; // 5-state dominant (~94% stone + 4 ores)
+      chunk1[0][i] = (i % 31 == 0) ? 5 : 1;
+      chunk1[1][i] = (i % 19 == 0) ? (10 + (i % 3)) : 2;
+    }
+    try (LcpArchiveEngine eng = LcpArchiveEngine.openWritable(srcDir, PitrConfig.defaults())) {
+      eng.beginEpoch(1_700_000_000_000L, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, chunk0)
+          .putChunkVoxels("minecraft:overworld", 1, 0, chunk1)
+          .putLayerNbt(LcpArchiveFormat.LAYER_PLAYERDATA, "minecraft:overworld", 0, 0, 1, sampleA)
+          .commit();
+
+      long packedRef0 = eng.resolveChunkRootId("minecraft:overworld", 0, 0, 1L);
+      long packedRef1 = eng.resolveChunkRootId("minecraft:overworld", 1, 0, 1L);
+      assertTrue(LcpMerkleOctantPool.isPackedChunkRootRef(packedRef0));
+      assertTrue(LcpMerkleOctantPool.isPackedChunkRootRef(packedRef1));
+      assertEquals(
+          LcpMerkleOctantPool.chunkRootSlabBlockId(packedRef0),
+          LcpMerkleOctantPool.chunkRootSlabBlockId(packedRef1));
+      assertTrue(eng.merklePool().domBitplaneSectionsEmitted() >= 2L);
+
+      chunk0[1][42] = 77;
+      eng.beginEpoch(1_700_000_060_000L, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, chunk0)
+          .putChunkVoxels("minecraft:overworld", 1, 0, chunk1) // untouched -> preserves exact ref
+          .putLayerNbt(LcpArchiveFormat.LAYER_PLAYERDATA, "minecraft:overworld", 0, 0, 1, sampleB)
+          .commit();
+
+      assertEquals(packedRef1, eng.resolveChunkRootId("minecraft:overworld", 1, 0, 2L));
+      var diff = eng.diffBox("minecraft:overworld", 1L, 2L, 0, -64, 0, 31, -1, 15, -4, 4);
+      assertEquals(1, diff.diffs().size());
+      assertEquals(77, diff.diffs().get(0).newState());
+      assertEquals(1, diff.chunksSkipped());
+
+      assertTrue(eng.verify().healthy());
+      eng.compact(1_700_000_060_000L, java.util.Set.of());
+      assertTrue(eng.verify().healthy());
+    }
+
+    // Reopen read-only + heal() must preserve dict.lcpd and packed ChunkRootTables cleanly.
+    try (LcpArchiveEngine ro = LcpArchiveEngine.openReadOnly(srcDir, PitrConfig.defaults())) {
+      assertByteMapEquals(
+          sampleB,
+          ro.checkoutLayerNbt(LcpArchiveFormat.LAYER_PLAYERDATA, "minecraft:overworld", 0, 0, 1, 2L));
+      assertArrayEquals(chunk0[1], ro.checkoutChunkVoxels("minecraft:overworld", 0, 0, 2L)[1]);
+      assertArrayEquals(chunk1[1], ro.checkoutChunkVoxels("minecraft:overworld", 1, 0, 2L)[1]);
+      LcpArchiveEngine.HealReport hr = ro.heal(healedDir);
+      assertEquals(2, hr.epochsRecovered());
+      assertTrue(hr.unrecoverableFaults().isEmpty());
+    }
+    try (LcpArchiveEngine healed = LcpArchiveEngine.openReadOnly(healedDir, PitrConfig.defaults())) {
+      assertTrue(healed.verify().healthy());
+      assertByteMapEquals(
+          sampleB,
+          healed.checkoutLayerNbt(
+              LcpArchiveFormat.LAYER_PLAYERDATA, "minecraft:overworld", 0, 0, 1, 2L));
+    }
+  }
+
+  @Test
+  void newCodecEdgeCasesAndFailClosedGuards(@TempDir Path dir) throws Exception {
+    // 1) SharedTokenDict saturation (254 tokens) + saveAtomicIfDirty idempotency + corrupt dict.lcpd guards.
+    LcpDictNbtCodec.SharedTokenDict fullDict = new LcpDictNbtCodec.SharedTokenDict();
+    Path emptyDictFile = dir.resolve("empty.lcpd");
+    fullDict.saveAtomicIfDirty(emptyDictFile);
+    assertFalse(Files.exists(emptyDictFile));
+    assertTrue(LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(emptyDictFile).isEmpty());
+
+    Map<String, byte[]> big = new java.util.TreeMap<>();
+    StringBuilder sb = new StringBuilder();
+    for (int t = 0; t < 270; t++) {
+      String tok = "minecraft:custom_token_alpha_" + t + "_suffix";
+      for (int r = 0; r < 5; r++) {
+        sb.append(' ').append(tok);
+      }
+    }
+    big.put("k", sb.toString().getBytes(StandardCharsets.UTF_8));
+    byte[] satEnc = LcpDictNbtCodec.encodeDictNbtSnapshot(big, fullDict);
+    assertEquals(254, fullDict.size());
+    assertTrue(fullDict.isDirty());
+    assertByteMapEquals(big, LcpDictNbtCodec.decodeDictNbtSnapshot(satEnc, fullDict));
+    Path satFile = dir.resolve("sat.lcpd");
+    fullDict.saveAtomicIfDirty(satFile);
+    assertFalse(fullDict.isDirty());
+    fullDict.saveAtomicIfDirty(satFile); // no-op when clean & file exists
+
+    // Trailing bytes after SHARED_DICT_SENTINEL stream fail closed (S-004).
+    byte[] satSingle = LcpDictNbtCodec.encodeDictNbtSnapshot(Map.of("k", "minecraft:custom_token_alpha_0_suffix minecraft:custom_token_alpha_1_suffix".getBytes(StandardCharsets.UTF_8)), fullDict);
+    byte[] withTrail = Arrays.copyOf(satSingle, satSingle.length + 1);
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.decodeDictNbtSnapshot(withTrail, fullDict));
+
+    // Corrupt dict.lcpd files (truncated, bad CRC both copies, bad magic, bad version, bad count).
+    Path truncDict = dir.resolve("trunc.lcpd");
+    Files.write(truncDict, new byte[] {1, 2, 3});
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(truncDict));
+
+    byte[] bothBad = Files.readAllBytes(satFile);
+    bothBad[8] ^= (byte) 0xFF;
+    bothBad[bothBad.length - 6] ^= (byte) 0xFF;
+    Path bothBadFile = dir.resolve("both_bad.lcpd");
+    Files.write(bothBadFile, bothBad);
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(bothBadFile));
+
+    // 2) ChunkRootTable edge cases & argument guards + DOM_BITPLANE resilient corruption quarantine.
+    Path arcDir = dir.resolve("arc");
+    int[][] chunk = new int[4][4096];
+    for (int i = 0; i < 4096; i++) {
+      chunk[0][i] = (i % 29 == 0) ? 2 : 1;
+      chunk[1][i] = (i % 17 == 0) ? (3 + (i % 4)) : 1;
+    }
+    long domSecId;
+    try (LcpArchiveEngine eng = LcpArchiveEngine.openWritable(arcDir, PitrConfig.defaults())) {
+      assertEquals(0, eng.merklePool().putChunkRootTable(List.of()).length);
+      long singleRef = eng.merklePool().putChunkRootTable(List.of(new long[] {-1L, -2L}))[0];
+      assertFalse(LcpMerkleOctantPool.isPackedChunkRootRef(singleRef));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> LcpMerkleOctantPool.packedChunkRootRef(0L, 0));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> LcpMerkleOctantPool.packedChunkRootRef(1L, -1));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> LcpMerkleOctantPool.packedChunkRootRef(1L, 0x4000));
+
+      // Same-epoch baseline + audit elision (exercises pendingElidedAuditTicks) + empty diffBox.
+      LcpArchiveEngine.EpochBuilder eb = eng.beginEpoch(1_700_000_000_000L, EpochTier.HOT);
+      assertTrue(eb.putCopyOnFirstEditBaselineIfUnenrolled("minecraft:overworld", 0, 0, chunk));
+      assertFalse(eb.putCopyOnFirstEditBaselineIfUnenrolled("minecraft:overworld", 0, 0, chunk));
+      eb.putChunkVoxelsElidedToAudit("minecraft:overworld", 0, 0, 1200L);
+      eb.putChunkVoxels("minecraft:overworld", 1, 0, chunk);
+      eb.commit();
+
+      long r1 = eng.resolveChunkRootId("minecraft:overworld", 1, 0, 1L);
+      domSecId = eng.merklePool().decodeChunkRoot(r1)[0];
+      assertTrue(eng.merklePool().domBitplaneSectionsEmitted() >= 1L);
+      assertTrue(eng.merklePool().decodeSectionNode(domSecId).isFlatSection());
+      assertEquals(chunk[0][0], eng.merklePool().newBoundaryLookupContext().decodeVoxel(r1, 0, -64, 0, -4));
+      assertTrue(eng.diffBox("minecraft:overworld", 1L, 1L, 10, -64, 10, 5, 0, 5, -4, 4).diffs().isEmpty());
+      assertTrue(eng.verify().healthy());
+    }
+
+    // Corrupt DOM_BITPLANE body -> decodeSectionResilient records fault cleanly.
+    LcpSlabPool.BlockLocation loc =
+        LcpSlabPool.reverseScanSegments(arcDir.resolve("pool")).recoveredLocations().get(domSecId);
+    assertNotNull(loc);
+    Path segFile = LcpSlabPool.segmentPath(arcDir.resolve("pool"), loc.segmentId());
+    byte[] segBytes = Files.readAllBytes(segFile);
+    int relOff;
+    try (LcpArchiveEngine ro = LcpArchiveEngine.openReadOnly(arcDir, PitrConfig.defaults())) {
+      relOff = ro.merklePool().embeddedOctantPayloadOffset(domSecId, 0);
+    }
+    Arrays.fill(
+        segBytes,
+        (int) loc.fileOffset() + LcpArchiveFormat.SLAB_HEADER_BYTES + relOff,
+        (int) loc.fileOffset() + LcpArchiveFormat.SLAB_HEADER_BYTES + loc.payloadLength(),
+        (byte) 0xFF);
+    Files.write(segFile, segBytes);
+    try (LcpArchiveEngine ro = LcpArchiveEngine.openReadOnly(arcDir, PitrConfig.defaults())) {
+      List<LcpFault> faults = new ArrayList<>();
+      ro.merklePool().decodeSectionResilient(domSecId, "minecraft:overworld", 0, 0, 1, -3, 1L, faults);
+      assertFalse(faults.isEmpty());
+    }
+
+    // Corrupt dict.lcpd in archiveRoot -> verify() fails closed cleanly (S-004).
+    Files.write(arcDir.resolve("dict.lcpd"), new byte[] {9, 9, 9});
+    assertThrows(LcpCorruptionException.class, () -> LcpArchiveEngine.openReadOnly(arcDir, PitrConfig.defaults()));
+
+    // 3) SharedTokenDict parseBody corrupt magic / version / tokenCount / trailing bytes (valid CRC).
+    java.util.function.Function<byte[], byte[]> frameDictWithCrc =
+        core -> {
+          int crc = LcpArchiveFormat.crc32c(core, 0, core.length);
+          java.io.ByteArrayOutputStream f = new java.io.ByteArrayOutputStream();
+          for (int c = 0; c < 2; c++) {
+            LcpArchiveFormat.writeLeInt(f, core.length + 4);
+            f.write(core, 0, core.length);
+            LcpArchiveFormat.writeLeInt(f, crc);
+          }
+          return f.toByteArray();
+        };
+    Path badDictDir = dir.resolve("bad-dicts");
+    Files.createDirectories(badDictDir);
+    // Bad magic
+    java.io.ByteArrayOutputStream badMagic = new java.io.ByteArrayOutputStream();
+    LcpArchiveFormat.writeLeInt(badMagic, 0x11223344);
+    badMagic.write(1);
+    LcpArchiveFormat.writeVarInt(badMagic, 0);
+    Files.write(badDictDir.resolve("bad_magic.lcpd"), frameDictWithCrc.apply(badMagic.toByteArray()));
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(badDictDir.resolve("bad_magic.lcpd")));
+    // Bad version
+    java.io.ByteArrayOutputStream badVer = new java.io.ByteArrayOutputStream();
+    LcpArchiveFormat.writeLeInt(badVer, 0x4C435044);
+    badVer.write(9);
+    LcpArchiveFormat.writeVarInt(badVer, 0);
+    Files.write(badDictDir.resolve("bad_ver.lcpd"), frameDictWithCrc.apply(badVer.toByteArray()));
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(badDictDir.resolve("bad_ver.lcpd")));
+    // Bad token count > 254
+    java.io.ByteArrayOutputStream badCnt = new java.io.ByteArrayOutputStream();
+    LcpArchiveFormat.writeLeInt(badCnt, 0x4C435044);
+    badCnt.write(1);
+    LcpArchiveFormat.writeVarInt(badCnt, 300);
+    Files.write(badDictDir.resolve("bad_cnt.lcpd"), frameDictWithCrc.apply(badCnt.toByteArray()));
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(badDictDir.resolve("bad_cnt.lcpd")));
+    // Trailing bytes
+    java.io.ByteArrayOutputStream trail = new java.io.ByteArrayOutputStream();
+    LcpArchiveFormat.writeLeInt(trail, 0x4C435044);
+    trail.write(1);
+    LcpArchiveFormat.writeVarInt(trail, 0);
+    trail.write(0x55);
+    Files.write(badDictDir.resolve("trail.lcpd"), frameDictWithCrc.apply(trail.toByteArray()));
+    assertThrows(
+        LcpCorruptionException.class,
+        () -> LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(badDictDir.resolve("trail.lcpd")));
+
+    // 4) Legacy v1 parity stripe backward-compatibility + corrupt parity header fail-closed checks.
+    Path v1PoolDir = dir.resolve("v1-parity-pool");
+    byte[] plA = new byte[] {1, 2, 3, 4, 5, 6, 7, 8};
+    byte[] plB = new byte[] {9, 10, 11, 12, 13, 14, 15, 16};
+    byte[] xorAb = new byte[8];
+    for (int i = 0; i < 8; i++) {
+      xorAb[i] = (byte) (plA[i] ^ plB[i]);
+    }
+    long idA;
+    long idB;
+    try (LcpSlabPool pool = new LcpSlabPool(v1PoolDir, 1024L * 1024L, 4096)) {
+      idA = pool.putSlab(LcpArchiveFormat.LAYER_VOXEL, LcpArchiveFormat.CODEC_MERKLE_OCTANT, 0L, 0, plA);
+      idB = pool.putSlab(LcpArchiveFormat.LAYER_VOXEL, LcpArchiveFormat.CODEC_MERKLE_OCTANT, 0L, 0, plB);
+      LcpSlabPool.BlockLocation locA = pool.locationOf(idA);
+      LcpSlabPool.BlockLocation locB = pool.locationOf(idB);
+      // Hand-craft a legacy v1 CODEC_PARITY_XOR slab (header=6+2*34=74 bytes + 8 bytes XOR).
+      java.nio.ByteBuffer v1 = java.nio.ByteBuffer.allocate(6 + 2 * 34 + 8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+      v1.put((byte) 1).put((byte) 2).putInt(8);
+      for (LcpSlabPool.BlockLocation m : new LcpSlabPool.BlockLocation[] {locA, locB}) {
+        v1.putLong(m.sourceBlockId()).put((byte) m.layerId()).put((byte) m.codecKind())
+            .putLong(m.anchorBlockId()).putInt(m.dictEpochId()).putLong(m.contentHash64()).putInt(m.payloadLength());
+      }
+      v1.put(xorAb);
+      byte[] v1Payload = v1.array();
+      LcpArchiveFormat.Hash128 h128 =
+          LcpArchiveFormat.contentHash128(
+              LcpArchiveFormat.LAYER_VOXEL, LcpArchiveFormat.CODEC_PARITY_XOR, 0L, 0, v1Payload);
+      pool.putSlabPreservingId(
+          999L, LcpArchiveFormat.LAYER_VOXEL, LcpArchiveFormat.CODEC_PARITY_XOR, 0L, 0, h128.hi(), v1Payload);
+      pool.flush();
+    }
+    // Corrupt idA on disk and verify reopening heals it via legacy v1 parity stripe!
+    LcpSlabPool.BlockLocation v1LocA =
+        LcpSlabPool.reverseScanSegments(v1PoolDir).recoveredLocations().get(idA);
+    Path v1Seg = LcpSlabPool.segmentPath(v1PoolDir, v1LocA.segmentId());
+    byte[] v1SegBytes = Files.readAllBytes(v1Seg);
+    v1SegBytes[(int) v1LocA.fileOffset() + LcpArchiveFormat.SLAB_HEADER_BYTES] ^= (byte) 0xFF;
+    Files.write(v1Seg, v1SegBytes);
+    try (LcpSlabPool reopened = new LcpSlabPool(v1PoolDir, 1024L * 1024L, 4096)) {
+      assertArrayEquals(plA, reopened.readSlab(idA).payload());
+      // Exercise decodeChunkRootTableFromSlab fail-closed guards (wrong codec, bad count, trailing bytes).
+      LcpMerkleOctantPool mp = new LcpMerkleOctantPool(reopened);
+      assertThrows(
+          LcpCorruptionException.class,
+          () -> mp.decodeChunkRootTableFromSlab(new LcpSlabPool.DecodedSlab(1L, 0, LcpArchiveFormat.CODEC_CHUNK_MERKLE_ROOT, 0L, 0, 0L, new byte[] {1})));
+      assertThrows(
+          LcpCorruptionException.class,
+          () -> mp.decodeChunkRootTableFromSlab(new LcpSlabPool.DecodedSlab(1L, 0, LcpArchiveFormat.CODEC_CHUNK_ROOT_TABLE, 0L, 0, 0L, new byte[] {0})));
+      assertThrows(
+          LcpCorruptionException.class,
+          () -> mp.decodeChunkRootTableFromSlab(new LcpSlabPool.DecodedSlab(1L, 0, LcpArchiveFormat.CODEC_CHUNK_ROOT_TABLE, 0L, 0, 0L, new byte[] {1, 1, 1, 0, 99})));
+    }
+
+    // 5) Cross-epoch shared ChunkRootTable survival under epoch pruning + live-block segment compaction!
+    Path compDir = dir.resolve("shared-table-compact");
+    int[][] cA = new int[4][4096];
+    int[][] cB = new int[4][4096];
+    for (int i = 0; i < 4096; i++) {
+      cA[0][i] = (i % 29 == 0) ? 2 : 1;
+      cB[0][i] = (i % 31 == 0) ? 5 : 1;
+    }
+    PitrConfig compactCfg =
+        new PitrConfig(300, 1, 60, 14, 30, 64, 128, 1024, 128, 0.15, ContainerPolicy.QUARANTINE_DIFF);
+    try (LcpArchiveEngine eng = LcpArchiveEngine.openWritable(compDir, compactCfg)) {
+      long t0 = 1_700_000_000_000L;
+      // Epoch 1: writes cA + cB into ONE shared ChunkRootTable slab (slot 0 = cA, slot 1 = cB).
+      eng.beginEpoch(t0, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, cA)
+          .putChunkVoxels("minecraft:overworld", 1, 0, cB)
+          .commit();
+      long ep1RefA = eng.resolveChunkRootId("minecraft:overworld", 0, 0, 1L);
+      assertTrue(LcpMerkleOctantPool.isPackedChunkRootRef(ep1RefA));
+
+      // Epoch 2 (+5m, falls in same Warm bucket -> pruned when Epoch 3 is +2h later): mutates cB only.
+      cB[0][5] = 88;
+      eng.beginEpoch(t0 + 5L * 60_000L, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, cA) // still points to Epoch 1's table slot 0!
+          .putChunkVoxels("minecraft:overworld", 1, 0, cB)
+          .commit();
+
+      // Epoch 3 (+3h): cA STILL untouched (pinned to Epoch 1's table slot 0!), cB mutates again.
+      cB[0][6] = 99;
+      eng.beginEpoch(t0 + 3L * 3_600_000L, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, cA)
+          .putChunkVoxels("minecraft:overworld", 1, 0, cB)
+          .commit();
+      assertEquals(ep1RefA, eng.resolveChunkRootId("minecraft:overworld", 0, 0, 3L));
+
+      // Compact at t0 + 3h (Epoch 1 & 2 are >1h old -> Warm 60m collapses Epoch 2, keeps Epoch 1 & 3,
+      // and rewrites live slabs to a fresh segment). Both cA and cB must verify and decode L_inf = 0!
+      eng.compact(t0 + 3L * 3_600_000L, java.util.Set.of());
+      assertTrue(eng.verify().healthy());
+      assertArrayEquals(cA[0], eng.checkoutChunkVoxels("minecraft:overworld", 0, 0, 3L)[0]);
+      assertArrayEquals(cB[0], eng.checkoutChunkVoxels("minecraft:overworld", 1, 0, 3L)[0]);
+    }
+  }
 }

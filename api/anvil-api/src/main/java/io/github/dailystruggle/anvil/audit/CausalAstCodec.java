@@ -935,7 +935,37 @@ public final class CausalAstCodec {
     return decodeChunkBlockFiltered(
         worldId,
         framedBytes,
-        QueryFilter.box(minX, maxX, minY, maxY, minZ, maxZ, minTick, maxTick),
+        QueryFilter.box(minX, maxX, minY, maxY, minZ, maxZ, minTick, maxTick, 0),
+        metaPool,
+        merklePool,
+        lookupCtx);
+  }
+
+  /**
+   * Decodes only events inside the inclusive 3D bounding box, tick window, and optional
+   * {@code actionMask} ({@code 0} = all actions), pushing action filtering before metadata
+   * resolution and PITR state-linked elision lookups.
+   */
+  public static List<AuditEvent> decodeChunkBlockForBox(
+      String worldId,
+      byte[] framedBytes,
+      int minX,
+      int maxX,
+      int minY,
+      int maxY,
+      int minZ,
+      int maxZ,
+      long minTick,
+      long maxTick,
+      int actionMask,
+      LcauMetaPool metaPool,
+      LcpMerkleOctantPool merklePool,
+      LcpMerkleOctantPool.BoundaryLookupContext lookupCtx)
+      throws IOException {
+    return decodeChunkBlockFiltered(
+        worldId,
+        framedBytes,
+        QueryFilter.box(minX, maxX, minY, maxY, minZ, maxZ, minTick, maxTick, actionMask),
         metaPool,
         merklePool,
         lookupCtx);
@@ -1067,7 +1097,7 @@ public final class CausalAstCodec {
         return List.of();
       }
 
-      if (stateLinked) {
+      if (stateLinked && filter.includesVoxelActions()) {
         // Multi-actor StateLinked chunks can forward-chain elidedOld across different actors at the
         // same voxel coordinate. If a matched actor event has elidedOld in a multi-actor chunk,
         // collect strictly the voxel events at those matched coordinates so forward-chaining stays
@@ -1112,7 +1142,7 @@ public final class CausalAstCodec {
         if (!filter.matchesFinalEvent(p)) {
           continue;
         }
-        byte[] meta = p.metaId == 0 ? new byte[0] : metaPool.resolve(p.metaId);
+        byte[] meta = p.metaId == 0 ? new byte[0] : metaPool.resolveShared(p.metaId);
         out.add(
             new AuditEvent(
                 p.tick,
@@ -1354,6 +1384,20 @@ public final class CausalAstCodec {
                 metaMap, metaSize, metaIds, elideOld, elideNew, stateLinked);
         lifted += (oscEnd - i);
         i = oscEnd;
+        continue;
+      }
+
+      // 1b. Try frequency-coded PERIODIC_CYCLE (multi-block redstone clock / repeater/observer loop).
+      PeriodicCycleMatch cycle = detectPeriodicCycle(events, i, metaIds, elideOld, elideNew);
+      if (cycle != null) {
+        bw.writeBits(OP_PISTON_OSC, 3);
+        prevTick =
+            writePeriodicCycle(
+                bw, cycle, events, i, prevTick, actorMap, actorSize, stateMap, stateSize,
+                metaMap, metaSize, metaIds, elideOld, elideNew, stateLinked);
+        int totalCycleEvents = cycle.cycleLen() * cycle.repeatCount();
+        lifted += totalCycleEvents;
+        i += totalCycleEvents;
         continue;
       }
 
@@ -2187,6 +2231,10 @@ public final class CausalAstCodec {
     boolean hasCause = br.readBit() == 1;
     boolean constDt = br.readBit() == 1;
     int m = br.readVarInt();
+    if (m == 0) {
+      return readPeriodicCycle(
+          br, chunkX, chunkZ, prevTick, actorDict, stateDict, metaDict, stateLinked, filter, seen, out);
+    }
     if (m < 4 || m > 65536) {
       throw new LcauCorruptionException("Invalid OP_PISTON_OSC runLen: " + m);
     }
@@ -2240,6 +2288,271 @@ public final class CausalAstCodec {
       }
     }
     return tick;
+  }
+
+  // ---- PERIODIC_CYCLE (Frequency-Coded Multi-Block Redstone Clock, OP_PISTON_OSC sentinel m=0) ----
+
+  private record PeriodicCycleMatch(int cycleLen, int repeatCount, long periodTicks) {}
+
+  private static PeriodicCycleMatch detectPeriodicCycle(
+      List<AuditEvent> events, int start, int[] metaIds, boolean[] elideOld, boolean[] elideNew) {
+    int n = events.size();
+    int avail = n - start;
+    if (avail < 6) {
+      return null;
+    }
+    AuditEvent head = events.get(start);
+    int maxK = Math.min(32, avail / 2);
+    for (int k = 2; k <= maxK; k++) {
+      int minRepeats = (k == 2) ? 3 : 2;
+      if (k * minRepeats > avail) {
+        break;
+      }
+      if (!sameCycleEvent(events, start, start + k, metaIds, elideOld, elideNew)) {
+        continue;
+      }
+      long period = events.get(start + k).tick() - head.tick();
+      if (period < 0L) {
+        continue;
+      }
+      int maxR = Math.min(4096 / k, avail / k);
+      int repeats = 1;
+      repeatLoop:
+      for (int r = 1; r < maxR; r++) {
+        int base = start + r * k;
+        if (events.get(base).tick() - events.get(base - k).tick() != period) {
+          break;
+        }
+        for (int j = 0; j < k; j++) {
+          if (!sameCycleEvent(events, start + j, base + j, metaIds, elideOld, elideNew)) {
+            break repeatLoop;
+          }
+          if (j > 0) {
+            long expectedDt = events.get(start + j).tick() - events.get(start + j - 1).tick();
+            long actualDt = events.get(base + j).tick() - events.get(base + j - 1).tick();
+            if (actualDt != expectedDt) {
+              break repeatLoop;
+            }
+          }
+        }
+        repeats = r + 1;
+      }
+      if (repeats >= minRepeats && k * repeats >= 6) {
+        return new PeriodicCycleMatch(k, repeats, period);
+      }
+    }
+    return null;
+  }
+
+  private static boolean sameCycleEvent(
+      List<AuditEvent> events,
+      int a,
+      int b,
+      int[] metaIds,
+      boolean[] elideOld,
+      boolean[] elideNew) {
+    AuditEvent ea = events.get(a);
+    AuditEvent eb = events.get(b);
+    return ea.x() == eb.x()
+        && ea.y() == eb.y()
+        && ea.z() == eb.z()
+        && ea.actorId() == eb.actorId()
+        && ea.action() == eb.action()
+        && ea.oldState() == eb.oldState()
+        && ea.newState() == eb.newState()
+        && ea.amount() == eb.amount()
+        && ea.rootCauseId() == eb.rootCauseId()
+        && metaIds[a] == metaIds[b]
+        && elideOld[a] == elideOld[b]
+        && elideNew[a] == elideNew[b];
+  }
+
+  private static long writePeriodicCycle(
+      BitWriter bw,
+      PeriodicCycleMatch cycle,
+      List<AuditEvent> events,
+      int start,
+      long prevTick,
+      Map<Integer, Integer> actorMap,
+      int actorSize,
+      Map<Integer, Integer> stateMap,
+      int stateSize,
+      Map<Integer, Integer> metaMap,
+      int metaSize,
+      int[] metaIds,
+      boolean[] elideOld,
+      boolean[] elideNew,
+      boolean stateLinked) {
+    int k = cycle.cycleLen();
+    int repeats = cycle.repeatCount();
+    // Emit OP_PISTON_OSC zero-sentinel header (m == 0)
+    bw.writeBits(0, 4);
+    if (stateLinked) {
+      bw.writeBits(0, 4);
+    }
+    bw.writeBits(0, 4); // hasMeta=0, hasAmt=0, hasCause=0, constDt=0
+    bw.writeVarInt(0);  // m == 0 sentinel -> PERIODIC_CYCLE
+
+    AuditEvent first = events.get(start);
+    boolean sharedActor = true;
+    boolean sharedAction = true;
+    for (int j = 1; j < k; j++) {
+      AuditEvent ej = events.get(start + j);
+      if (ej.actorId() != first.actorId()) sharedActor = false;
+      if (ej.action() != first.action()) sharedAction = false;
+    }
+    bw.writeVarInt(k);
+    bw.writeVarInt(repeats);
+    bw.writeSignedRice(first.tick() - prevTick, 2);
+    bw.writeSignedRice(cycle.periodTicks(), 2);
+    bw.writeBit(sharedActor ? 1 : 0);
+    if (sharedActor) {
+      bw.writeTieredIdx(actorMap.get(first.actorId()), actorSize);
+    }
+    bw.writeBit(sharedAction ? 1 : 0);
+    if (sharedAction) {
+      bw.writeBits(first.action() & 0x0F, 4);
+    }
+    for (int j = 0; j < k; j++) {
+      int idx = start + j;
+      AuditEvent ej = events.get(idx);
+      if (j > 0) {
+        bw.writeSignedRice(ej.tick() - events.get(idx - 1).tick(), 1);
+      }
+      bw.writeBits(ej.x() & 15, 4);
+      bw.writeSignedRice(ej.y() - 64L, 5);
+      bw.writeBits(ej.z() & 15, 4);
+      if (!sharedActor) {
+        bw.writeTieredIdx(actorMap.get(ej.actorId()), actorSize);
+      }
+      if (!sharedAction) {
+        bw.writeBits(ej.action() & 0x0F, 4);
+      }
+      if (stateLinked) {
+        bw.writeBit(elideOld[idx] ? 1 : 0);
+        bw.writeBit(elideNew[idx] ? 1 : 0);
+      }
+      if (!elideOld[idx]) {
+        bw.writeTieredIdx(stateMap.get(ej.oldState()), stateSize);
+      }
+      if (!elideNew[idx]) {
+        bw.writeTieredIdx(stateMap.get(ej.newState()), stateSize);
+      }
+      bw.writeBit(metaIds[idx] != 0 ? 1 : 0);
+      if (metaIds[idx] != 0) {
+        bw.writeTieredIdx(metaMap.get(metaIds[idx]), metaSize);
+      }
+      bw.writeBit(ej.amount() != 0 ? 1 : 0);
+      if (ej.amount() != 0) {
+        bw.writeSignedRice(ej.amount(), 2);
+      }
+      bw.writeBit(ej.rootCauseId() != 0L ? 1 : 0);
+      if (ej.rootCauseId() != 0L) {
+        bw.writeZigZagVarLong(ej.rootCauseId());
+      }
+    }
+    return events.get(start + k * repeats - 1).tick();
+  }
+
+  private static long readPeriodicCycle(
+      BitReader br,
+      int chunkX,
+      int chunkZ,
+      long prevTick,
+      int[] actorDict,
+      int[] stateDict,
+      int[] metaDict,
+      boolean stateLinked,
+      QueryFilter filter,
+      int[] seen,
+      List<DecodedProtoEvent> out)
+      throws LcauCorruptionException {
+    int k = br.readVarInt();
+    int repeats = br.readVarInt();
+    if (k < 2 || k > 32 || repeats < 2 || repeats > 4096 || k * repeats > 65536) {
+      throw new LcauCorruptionException("Invalid PERIODIC_CYCLE header: k=" + k + " r=" + repeats);
+    }
+    long baseTick = prevTick + br.readSignedRice(2);
+    long period = br.readSignedRice(2);
+    if (period < 0L) {
+      throw new LcauCorruptionException("Invalid PERIODIC_CYCLE period: " + period);
+    }
+    boolean sharedActor = br.readBit() == 1;
+    int sharedActorId = sharedActor ? lookupDict(actorDict, br.readTieredIdx(actorDict.length), "actor") : 0;
+    boolean sharedAction = br.readBit() == 1;
+    int sharedActionCode = sharedAction ? (int) br.readBits(4) : 0;
+
+    long[] offTick = new long[k];
+    int[] xs = new int[k];
+    int[] ys = new int[k];
+    int[] zs = new int[k];
+    int[] actors = new int[k];
+    int[] actions = new int[k];
+    int[] oldStates = new int[k];
+    int[] newStates = new int[k];
+    int[] metaIds = new int[k];
+    int[] amounts = new int[k];
+    long[] causeIds = new long[k];
+    boolean[] elOld = new boolean[k];
+    boolean[] elNew = new boolean[k];
+    boolean[] matchesSlot = new boolean[k];
+    boolean anyMatch = false;
+
+    long rel = 0L;
+    for (int j = 0; j < k; j++) {
+      if (j > 0) {
+        rel += br.readSignedRice(1);
+      }
+      offTick[j] = rel;
+      xs[j] = (chunkX << 4) | (int) br.readBits(4);
+      ys[j] = (int) (64L + br.readSignedRice(5));
+      zs[j] = (chunkZ << 4) | (int) br.readBits(4);
+      actors[j] = sharedActor ? sharedActorId : lookupDict(actorDict, br.readTieredIdx(actorDict.length), "actor");
+      actions[j] = sharedAction ? sharedActionCode : (int) br.readBits(4);
+      elOld[j] = stateLinked && br.readBit() == 1;
+      elNew[j] = stateLinked && br.readBit() == 1;
+      oldStates[j] = elOld[j] ? 0 : lookupDict(stateDict, br.readTieredIdx(stateDict.length), "state");
+      newStates[j] = elNew[j] ? 0 : lookupDict(stateDict, br.readTieredIdx(stateDict.length), "state");
+      metaIds[j] = br.readBit() == 1 ? lookupDict(metaDict, br.readTieredIdx(metaDict.length), "meta") : 0;
+      amounts[j] = br.readBit() == 1 ? (int) br.readSignedRice(2) : 0;
+      causeIds[j] = br.readBit() == 1 ? br.readZigZagVarLong() : 0L;
+      if (filter.matchesPosAndActor(xs[j], ys[j], zs[j], actors[j], actions[j])) {
+        matchesSlot[j] = true;
+        anyMatch = true;
+      }
+    }
+    seen[0] += k * repeats;
+    long finalTick = baseTick + period * (repeats - 1L) + offTick[k - 1];
+    if (!anyMatch) {
+      return finalTick;
+    }
+    for (int r = 0; r < repeats; r++) {
+      long cycleBase = baseTick + period * r;
+      for (int j = 0; j < k; j++) {
+        if (!matchesSlot[j]) {
+          continue;
+        }
+        long tick = cycleBase + offTick[j];
+        if (stateLinked || (tick >= filter.minTick && tick <= filter.maxTick)) {
+          out.add(
+              new DecodedProtoEvent(
+                  tick,
+                  xs[j],
+                  ys[j],
+                  zs[j],
+                  actors[j],
+                  actions[j],
+                  oldStates[j],
+                  newStates[j],
+                  amounts[j],
+                  metaIds[j],
+                  causeIds[j],
+                  elOld[j],
+                  elNew[j]));
+        }
+      }
+    }
+    return finalTick;
   }
 
   // ---- OP_WATER_MIRROR (Symmetric Spread + Recede Mirror Pair) ----
@@ -3840,7 +4153,7 @@ public final class CausalAstCodec {
 
   private static final class QueryFilter {
     static final QueryFilter ALL =
-        new QueryFilter(FilterKind.NONE, 0, 0, 0, 0, 0, 0, 0, Long.MIN_VALUE, Long.MAX_VALUE, null);
+        new QueryFilter(FilterKind.NONE, 0, 0, 0, 0, 0, 0, 0, Long.MIN_VALUE, Long.MAX_VALUE, null, 0);
 
     final FilterKind kind;
     final int minX;
@@ -3853,6 +4166,7 @@ public final class CausalAstCodec {
     final long minTick;
     final long maxTick;
     final Set<Long> neededVoxelCoords;
+    final int actionMask;
 
     private QueryFilter(
         FilterKind kind,
@@ -3865,7 +4179,8 @@ public final class CausalAstCodec {
         int targetActorId,
         long minTick,
         long maxTick,
-        Set<Long> neededVoxelCoords) {
+        Set<Long> neededVoxelCoords,
+        int actionMask) {
       this.kind = kind;
       this.minX = minX;
       this.maxX = maxX;
@@ -3877,10 +4192,11 @@ public final class CausalAstCodec {
       this.minTick = minTick;
       this.maxTick = maxTick;
       this.neededVoxelCoords = neededVoxelCoords;
+      this.actionMask = actionMask;
     }
 
     static QueryFilter coord(int x, int y, int z, long minTick, long maxTick) {
-      return new QueryFilter(FilterKind.COORD, x, x, y, y, z, z, 0, minTick, maxTick, null);
+      return new QueryFilter(FilterKind.COORD, x, x, y, y, z, z, 0, minTick, maxTick, null, 0);
     }
 
     static QueryFilter box(
@@ -3891,14 +4207,15 @@ public final class CausalAstCodec {
         int minZ,
         int maxZ,
         long minTick,
-        long maxTick) {
+        long maxTick,
+        int actionMask) {
       return new QueryFilter(
-          FilterKind.BOX, minX, maxX, minY, maxY, minZ, maxZ, 0, minTick, maxTick, null);
+          FilterKind.BOX, minX, maxX, minY, maxY, minZ, maxZ, 0, minTick, maxTick, null, actionMask);
     }
 
     static QueryFilter actor(int actorId, long minTick, long maxTick) {
       return new QueryFilter(
-          FilterKind.ACTOR, 0, 0, 0, 0, 0, 0, actorId, minTick, maxTick, null);
+          FilterKind.ACTOR, 0, 0, 0, 0, 0, 0, actorId, minTick, maxTick, null, 0);
     }
 
     static QueryFilter actorOrVoxelCoords(
@@ -3914,7 +4231,16 @@ public final class CausalAstCodec {
           actorId,
           minTick,
           maxTick,
-          neededVoxelCoords);
+          neededVoxelCoords,
+          0);
+    }
+
+    boolean matchesAction(int action) {
+      return actionMask == 0 || (LcauArchiveFormat.actionBit(action) & actionMask) != 0;
+    }
+
+    boolean includesVoxelActions() {
+      return actionMask == 0 || (actionMask & LcauArchiveFormat.ACTION_MASK_BLOCK) != 0;
     }
 
     boolean matchesChunkBounds(int chunkX, int chunkZ) {
@@ -4000,7 +4326,20 @@ public final class CausalAstCodec {
       };
     }
 
+    boolean matchesDecodeAction(int action) {
+      if (actionMask == 0) {
+        return true;
+      }
+      if (isVoxelAction(action) && includesVoxelActions()) {
+        return true;
+      }
+      return matchesAction(action);
+    }
+
     boolean matchesActorHeader(int actorId, int action) {
+      if (!matchesDecodeAction(action)) {
+        return false;
+      }
       return switch (kind) {
         case NONE, COORD, BOX -> true;
         case ACTOR -> actorId == targetActorId;
@@ -4029,6 +4368,9 @@ public final class CausalAstCodec {
     }
 
     boolean matchesPosAndActor(int x, int y, int z, int actorId, int action) {
+      if (!matchesDecodeAction(action)) {
+        return false;
+      }
       return switch (kind) {
         case NONE -> true;
         case COORD -> x == minX && y == minY && z == minZ;
@@ -4049,6 +4391,9 @@ public final class CausalAstCodec {
     }
 
     boolean matchesFinalEvent(DecodedProtoEvent p) {
+      if (!matchesAction(p.action)) {
+        return false;
+      }
       return switch (kind) {
         case NONE -> true;
         case COORD ->

@@ -2,6 +2,7 @@ package io.github.dailystruggle.anvil.pitr;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,8 +11,10 @@ import io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.PitrConfig;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -163,6 +166,85 @@ class LcpStarDeltaParityTest {
           engine
               .checkoutLayerNbt(LcpArchiveFormat.LAYER_PLAYERDATA, "minecraft:overworld", 0, 0, 1, snap4)
               .get("new.slot3"));
+    }
+  }
+
+  @Test
+  void flatRleAndSparseVoxelDelta4dAndDyadicLayerNbtPreserveExactParityThroughCompaction(
+      @TempDir Path dir) throws IOException {
+    // Realistic layered Minecraft terrain section -> FLAT_RLE full anchor + RLE VoxelDelta4D diffs.
+    int[][] secs = new int[4][4096];
+    for (int y = 0; y < 16; y++) {
+      for (int z = 0; z < 16; z++) {
+        for (int x = 0; x < 16; x++) {
+          secs[1][(y << 8) | (z << 4) | x] = (y < 8) ? 1 : ((y == 8) ? 2 : 0);
+        }
+      }
+    }
+    Map<String, byte[]> liveBe = new LinkedHashMap<>();
+    for (int i = 0; i < 8; i++) {
+      liveBe.put(i + ",64," + i, ("chest-initial-inventory-contents-" + i).getBytes(StandardCharsets.UTF_8));
+    }
+
+    int[][] expectedSec1 = new int[9][];
+    List<Map<String, byte[]>> expectedBe = new ArrayList<>();
+    try (LcpArchiveEngine engine = LcpArchiveEngine.openWritable(dir, PitrConfig.defaults())) {
+      expectedSec1[0] = Arrays.copyOf(secs[1], 4096);
+      expectedBe.add(new LinkedHashMap<>(liveBe));
+      engine
+          .beginEpoch(1_700_000_000_000L, EpochTier.HOT)
+          .putChunkVoxels("minecraft:overworld", 0, 0, secs)
+          .putLayerNbt(LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK, "minecraft:overworld", 0, 0, 0, liveBe)
+          .commit();
+
+      // 8 sequential epochs each carving a distinct 3x3x3 box + updating 2 distinct chests so
+      // dyadic incremental diffs beat cumulative root diffs on both Layer 0 and Layer 1.
+      for (int ep = 1; ep <= 8; ep++) {
+        int bx = (ep * 2) % 12;
+        int bz = ((ep / 2) * 3) % 12;
+        for (int dy = 0; dy < 3; dy++) {
+          for (int dz = 0; dz < 3; dz++) {
+            for (int dx = 0; dx < 3; dx++) {
+              secs[1][((6 + dy) << 8) | ((bz + dz) << 4) | (bx + dx)] = 3 + ep;
+            }
+          }
+        }
+        expectedSec1[ep] = Arrays.copyOf(secs[1], 4096);
+        liveBe.put("ep" + ep + ",64,0", ("updated-chest-payload-epoch-" + ep + "-extra-data").getBytes(StandardCharsets.UTF_8));
+        liveBe.remove(((ep - 1) % 8) + ",64," + ((ep - 1) % 8));
+        expectedBe.add(new LinkedHashMap<>(liveBe));
+
+        engine
+            .beginEpoch(1_700_000_000_000L + ep * 3_600_000L, EpochTier.HOT)
+            .putChunkVoxels("minecraft:overworld", 0, 0, secs)
+            .putLayerNbt(LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK, "minecraft:overworld", 0, 0, 0, liveBe)
+            .commit();
+      }
+
+      assertTrue(engine.merklePool().flatRleSectionsEmitted() >= 1L, "Expected FLAT_RLE anchor");
+      assertTrue(engine.merklePool().voxelDelta4dSectionsEmitted() >= 1L, "Expected VOXEL_DELTA_4D deltas");
+      assertTrue(engine.verify().healthy(), "Expected healthy archive with FLAT_RLE + VOXEL_DELTA_4D");
+
+      // Verify exact L_inf = 0 checkout across all 9 epochs (including after reopen).
+      for (int ep = 0; ep <= 8; ep++) {
+        int[][] dec = engine.checkoutChunkVoxels("minecraft:overworld", 0, 0, ep + 1L);
+        assertArrayEquals(expectedSec1[ep], dec[1], "Voxel mismatch at epoch " + (ep + 1));
+        Map<String, byte[]> beOut =
+            engine.checkoutLayerNbt(LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK, "minecraft:overworld", 0, 0, 0, ep + 1L);
+        assertEquals(expectedBe.get(ep).keySet(), beOut.keySet());
+        for (var entry : expectedBe.get(ep).entrySet()) {
+          assertArrayEquals(entry.getValue(), beOut.get(entry.getKey()));
+        }
+      }
+    }
+
+    // Reopen read-only and verify full parity + diffBox across FLAT_RLE and VOXEL_DELTA_4D.
+    try (LcpArchiveEngine ro = LcpArchiveEngine.openReadOnly(dir, PitrConfig.defaults())) {
+      assertTrue(ro.verify().healthy());
+      for (int ep = 0; ep <= 8; ep++) {
+        assertArrayEquals(expectedSec1[ep], ro.checkoutChunkVoxels("minecraft:overworld", 0, 0, ep + 1L)[1]);
+      }
+      assertFalse(ro.diffBox("minecraft:overworld", 1L, 9L, 0, -48, 0, 15, -33, 15, -4, 4).diffs().isEmpty());
     }
   }
 }

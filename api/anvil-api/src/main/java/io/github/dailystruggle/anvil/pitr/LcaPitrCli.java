@@ -305,7 +305,7 @@ public final class LcaPitrCli {
     Map<String, Map<Long, Map<String, byte[]>>> layer1ByWorldChunk = new LinkedHashMap<>();
     Map<String, Map<Long, byte[]>> entitiesByWorldChunk = new LinkedHashMap<>();
     Map<String, Map<Long, byte[]>> poiByWorldChunk = new LinkedHashMap<>();
-    for (Map.Entry<CoordKey, MapEntry> e : snap.entries().entrySet()) {
+    for (Map.Entry<CoordKey, MapEntry> e : engine.materializeEntries(snap).entrySet()) {
       CoordKey k = e.getKey();
       if (worldFilter != null && !worldFilter.equals(k.worldId())) {
         continue;
@@ -352,7 +352,8 @@ public final class LcaPitrCli {
                   if (target.getParent() != null) {
                     Files.createDirectories(target.getParent());
                   }
-                  LcpArchiveFormat.writeAtomicFile(target, we.getValue());
+                  LcpArchiveFormat.writeAtomicFile(
+                      target, wrapVanillaDatGzipIfUncompressedNbt(we.getKey(), we.getValue()));
                   worldMetaExported++;
                 }
               }
@@ -363,7 +364,8 @@ public final class LcaPitrCli {
                   if (target.getParent() != null) {
                     Files.createDirectories(target.getParent());
                   }
-                  LcpArchiveFormat.writeAtomicFile(target, pe.getValue());
+                  LcpArchiveFormat.writeAtomicFile(
+                      target, wrapVanillaDatGzipIfUncompressedNbt(pe.getKey(), pe.getValue()));
                   playerDatExported++;
                 }
               }
@@ -459,6 +461,24 @@ public final class LcaPitrCli {
     }
   }
 
+  private static byte[] wrapVanillaDatGzipIfUncompressedNbt(String key, byte[] raw)
+      throws IOException {
+    if (key == null || !key.endsWith(".dat") || raw == null || raw.length < 3) {
+      return raw;
+    }
+    if ((raw[0] & 0xFF) == 0x1F && (raw[1] & 0xFF) == 0x8B) {
+      return raw;
+    }
+    if (!isValidNbtCompound(raw)) {
+      return raw;
+    }
+    ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(raw.length, 4096));
+    try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(baos)) {
+      gz.write(raw);
+    }
+    return baos.toByteArray();
+  }
+
   private static Path resolveSafePlayerLayerPath(Path outDir, String key) {
     if (key == null || key.isEmpty() || key.contains("\\") || key.contains("..")) {
       return null;
@@ -492,9 +512,11 @@ public final class LcaPitrCli {
     return worldId.replace(':', '_').replace('/', '_').replace('\\', '_');
   }
 
+  private static final String PALETTE_V2_HEADER = "#LCP_PALETTE_V2";
+
   /**
-   * Loads a canonical {@code state-palette.tsv} ({@code id\tspec}) from {@code archiveDir} or its
-   * immediate parent history directory if present.
+   * Loads a canonical {@code state-palette.tsv} (legacy {@code id\tspec} or compact front-coded
+   * {@code #LCP_PALETTE_V2}) from {@code archiveDir} or its immediate parent history directory.
    */
   public static Map<Integer, String> loadStatePalette(Path archiveDir) throws IOException {
     if (archiveDir == null) {
@@ -507,8 +529,58 @@ public final class LcaPitrCli {
     if (!Files.isRegularFile(candidate)) {
       return Map.of();
     }
+    List<String> lines = Files.readAllLines(candidate, StandardCharsets.UTF_8);
+    if (lines.isEmpty()) {
+      return Map.of();
+    }
     Map<Integer, String> out = new LinkedHashMap<>();
-    for (String line : Files.readAllLines(candidate, StandardCharsets.UTF_8)) {
+    if (lines.get(0).startsWith(PALETTE_V2_HEADER)) {
+      int prevId = -1;
+      String prevSpec = "";
+      for (int i = 1; i < lines.size(); i++) {
+        String line = lines.get(i);
+        if (line.isBlank() || line.startsWith("#")) {
+          continue;
+        }
+        int id;
+        int restStart;
+        if (line.charAt(0) == '=') {
+          int t1 = line.indexOf('\t');
+          if (t1 <= 1) {
+            continue;
+          }
+          String rawId = line.substring(1, t1);
+          if (!isAllAsciiDigits(rawId)) {
+            continue;
+          }
+          id = Integer.parseInt(rawId);
+          restStart = t1 + 1;
+        } else {
+          id = prevId + 1;
+          restStart = 0;
+        }
+        int t2 = line.indexOf('\t', restStart);
+        if (t2 <= restStart) {
+          continue;
+        }
+        String rawPrefix = line.substring(restStart, t2);
+        if (!isAllAsciiDigits(rawPrefix)) {
+          continue;
+        }
+        int prefixLen = Integer.parseInt(rawPrefix);
+        if (prefixLen < 0 || prefixLen > prevSpec.length()) {
+          continue;
+        }
+        String spec = prevSpec.substring(0, prefixLen) + line.substring(t2 + 1);
+        if (!spec.isEmpty() && id >= 0) {
+          out.put(id, spec);
+          prevId = id;
+          prevSpec = spec;
+        }
+      }
+      return out;
+    }
+    for (String line : lines) {
       if (line.isBlank() || line.startsWith("#")) {
         continue;
       }
@@ -539,23 +611,51 @@ public final class LcaPitrCli {
     return !value.isEmpty();
   }
 
-  /** Atomically persists a canonical {@code state-palette.tsv} ({@code id\tspec}) manifest. */
+  /**
+   * Atomically persists a compact front-coded {@code state-palette.tsv} ({@code #LCP_PALETTE_V2},
+   * zero LZ) manifest, skipping redundant disk writes when an identical count header already exists.
+   */
   public static void writeStatePalette(Path archiveDir, Map<Integer, String> idToSpec)
       throws IOException {
     if (archiveDir == null || idToSpec == null || idToSpec.isEmpty()) {
       return;
     }
     Files.createDirectories(archiveDir);
-    StringBuilder sb = new StringBuilder(idToSpec.size() * 48);
+    Path target = archiveDir.resolve(STATE_PALETTE_FILE_NAME);
+    String expectedHeader = PALETTE_V2_HEADER + "\t" + idToSpec.size();
+    if (Files.isRegularFile(target)) {
+      try (var reader = Files.newBufferedReader(target, StandardCharsets.UTF_8)) {
+        String firstLine = reader.readLine();
+        if (expectedHeader.equals(firstLine)) {
+          return;
+        }
+      } catch (IOException ignored) {
+        // Rewrite cleanly below
+      }
+    }
+    StringBuilder sb = new StringBuilder(Math.max(256, idToSpec.size() * 14));
+    sb.append(expectedHeader).append('\n');
+    int prevId = -1;
+    String prevSpec = "";
     for (Map.Entry<Integer, String> entry : idToSpec.entrySet()) {
       if (entry.getKey() == null || entry.getKey() < 0 || entry.getValue() == null) {
         continue;
       }
+      int id = entry.getKey();
       String spec = entry.getValue().replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
-      sb.append(entry.getKey()).append('\t').append(spec).append('\n');
+      int maxPrefix = Math.min(prevSpec.length(), spec.length());
+      int shared = 0;
+      while (shared < maxPrefix && prevSpec.charAt(shared) == spec.charAt(shared)) {
+        shared++;
+      }
+      if (id != prevId + 1) {
+        sb.append('=').append(id).append('\t');
+      }
+      sb.append(shared).append('\t').append(spec, shared, spec.length()).append('\n');
+      prevId = id;
+      prevSpec = spec;
     }
-    LcpArchiveFormat.writeAtomicFile(
-        archiveDir.resolve(STATE_PALETTE_FILE_NAME), sb.toString().getBytes(StandardCharsets.UTF_8));
+    LcpArchiveFormat.writeAtomicFile(target, sb.toString().getBytes(StandardCharsets.UTF_8));
   }
 
   /** Encodes per-section biome palettes and optional packed indices into a compact {@code __biomes__} blob. */

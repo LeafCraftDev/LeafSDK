@@ -1414,7 +1414,8 @@ public final class LcauArchiveEngine implements Closeable {
       throws IOException {
     ensureOpen();
     List<AuditEvent> allInBox =
-        loadEventsInBox(worldId, minX, minY, minZ, maxX, maxY, maxZ, minTick, Long.MAX_VALUE);
+        loadEventsInBox(
+            worldId, minX, minY, minZ, maxX, maxY, maxZ, minTick, Long.MAX_VALUE, actionMask);
     boolean hasIncludes = includeActorIds != null && !includeActorIds.isEmpty();
     boolean hasExcludes = excludeActorIds != null && !excludeActorIds.isEmpty();
     return computeConflictAwarePlan(
@@ -1455,6 +1456,21 @@ public final class LcauArchiveEngine implements Closeable {
       long minTick,
       long maxTick)
       throws IOException {
+    return loadEventsInBox(worldId, minX, minY, minZ, maxX, maxY, maxZ, minTick, maxTick, 0);
+  }
+
+  private List<AuditEvent> loadEventsInBox(
+      String worldId,
+      int minX,
+      int minY,
+      int minZ,
+      int maxX,
+      int maxY,
+      int maxZ,
+      long minTick,
+      long maxTick,
+      int actionMask)
+      throws IOException {
     int minRx = Math.floorDiv(Math.floorDiv(minX, 16), 32);
     int maxRx = Math.floorDiv(Math.floorDiv(maxX, 16), 32);
     int minRz = Math.floorDiv(Math.floorDiv(minZ, 16), 32);
@@ -1468,6 +1484,9 @@ public final class LcauArchiveEngine implements Closeable {
     lastZoneTreeNodesVisited = visited[0];
     List<AuditEvent> matched = new ArrayList<>();
     for (ZoneEntry ze : candidates) {
+      if (actionMask != 0 && (ze.actionMask16() & actionMask) == 0) {
+        continue;
+      }
       Map<Integer, byte[]> chunks =
           readChunksInBoxFromSegment(ze.segmentId(), ze.rx(), ze.rz(), minX, maxX, minZ, maxZ);
       for (byte[] block : chunks.values()) {
@@ -1483,6 +1502,7 @@ public final class LcauArchiveEngine implements Closeable {
                 maxZ,
                 minTick,
                 maxTick,
+                actionMask,
                 metaPool,
                 mp,
                 lookupCtx));

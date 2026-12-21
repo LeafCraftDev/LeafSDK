@@ -1,6 +1,7 @@
 package io.github.dailystruggle.anvil.pitr;
 
 import io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.LcpCorruptionException;
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -85,6 +86,54 @@ public final class LcpSlabPool implements Closeable {
       long anchorBlockId,
       int dictEpochId) {}
 
+  /** Metadata for one data slab inside an XOR erasure parity stripe ({@code CODEC_PARITY_XOR}). */
+  private record StripeMember(
+      long sourceBlockId,
+      int layerId,
+      int codecKind,
+      long anchorBlockId,
+      int dictEpochId,
+      long contentHash64,
+      int payloadLen) {}
+
+  private record ParsedParityStripe(
+      List<StripeMember> members, int xorOffset, int maxPayloadLen) {}
+
+  private static final int PARITY_WIRE_VERSION = 1;
+  private static final int PARITY_WIRE_VERSION_V2 = 2;
+  private static final int PARITY_MEMBER_BYTES = 34;
+  private static final int PARITY_SIZE_BUCKETS = 4;
+
+  /** Size-homogeneous pending stripe accumulator preventing large slabs from inflating small-slab parity. */
+  private static final class PendingStripe {
+    final List<StripeMember> members = new ArrayList<>(LcpArchiveFormat.DEFAULT_PARITY_STRIPE_K);
+    byte[] xorBuf = new byte[0];
+    int maxLen;
+
+    void clear() {
+      members.clear();
+      maxLen = 0;
+      if (xorBuf.length > 65_536) {
+        xorBuf = new byte[0];
+      } else {
+        Arrays.fill(xorBuf, (byte) 0);
+      }
+    }
+  }
+
+  private static int paritySizeBucket(int payloadLen) {
+    if (payloadLen <= 128) {
+      return 0;
+    }
+    if (payloadLen <= 512) {
+      return 1;
+    }
+    if (payloadLen <= 2048) {
+      return 2;
+    }
+    return 3;
+  }
+
   private final Path poolDir;
   private final long segmentMaxBytes;
   private final int flushBatchBytes;
@@ -92,9 +141,15 @@ public final class LcpSlabPool implements Closeable {
 
   private final Map<Long, BlockLocation> locations = new HashMap<>();
   private final Map<Long, BlockLocation> corruptSlabLocations = new HashMap<>();
+  private final Map<Long, BlockLocation> parityLocations = new HashMap<>();
+  private final Map<Long, Long> parityBlockIdByMemberId = new HashMap<>();
   private final Map<Long, List<Long>> hashIndex = new HashMap<>();
   private final Map<ContentKey128, Long> contentKey128Index = new HashMap<>();
   private final Map<Long, ContentKey128> blockIdToKey128 = new HashMap<>();
+
+  private final PendingStripe[] pendingStripes = {
+    new PendingStripe(), new PendingStripe(), new PendingStripe(), new PendingStripe()
+  };
 
   private int activeSegmentId;
   private FileChannel activeWriteChannel;
@@ -106,6 +161,8 @@ public final class LcpSlabPool implements Closeable {
   private long diskReadCount;
   private long diskBytesRead;
   private long segmentOpenCount;
+  private long parityRepairs;
+  private boolean reconstructingParity;
   private boolean closed;
 
   public LcpSlabPool(Path poolDir, long segmentMaxBytes, int flushBatchBytes) throws IOException {
@@ -123,113 +180,123 @@ public final class LcpSlabPool implements Closeable {
   }
 
   private void loadExistingSegments() throws IOException {
-    List<Integer> segIds = listSegmentIds(poolDir);
-    if (segIds.isEmpty()) {
-      openActiveSegment(1);
-      return;
-    }
-    for (int segId : segIds) {
-      Path segPath = segmentPath(poolDir, segId);
-      byte[] bytes = Files.readAllBytes(segPath);
-      int pos = 0;
-      while (pos + LcpArchiveFormat.SLAB_HEADER_BYTES <= bytes.length) {
-        int magic =
-            (bytes[pos] & 0xFF)
-                | ((bytes[pos + 1] & 0xFF) << 8)
-                | ((bytes[pos + 2] & 0xFF) << 16)
-                | ((bytes[pos + 3] & 0xFF) << 24);
-        if (magic != LcpArchiveFormat.SLAB_MAGIC) {
-          pos += LcpArchiveFormat.SLAB_ALIGNMENT;
-          continue;
-        }
-        try {
-          DecodedSlab slab = parseAndVerifySlabBytes(bytes, pos, bytes.length - pos);
-          int aligned =
-              LcpArchiveFormat.alignSlabSize(
-                  LcpArchiveFormat.SLAB_HEADER_BYTES + slab.payload().length);
-          BlockLocation loc =
-              new BlockLocation(
-                  slab.sourceBlockId(),
-                  segId,
-                  pos,
-                  aligned,
-                  slab.payload().length,
-                  slab.layerId(),
-                  slab.codecKind(),
-                  slab.anchorBlockId(),
-                  slab.dictEpochId(),
-                  slab.contentHash64());
-          LcpArchiveFormat.Hash128 h128 =
-              LcpArchiveFormat.contentHash128(
-                  slab.layerId(),
-                  slab.codecKind(),
-                  slab.anchorBlockId(),
-                  slab.dictEpochId(),
-                  slab.payload());
-          ContentKey128 key128 =
-              new ContentKey128(
-                  h128.hi(),
-                  h128.lo(),
-                  slab.payload().length,
-                  slab.layerId(),
-                  slab.codecKind(),
-                  slab.anchorBlockId(),
-                  slab.dictEpochId());
-          registerLocation(loc, key128);
-          if (loc.sourceBlockId() >= nextSourceBlockId) {
-            nextSourceBlockId = loc.sourceBlockId() + 1L;
-          }
-          pos += aligned;
-        } catch (LcpCorruptionException ex) {
-          BlockLocation suspect = parseHeaderWithoutCrcForTier4(bytes, pos, bytes.length - pos, segId);
-          if (suspect != null) {
-            corruptSlabLocations.put(suspect.sourceBlockId(), suspect);
-            if (suspect.sourceBlockId() >= nextSourceBlockId) {
-              nextSourceBlockId = suspect.sourceBlockId() + 1L;
-            }
-            pos += suspect.alignedLength();
-          } else {
+    synchronized (ioLock) {
+      List<Integer> segIds = listSegmentIds(poolDir);
+      if (segIds.isEmpty()) {
+        openActiveSegment(1);
+        return;
+      }
+      for (int segId : segIds) {
+        Path segPath = segmentPath(poolDir, segId);
+        byte[] bytes = Files.readAllBytes(segPath);
+        int pos = 0;
+        while (pos + LcpArchiveFormat.SLAB_HEADER_BYTES <= bytes.length) {
+          int magic =
+              (bytes[pos] & 0xFF)
+                  | ((bytes[pos + 1] & 0xFF) << 8)
+                  | ((bytes[pos + 2] & 0xFF) << 16)
+                  | ((bytes[pos + 3] & 0xFF) << 24);
+          if (magic != LcpArchiveFormat.SLAB_MAGIC) {
             pos += LcpArchiveFormat.SLAB_ALIGNMENT;
+            continue;
+          }
+          try {
+            DecodedSlab slab = parseAndVerifySlabBytes(bytes, pos, bytes.length - pos);
+            int aligned =
+                LcpArchiveFormat.alignSlabSize(
+                    LcpArchiveFormat.SLAB_HEADER_BYTES + slab.payload().length);
+            BlockLocation loc =
+                new BlockLocation(
+                    slab.sourceBlockId(),
+                    segId,
+                    pos,
+                    aligned,
+                    slab.payload().length,
+                    slab.layerId(),
+                    slab.codecKind(),
+                    slab.anchorBlockId(),
+                    slab.dictEpochId(),
+                    slab.contentHash64());
+            if (slab.codecKind() == LcpArchiveFormat.CODEC_PARITY_XOR) {
+              registerParityLocationLocked(loc, slab.payload());
+            } else {
+              LcpArchiveFormat.Hash128 h128 =
+                  LcpArchiveFormat.contentHash128(
+                      slab.layerId(),
+                      slab.codecKind(),
+                      slab.anchorBlockId(),
+                      slab.dictEpochId(),
+                      slab.payload());
+              ContentKey128 key128 =
+                  new ContentKey128(
+                      h128.hi(),
+                      h128.lo(),
+                      slab.payload().length,
+                      slab.layerId(),
+                      slab.codecKind(),
+                      slab.anchorBlockId(),
+                      slab.dictEpochId());
+              registerLocation(loc, key128);
+            }
+            if (loc.sourceBlockId() >= nextSourceBlockId) {
+              nextSourceBlockId = loc.sourceBlockId() + 1L;
+            }
+            pos += aligned;
+          } catch (LcpCorruptionException ex) {
+            BlockLocation suspect = parseHeaderWithoutCrcForTier4(bytes, pos, bytes.length - pos, segId);
+            if (suspect != null) {
+              corruptSlabLocations.put(suspect.sourceBlockId(), suspect);
+              if (suspect.sourceBlockId() >= nextSourceBlockId) {
+                nextSourceBlockId = suspect.sourceBlockId() + 1L;
+              }
+              pos += suspect.alignedLength();
+            } else {
+              pos += LcpArchiveFormat.SLAB_ALIGNMENT;
+            }
           }
         }
       }
-    }
-    int lastSegId = segIds.get(segIds.size() - 1);
-    Path lastPath = segmentPath(poolDir, lastSegId);
-    long size = Files.size(lastPath);
-    if (size >= segmentMaxBytes || (size & (LcpArchiveFormat.SLAB_ALIGNMENT - 1)) != 0L) {
-      openActiveSegment(lastSegId + 1);
-    } else {
-      openActiveSegment(lastSegId);
+      int lastSegId = segIds.get(segIds.size() - 1);
+      Path lastPath = segmentPath(poolDir, lastSegId);
+      long size = Files.size(lastPath);
+      if (size >= segmentMaxBytes || (size & (LcpArchiveFormat.SLAB_ALIGNMENT - 1)) != 0L) {
+        openActiveSegment(lastSegId + 1);
+      } else {
+        openActiveSegment(lastSegId);
+      }
     }
   }
 
   private void openActiveSegment(int segId) throws IOException {
-    if (activeWriteChannel != null) {
-      activeWriteChannel.force(false);
-      activeWriteChannel.close();
-      activeWriteChannel = null;
+    synchronized (ioLock) {
+      if (activeWriteChannel != null) {
+        activeWriteChannel.force(false);
+        activeWriteChannel.close();
+        activeWriteChannel = null;
+      }
+      Path path = segmentPath(poolDir, segId);
+      activeWriteChannel =
+          FileChannel.open(
+              path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+      activeWriteOffset = activeWriteChannel.size();
+      long rem = activeWriteOffset & (LcpArchiveFormat.SLAB_ALIGNMENT - 1);
+      if (rem != 0L) {
+        int pad = (int) (LcpArchiveFormat.SLAB_ALIGNMENT - rem);
+        writeFully(activeWriteChannel, ByteBuffer.allocate(pad), activeWriteOffset);
+        activeWriteOffset += pad;
+      }
+      activeSegmentId = segId;
     }
-    Path path = segmentPath(poolDir, segId);
-    activeWriteChannel =
-        FileChannel.open(
-            path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
-    activeWriteOffset = activeWriteChannel.size();
-    long rem = activeWriteOffset & (LcpArchiveFormat.SLAB_ALIGNMENT - 1);
-    if (rem != 0L) {
-      int pad = (int) (LcpArchiveFormat.SLAB_ALIGNMENT - rem);
-      writeFully(activeWriteChannel, ByteBuffer.allocate(pad), activeWriteOffset);
-      activeWriteOffset += pad;
-    }
-    activeSegmentId = segId;
   }
 
   private void registerLocation(BlockLocation loc, ContentKey128 key128) {
-    locations.put(loc.sourceBlockId(), loc);
-    hashIndex.computeIfAbsent(loc.contentHash64(), k -> new ArrayList<>(1)).add(loc.sourceBlockId());
-    if (key128 != null) {
-      contentKey128Index.putIfAbsent(key128, loc.sourceBlockId());
-      blockIdToKey128.put(loc.sourceBlockId(), key128);
+    synchronized (ioLock) {
+      locations.put(loc.sourceBlockId(), loc);
+      hashIndex.computeIfAbsent(loc.contentHash64(), k -> new ArrayList<>(1)).add(loc.sourceBlockId());
+      if (key128 != null) {
+        contentKey128Index.putIfAbsent(key128, loc.sourceBlockId());
+        blockIdToKey128.put(loc.sourceBlockId(), key128);
+      }
     }
   }
 
@@ -367,6 +434,10 @@ public final class LcpSlabPool implements Closeable {
             dictEpochId,
             contentHash64);
     registerLocation(loc, key128);
+    if (codecKind != LcpArchiveFormat.CODEC_PARITY_XOR) {
+      recordDataSlabForParityLocked(
+          sourceBlockId, layerId, codecKind, anchorBlockId, dictEpochId, contentHash64, payload);
+    }
     return sourceBlockId;
   }
 
@@ -531,6 +602,11 @@ public final class LcpSlabPool implements Closeable {
       if (loc == null) {
         LcpCorruptionException missing =
             new LcpCorruptionException("Missing sourceBlockId in pool: " + blockId);
+        DecodedSlab healed = tryReconstructFromParityLocked(blockId, missing);
+        if (healed != null) {
+          out.put(blockId, healed);
+          continue;
+        }
         if (failFast) {
           throw missing;
         }
@@ -585,6 +661,11 @@ public final class LcpSlabPool implements Closeable {
                 ch, segId, loc.fileOffset(), loc.alignedLength(), loc.sourceBlockId());
         out.put(loc.sourceBlockId(), decoded);
       } catch (LcpCorruptionException ex) {
+        DecodedSlab healed = tryReconstructFromParityLocked(loc.sourceBlockId(), ex);
+        if (healed != null) {
+          out.put(loc.sourceBlockId(), healed);
+          continue;
+        }
         if (failFast) {
           throw ex;
         }
@@ -597,9 +678,23 @@ public final class LcpSlabPool implements Closeable {
     ensureOpen();
     BlockLocation loc = locations.get(sourceBlockId);
     if (loc == null) {
-      throw new LcpCorruptionException("Missing sourceBlockId in pool: " + sourceBlockId);
+      LcpCorruptionException missing =
+          new LcpCorruptionException("Missing sourceBlockId in pool: " + sourceBlockId);
+      DecodedSlab healed = tryReconstructFromParityLocked(sourceBlockId, missing);
+      if (healed != null) {
+        return healed;
+      }
+      throw missing;
     }
-    return readSlabAtLocked(loc.segmentId(), loc.fileOffset(), loc.alignedLength(), sourceBlockId);
+    try {
+      return readSlabAtLocked(loc.segmentId(), loc.fileOffset(), loc.alignedLength(), sourceBlockId);
+    } catch (LcpCorruptionException ex) {
+      DecodedSlab healed = tryReconstructFromParityLocked(sourceBlockId, ex);
+      if (healed != null) {
+        return healed;
+      }
+      throw ex;
+    }
   }
 
   /**
@@ -878,6 +973,11 @@ public final class LcpSlabPool implements Closeable {
     Path targetSeg = segmentPath(poolDir, newSegId);
     Path tmpSeg = targetSeg.resolveSibling(targetSeg.getFileName() + ".compact.tmp");
     Map<Long, BlockLocation> relocated = new HashMap<>();
+    Map<Long, BlockLocation> newParityLocs = new HashMap<>();
+    Map<Long, Long> newParityByMember = new HashMap<>();
+    PendingStripe[] compactStripes = {
+      new PendingStripe(), new PendingStripe(), new PendingStripe(), new PendingStripe()
+    };
     int copied = 0;
     long startNanos = System.nanoTime();
     long writtenBytes = 0L;
@@ -917,9 +1017,18 @@ public final class LcpSlabPool implements Closeable {
               srcCh = owned;
             }
             for (BlockLocation loc : segLocs) {
-              DecodedSlab slab =
-                  readSlabFromChannelLocked(
-                      srcCh, segId, loc.fileOffset(), loc.alignedLength(), loc.sourceBlockId());
+              DecodedSlab slab;
+              try {
+                slab =
+                    readSlabFromChannelLocked(
+                        srcCh, segId, loc.fileOffset(), loc.alignedLength(), loc.sourceBlockId());
+              } catch (LcpCorruptionException ex) {
+                DecodedSlab healed = tryReconstructFromParityLocked(loc.sourceBlockId(), ex);
+                if (healed == null) {
+                  throw ex;
+                }
+                slab = healed;
+              }
               int aligned =
                   LcpArchiveFormat.alignSlabSize(
                       LcpArchiveFormat.SLAB_HEADER_BYTES + slab.payload().length);
@@ -950,6 +1059,72 @@ public final class LcpSlabPool implements Closeable {
               outOff += aligned;
               writtenBytes += aligned;
               copied++;
+              if (slab.codecKind() != LcpArchiveFormat.CODEC_PARITY_XOR
+                  && slab.payload().length <= LcpArchiveFormat.MAX_SLAB_BYTES / 2) {
+                byte[] pl = slab.payload();
+                PendingStripe cs = compactStripes[paritySizeBucket(pl.length)];
+                if (cs.xorBuf.length < pl.length) {
+                  cs.xorBuf = Arrays.copyOf(cs.xorBuf, pl.length);
+                }
+                for (int i = 0; i < pl.length; i++) {
+                  cs.xorBuf[i] ^= pl[i];
+                }
+                cs.maxLen = Math.max(cs.maxLen, pl.length);
+                cs.members.add(
+                    new StripeMember(
+                        slab.sourceBlockId(),
+                        slab.layerId(),
+                        slab.codecKind(),
+                        slab.anchorBlockId(),
+                        slab.dictEpochId(),
+                        slab.contentHash64(),
+                        pl.length));
+                if (cs.members.size() >= LcpArchiveFormat.DEFAULT_PARITY_STRIPE_K) {
+                  byte[] parityPayload =
+                      encodeParityStripePayload(cs.members, cs.xorBuf, cs.maxLen);
+                  long parityId = nextSourceBlockId++;
+                  LcpArchiveFormat.Hash128 ph =
+                      LcpArchiveFormat.contentHash128(
+                          LcpArchiveFormat.LAYER_VOXEL,
+                          LcpArchiveFormat.CODEC_PARITY_XOR,
+                          0L,
+                          0,
+                          parityPayload);
+                  int pAligned =
+                      LcpArchiveFormat.alignSlabSize(
+                          LcpArchiveFormat.SLAB_HEADER_BYTES + parityPayload.length);
+                  byte[] pFrame =
+                      buildSlabFrame(
+                          parityId,
+                          LcpArchiveFormat.LAYER_VOXEL,
+                          LcpArchiveFormat.CODEC_PARITY_XOR,
+                          0L,
+                          0,
+                          ph.hi(),
+                          parityPayload,
+                          pAligned);
+                  writeFully(out, ByteBuffer.wrap(pFrame), outOff);
+                  BlockLocation pLoc =
+                      new BlockLocation(
+                          parityId,
+                          newSegId,
+                          outOff,
+                          pAligned,
+                          parityPayload.length,
+                          LcpArchiveFormat.LAYER_VOXEL,
+                          LcpArchiveFormat.CODEC_PARITY_XOR,
+                          0L,
+                          0,
+                          ph.hi());
+                  newParityLocs.put(parityId, pLoc);
+                  for (StripeMember m : cs.members) {
+                    newParityByMember.put(m.sourceBlockId(), parityId);
+                  }
+                  outOff += pAligned;
+                  writtenBytes += pAligned;
+                  cs.clear();
+                }
+              }
               paceCompactionWrite(writtenBytes, startNanos, maxBytesPerSecond);
             }
           } finally {
@@ -969,6 +1144,8 @@ public final class LcpSlabPool implements Closeable {
         for (Map.Entry<Long, BlockLocation> entry : relocated.entrySet()) {
           locations.put(entry.getKey(), entry.getValue());
         }
+        parityLocations.putAll(newParityLocs);
+        parityBlockIdByMemberId.putAll(newParityByMember);
       } else {
         Files.deleteIfExists(tmpSeg);
       }
@@ -979,10 +1156,26 @@ public final class LcpSlabPool implements Closeable {
     // Remove retired segment files after atomic swap and prune dead directory entries.
     boolean activeRetired = sourceSegmentIds.contains(activeSegmentId);
     if (activeRetired) {
+      for (PendingStripe ps : pendingStripes) {
+        ps.clear();
+      }
       openActiveSegment(newSegId + 1);
     }
     for (int oldSegId : sourceSegmentIds) {
       Files.deleteIfExists(segmentPath(poolDir, oldSegId));
+    }
+    List<Long> deadParityIds = new ArrayList<>();
+    for (BlockLocation pLoc : parityLocations.values()) {
+      if (sourceSegmentIds.contains(pLoc.segmentId())) {
+        deadParityIds.add(pLoc.sourceBlockId());
+      }
+    }
+    for (long deadPid : deadParityIds) {
+      parityLocations.remove(deadPid);
+    }
+    if (!deadParityIds.isEmpty()) {
+      Set<Long> deadParitySet = new java.util.HashSet<>(deadParityIds);
+      parityBlockIdByMemberId.entrySet().removeIf(e -> deadParitySet.contains(e.getValue()));
     }
     // Remove dead block locations pointing at retired segments.
     List<Long> deadIds = new ArrayList<>();
@@ -1086,6 +1279,323 @@ public final class LcpSlabPool implements Closeable {
     synchronized (ioLock) {
       return segmentOpenCount;
     }
+  }
+
+  /** Returns total single-slab corruptions transparently healed via XOR erasure parity stripes. */
+  public long parityRepairs() {
+    synchronized (ioLock) {
+      return parityRepairs;
+    }
+  }
+
+  /** Returns the count of indexed {@code CODEC_PARITY_XOR} erasure stripe slabs in the pool. */
+  public int parityStripeCount() {
+    synchronized (ioLock) {
+      return parityLocations.size();
+    }
+  }
+
+  /** Returns a snapshot of all data block IDs currently protected by XOR parity stripes. */
+  public List<Long> allParityProtectedMemberIds() {
+    synchronized (ioLock) {
+      return new ArrayList<>(parityBlockIdByMemberId.keySet());
+    }
+  }
+
+  private void recordDataSlabForParityLocked(
+      long sourceBlockId,
+      int layerId,
+      int codecKind,
+      long anchorBlockId,
+      int dictEpochId,
+      long contentHash64,
+      byte[] payload)
+      throws IOException {
+    synchronized (ioLock) {
+      if (payload.length > LcpArchiveFormat.MAX_SLAB_BYTES / 2) {
+        return;
+      }
+      PendingStripe stripe = pendingStripes[paritySizeBucket(payload.length)];
+      if (stripe.xorBuf.length < payload.length) {
+        stripe.xorBuf = Arrays.copyOf(stripe.xorBuf, payload.length);
+      }
+      for (int i = 0; i < payload.length; i++) {
+        stripe.xorBuf[i] ^= payload[i];
+      }
+      if (payload.length > stripe.maxLen) {
+        stripe.maxLen = payload.length;
+      }
+      stripe.members.add(
+          new StripeMember(
+              sourceBlockId,
+              layerId,
+              codecKind,
+              anchorBlockId,
+              dictEpochId,
+              contentHash64,
+              payload.length));
+      if (stripe.members.size() >= LcpArchiveFormat.DEFAULT_PARITY_STRIPE_K) {
+        emitPendingParitySlabLocked(stripe);
+      }
+    }
+  }
+
+  private void emitPendingParitySlabLocked(PendingStripe stripe) throws IOException {
+    synchronized (ioLock) {
+      if (stripe.members.size() < 2) {
+        stripe.clear();
+        return;
+      }
+      byte[] parityPayload =
+          encodeParityStripePayload(stripe.members, stripe.xorBuf, stripe.maxLen);
+      int alignedLen =
+          LcpArchiveFormat.alignSlabSize(LcpArchiveFormat.SLAB_HEADER_BYTES + parityPayload.length);
+      if (activeWriteOffset + alignedLen > segmentMaxBytes && activeWriteOffset > 0L) {
+        openActiveSegment(activeSegmentId + 1);
+      }
+      long parityId = nextSourceBlockId++;
+      LcpArchiveFormat.Hash128 h128 =
+          LcpArchiveFormat.contentHash128(
+              LcpArchiveFormat.LAYER_VOXEL,
+              LcpArchiveFormat.CODEC_PARITY_XOR,
+              0L,
+              0,
+              parityPayload);
+      byte[] frame =
+          buildSlabFrame(
+              parityId,
+              LcpArchiveFormat.LAYER_VOXEL,
+              LcpArchiveFormat.CODEC_PARITY_XOR,
+              0L,
+              0,
+              h128.hi(),
+              parityPayload,
+              alignedLen);
+      long offset = activeWriteOffset;
+      writeFully(activeWriteChannel, ByteBuffer.wrap(frame), offset);
+      activeWriteOffset += alignedLen;
+      pendingUnflushedBytes += alignedLen;
+      if (pendingUnflushedBytes >= flushBatchBytes) {
+        activeWriteChannel.force(false);
+        pendingUnflushedBytes = 0;
+      }
+      BlockLocation pLoc =
+          new BlockLocation(
+              parityId,
+              activeSegmentId,
+              offset,
+              alignedLen,
+              parityPayload.length,
+              LcpArchiveFormat.LAYER_VOXEL,
+              LcpArchiveFormat.CODEC_PARITY_XOR,
+              0L,
+              0,
+              h128.hi());
+      parityLocations.put(parityId, pLoc);
+      for (StripeMember m : stripe.members) {
+        parityBlockIdByMemberId.put(m.sourceBlockId(), parityId);
+      }
+      stripe.clear();
+    }
+  }
+
+  private void registerParityLocationLocked(BlockLocation pLoc, byte[] parityPayload)
+      throws LcpCorruptionException {
+    synchronized (ioLock) {
+      ParsedParityStripe stripe = parseParityStripe(parityPayload);
+      parityLocations.put(pLoc.sourceBlockId(), pLoc);
+      for (StripeMember m : stripe.members()) {
+        parityBlockIdByMemberId.put(m.sourceBlockId(), pLoc.sourceBlockId());
+      }
+    }
+  }
+
+  private DecodedSlab tryReconstructFromParityLocked(
+      long missingBlockId, LcpCorruptionException trigger) throws IOException {
+    synchronized (ioLock) {
+      if (reconstructingParity) {
+        return null;
+      }
+      Long parityId = parityBlockIdByMemberId.get(missingBlockId);
+      if (parityId == null) {
+        return null;
+      }
+      BlockLocation pLoc = parityLocations.get(parityId);
+      if (pLoc == null) {
+        return null;
+      }
+      reconstructingParity = true;
+      try {
+        DecodedSlab paritySlab =
+            readSlabAtLocked(pLoc.segmentId(), pLoc.fileOffset(), pLoc.alignedLength(), parityId);
+        if (paritySlab.codecKind() != LcpArchiveFormat.CODEC_PARITY_XOR) {
+          return null;
+        }
+        byte[] raw = paritySlab.payload();
+        ParsedParityStripe stripe = parseParityStripe(raw);
+        List<StripeMember> members = stripe.members();
+        int headerBytes = stripe.xorOffset();
+        int maxPayloadLen = stripe.maxPayloadLen();
+        if (maxPayloadLen < 0 || headerBytes + maxPayloadLen != raw.length) {
+          return null;
+        }
+        StripeMember target = null;
+        for (StripeMember m : members) {
+          if (m.sourceBlockId() == missingBlockId) {
+            target = m;
+            break;
+          }
+        }
+        if (target == null || target.payloadLen() < 0 || target.payloadLen() > maxPayloadLen) {
+          return null;
+        }
+        byte[] acc = Arrays.copyOfRange(raw, headerBytes, headerBytes + maxPayloadLen);
+        for (StripeMember m : members) {
+          if (m.sourceBlockId() == missingBlockId) {
+            continue;
+          }
+          BlockLocation mLoc = locations.get(m.sourceBlockId());
+          if (mLoc == null) {
+            return null;
+          }
+          DecodedSlab peer =
+              readSlabAtLocked(
+                  mLoc.segmentId(), mLoc.fileOffset(), mLoc.alignedLength(), m.sourceBlockId());
+          byte[] peerBytes = peer.payload();
+          if (peerBytes.length != m.payloadLen()) {
+            return null;
+          }
+          for (int i = 0; i < peerBytes.length; i++) {
+            acc[i] ^= peerBytes[i];
+          }
+        }
+        byte[] recovered = Arrays.copyOf(acc, target.payloadLen());
+        LcpArchiveFormat.Hash128 check =
+            LcpArchiveFormat.contentHash128(
+                target.layerId(),
+                target.codecKind(),
+                target.anchorBlockId(),
+                target.dictEpochId(),
+                recovered);
+        if (check.hi() != target.contentHash64()) {
+          return null;
+        }
+        parityRepairs++;
+        return new DecodedSlab(
+            target.sourceBlockId(),
+            target.layerId(),
+            target.codecKind(),
+            target.anchorBlockId(),
+            target.dictEpochId(),
+            target.contentHash64(),
+            recovered);
+      } catch (LcpCorruptionException secondary) {
+        trigger.addSuppressed(secondary);
+        return null;
+      } finally {
+        reconstructingParity = false;
+      }
+    }
+  }
+
+  private static byte[] encodeParityStripePayload(
+      List<StripeMember> members, byte[] xorBuf, int maxPayloadLen) {
+    ByteArrayOutputStream out =
+        new ByteArrayOutputStream(16 + members.size() * 18 + Math.max(0, maxPayloadLen));
+    out.write(PARITY_WIRE_VERSION_V2);
+    out.write(members.size());
+    LcpArchiveFormat.writeVarInt(out, maxPayloadLen);
+    long prevBlockId = 0L;
+    for (StripeMember m : members) {
+      LcpArchiveFormat.writeZigZagVarLong(out, m.sourceBlockId() - prevBlockId);
+      prevBlockId = m.sourceBlockId();
+      out.write(((m.layerId() & 0x0F) << 4) | (m.codecKind() & 0x0F));
+      LcpArchiveFormat.writeVarLong(out, m.anchorBlockId());
+      LcpArchiveFormat.writeZigZagVarInt(out, m.dictEpochId());
+      LcpArchiveFormat.writeVarInt(out, m.payloadLen());
+      LcpArchiveFormat.writeLeLong(out, m.contentHash64());
+    }
+    if (maxPayloadLen > 0) {
+      out.write(xorBuf, 0, maxPayloadLen);
+    }
+    return out.toByteArray();
+  }
+
+  private static ParsedParityStripe parseParityStripe(byte[] payload) throws LcpCorruptionException {
+    if (payload == null || payload.length < 3) {
+      throw new LcpCorruptionException("Truncated CODEC_PARITY_XOR header");
+    }
+    ByteBuffer bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
+    int ver = bb.get() & 0xFF;
+    int count = bb.get() & 0xFF;
+    if (count < 2 || count > 64) {
+      throw new LcpCorruptionException("Invalid CODEC_PARITY_XOR stripe member count: " + count);
+    }
+    if (ver == PARITY_WIRE_VERSION) {
+      if (payload.length < 6) {
+        throw new LcpCorruptionException("Truncated CODEC_PARITY_XOR v1 header");
+      }
+      int maxPayloadLen = bb.getInt();
+      if (maxPayloadLen < 0) {
+        throw new LcpCorruptionException("Invalid CODEC_PARITY_XOR v1 maxPayloadLen");
+      }
+      int headerBytes = 6 + count * PARITY_MEMBER_BYTES;
+      if (payload.length != headerBytes + maxPayloadLen) {
+        throw new LcpCorruptionException("Truncated CODEC_PARITY_XOR v1 stripe payload");
+      }
+      List<StripeMember> members = new ArrayList<>(count);
+      for (int i = 0; i < count; i++) {
+        long blockId = bb.getLong();
+        int layerId = bb.get() & 0xFF;
+        int codecKind = bb.get() & 0xFF;
+        long anchorId = bb.getLong();
+        int dictEpochId = bb.getInt();
+        long contentHash64 = bb.getLong();
+        int payloadLen = bb.getInt();
+        members.add(
+            new StripeMember(
+                blockId, layerId, codecKind, anchorId, dictEpochId, contentHash64, payloadLen));
+      }
+      return new ParsedParityStripe(members, headerBytes, maxPayloadLen);
+    }
+    if (ver == PARITY_WIRE_VERSION_V2) {
+      int maxPayloadLen = LcpArchiveFormat.readVarInt(bb);
+      if (maxPayloadLen < 0) {
+        throw new LcpCorruptionException("Invalid CODEC_PARITY_XOR v2 maxPayloadLen");
+      }
+      List<StripeMember> members = new ArrayList<>(count);
+      long prevBlockId = 0L;
+      for (int i = 0; i < count; i++) {
+        long blockId = prevBlockId + LcpArchiveFormat.readZigZagVarLong(bb);
+        prevBlockId = blockId;
+        if (!bb.hasRemaining()) {
+          throw new LcpCorruptionException("Truncated CODEC_PARITY_XOR v2 member header");
+        }
+        int packedLc = bb.get() & 0xFF;
+        int layerId = (packedLc >>> 4) & 0x0F;
+        int codecKind = packedLc & 0x0F;
+        long anchorId = LcpArchiveFormat.readVarLong(bb);
+        int dictEpochId = LcpArchiveFormat.readZigZagVarInt(bb);
+        int payloadLen = LcpArchiveFormat.readVarInt(bb);
+        if (blockId <= 0L
+            || anchorId < 0L
+            || payloadLen < 0
+            || payloadLen > maxPayloadLen
+            || bb.remaining() < 8) {
+          throw new LcpCorruptionException("Corrupt CODEC_PARITY_XOR v2 member bounds");
+        }
+        long contentHash64 = bb.getLong();
+        members.add(
+            new StripeMember(
+                blockId, layerId, codecKind, anchorId, dictEpochId, contentHash64, payloadLen));
+      }
+      int headerBytes = bb.position();
+      if (payload.length != headerBytes + maxPayloadLen) {
+        throw new LcpCorruptionException("Truncated CODEC_PARITY_XOR v2 stripe payload");
+      }
+      return new ParsedParityStripe(members, headerBytes, maxPayloadLen);
+    }
+    throw new LcpCorruptionException("Unsupported CODEC_PARITY_XOR version: " + ver);
   }
 
   public void resetIoStats() {

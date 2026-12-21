@@ -137,6 +137,8 @@ public final class LcpArchiveEngine implements Closeable {
     private final EpochTier tier;
     private final long parentEpochId;
     private final Map<CoordKey, MapEntry> entries;
+    private final Map<CoordKey, long[]> pendingChunkRoots = new LinkedHashMap<>();
+    private final Map<CoordKey, Long> pendingElidedAuditTicks = new LinkedHashMap<>();
     private final Map<CoordKey, Map<String, byte[]>> pendingAnchorNbtCache = new HashMap<>();
     private long anchorTick = -1L;
     private SkipKind skipKind = SkipKind.FULL;
@@ -184,9 +186,9 @@ public final class LcpArchiveEngine implements Closeable {
       int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
       CoordKey key = new CoordKey(LcpArchiveFormat.LAYER_VOXEL, worldId, rx, rz, localIdx, 0);
 
-      long[] prevSecRefs = null;
+      long[] prevSecRefs = pendingChunkRoots.get(key);
       MapEntry prev = entries.get(key);
-      if (prev != null && prev.anchorBlockId() > 0L) {
+      if (prevSecRefs == null && prev != null && prev.anchorBlockId() > 0L) {
         prevSecRefs = merklePool.decodeChunkRoot(prev.anchorBlockId());
       }
       long[] newSecRefs = new long[sections.length];
@@ -195,8 +197,17 @@ public final class LcpArchiveEngine implements Closeable {
         long starAnchor = (prevRef > 0L && pool.locationOf(prevRef) != null) ? prevRef : 0L;
         newSecRefs[s] = merklePool.putSection(sections[s], starAnchor);
       }
-      long chunkRootId = merklePool.putChunkRoot(newSecRefs);
-      entries.put(key, new MapEntry(key, chunkRootId, 0L));
+      if (!pendingChunkRoots.containsKey(key)
+          && prev != null
+          && prev.anchorBlockId() > 0L
+          && prevSecRefs != null
+          && Arrays.equals(prevSecRefs, newSecRefs)) {
+        pendingElidedAuditTicks.remove(key);
+        entries.put(key, new MapEntry(key, prev.anchorBlockId(), 0L));
+        return this;
+      }
+      pendingChunkRoots.put(key, newSecRefs);
+      pendingElidedAuditTicks.remove(key);
       return this;
     }
 
@@ -210,6 +221,9 @@ public final class LcpArchiveEngine implements Closeable {
       int rz = Math.floorDiv(chunkZ, 32);
       int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
       CoordKey key = new CoordKey(LcpArchiveFormat.LAYER_VOXEL, worldId, rx, rz, localIdx, 0);
+      if (pendingChunkRoots.containsKey(key)) {
+        return true;
+      }
       MapEntry prev = entries.get(key);
       return prev != null && prev.anchorBlockId() > 0L;
     }
@@ -251,6 +265,10 @@ public final class LcpArchiveEngine implements Closeable {
       int rz = Math.floorDiv(chunkZ, 32);
       int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
       CoordKey key = new CoordKey(LcpArchiveFormat.LAYER_VOXEL, worldId, rx, rz, localIdx, 0);
+      if (pendingChunkRoots.containsKey(key)) {
+        pendingElidedAuditTicks.put(key, elidedAuditEndTick);
+        return this;
+      }
       MapEntry prev = entries.get(key);
       if (prev == null || prev.anchorBlockId() <= 0L) {
         throw new IllegalStateException(
@@ -268,8 +286,9 @@ public final class LcpArchiveEngine implements Closeable {
 
     /**
      * Records Layer 1 (block entities/ticks), Layer 2 (entities/POI), or Layer 3 (playerdata)
-     * lossless dictionary-coded NBT maps using star-anchored {@code DictNbtDiff} when smaller than
-     * {@code 65%} of a fresh snapshot ({@code PITR-01}, {@code PITR-03}).
+     * lossless dictionary-coded NBT maps using star-anchored or bounded dyadic
+     * ({@code <= 4}-hop) {@code DictNbtDiff} when smaller than {@code 65%} of a fresh snapshot
+     * ({@code PITR-01}, {@code PITR-03}).
      */
     public EpochBuilder putLayerNbt(
         int layerId, String worldId, int rx, int rz, int localIdx, Map<String, byte[]> nbtMap)
@@ -282,30 +301,51 @@ public final class LcpArchiveEngine implements Closeable {
       Objects.requireNonNull(nbtMap, "nbtMap");
       CoordKey key = new CoordKey(layerId, worldId, rx, rz, localIdx, 0);
 
-      byte[] freshSnapshot = LcpDictNbtCodec.encodeDictNbtSnapshot(nbtMap);
+      byte[] freshSnapshot = LcpDictNbtCodec.encodeDictNbtSnapshot(nbtMap, sharedTokenDict);
       MapEntry prev = entries.get(key);
       if (prev != null && prev.anchorBlockId() > 0L) {
         Map<String, byte[]> anchorMap = pendingAnchorNbtCache.get(key);
         if (anchorMap == null) {
           LcpSlabPool.DecodedSlab anchorSlab = pool.readSlab(prev.anchorBlockId());
-          anchorMap = LcpDictNbtCodec.decodeDictNbtSnapshot(anchorSlab.payload());
+          anchorMap =
+              LcpDictNbtCodec.decodeDictNbtSnapshot(anchorSlab.payload(), sharedTokenDict);
           pendingAnchorNbtCache.put(key, anchorMap);
         }
         if (mapsEqual(anchorMap, nbtMap)) {
           entries.put(key, new MapEntry(key, prev.anchorBlockId(), 0L));
           return this;
         }
-        byte[] diffBytes = LcpDictNbtCodec.encodeDictNbtDiff(anchorMap, nbtMap);
-        if (diffBytes.length <= freshSnapshot.length * LcpArchiveFormat.MAX_DELTA_ANCHOR_RATIO) {
+        byte[] chosenDiff = LcpDictNbtCodec.encodeDictNbtDiff(anchorMap, nbtMap, sharedTokenDict);
+        long chosenParentId = prev.anchorBlockId();
+
+        if (prev.deltaBlockId() > 0L) {
+          int prevDepth = layerNbtDeltaDepth(prev.deltaBlockId());
+          if (prevDepth > 0 && prevDepth < MAX_LAYER_NBT_DELTA_DEPTH) {
+            Map<String, byte[]> prevMap =
+                checkoutLayerNbtByBlocks(prev.anchorBlockId(), prev.deltaBlockId());
+            if (mapsEqual(prevMap, nbtMap)) {
+              entries.put(key, prev);
+              return this;
+            }
+            byte[] incDiff = LcpDictNbtCodec.encodeDictNbtDiff(prevMap, nbtMap, sharedTokenDict);
+            if (incDiff.length * 5 < chosenDiff.length * 4) {
+              chosenDiff = incDiff;
+              chosenParentId = prev.deltaBlockId();
+            }
+          }
+        }
+
+        if (chosenDiff.length <= freshSnapshot.length * LcpArchiveFormat.MAX_DELTA_ANCHOR_RATIO) {
           long deltaId =
               pool.putSlab(
-                  layerId, LcpArchiveFormat.CODEC_DICT_NBT_DIFF, prev.anchorBlockId(), 0, diffBytes);
+                  layerId, LcpArchiveFormat.CODEC_DICT_NBT_DIFF, chosenParentId, 0, chosenDiff);
           entries.put(key, new MapEntry(key, prev.anchorBlockId(), deltaId));
           return this;
         }
       }
       long anchorId =
           pool.putSlab(layerId, LcpArchiveFormat.CODEC_DICT_NBT_SNAPSHOT, 0L, 0, freshSnapshot);
+      pendingAnchorNbtCache.put(key, nbtMap);
       entries.put(key, new MapEntry(key, anchorId, 0L));
       return this;
     }
@@ -316,8 +356,60 @@ public final class LcpArchiveEngine implements Closeable {
         throw new IllegalStateException("EpochBuilder already committed");
       }
       committed = true;
+      if (!pendingChunkRoots.isEmpty()) {
+        List<CoordKey> stagedKeys = new ArrayList<>(pendingChunkRoots.keySet());
+        for (int off = 0;
+            off < stagedKeys.size();
+            off += LcpMerkleOctantPool.MAX_CHUNK_ROOT_TABLE_ENTRIES) {
+          int end =
+              Math.min(stagedKeys.size(), off + LcpMerkleOctantPool.MAX_CHUNK_ROOT_TABLE_ENTRIES);
+          List<long[]> page = new ArrayList<>(end - off);
+          for (int i = off; i < end; i++) {
+            page.add(pendingChunkRoots.get(stagedKeys.get(i)));
+          }
+          long[] packedRefs = merklePool.putChunkRootTable(page);
+          for (int i = off; i < end; i++) {
+            CoordKey ck = stagedKeys.get(i);
+            Long elidedTick = pendingElidedAuditTicks.remove(ck);
+            long deltaField = elidedTick != null ? encodeElidedAuditEndTick(elidedTick) : 0L;
+            entries.put(ck, new MapEntry(ck, packedRefs[i - off], deltaField));
+          }
+        }
+        pendingChunkRoots.clear();
+        pendingElidedAuditTicks.clear();
+      }
+      sharedTokenDict.saveAtomicIfDirty(dictFile);
       pool.flush();
       long watermarkHash = computeEntriesWatermarkHash(entries);
+      Map<CoordKey, MapEntry> commitEntries = entries;
+      SkipKind commitSkipKind = skipKind;
+      long commitBaseEpochId = baseEpochId;
+      if (skipKind == SkipKind.FULL
+          && baseEpochId == 0L
+          && !entries.isEmpty()
+          && !LcpCompactor.hasElidedVoxelEntries(entries)) {
+        int r = (int) Math.floorMod(epochId - 1L, DYADIC_ANCHOR_STRIDE);
+        if (r > 0) {
+          long candidateBaseId = epochId - Integer.lowestOneBit(r);
+          EpochIndexEntry baseIdx = epochIndexMap.get(candidateBaseId);
+          if (baseIdx != null
+              && wallTimeMillis >= baseIdx.wallTimeMillis()
+              && (wallTimeMillis - baseIdx.wallTimeMillis()) <= DYADIC_MAX_SPAN_MS) {
+            EpochSnapshot baseSnap = loadEpochCached(candidateBaseId);
+            if (!LcpCompactor.hasElidedVoxelEntries(baseSnap)) {
+              Map<CoordKey, MapEntry> baseFull = materializeEntries(baseSnap);
+              if (!LcpCompactor.hasElidedVoxelEntries(baseFull)) {
+                Map<CoordKey, MapEntry> delta = computeDeltaEntries(entries, baseFull);
+                if (delta.size() < (entries.size() * 4) / 5) {
+                  commitEntries = delta;
+                  commitSkipKind = SkipKind.WARM_1H_REVERSE_DIFF;
+                  commitBaseEpochId = candidateBaseId;
+                }
+              }
+            }
+          }
+        }
+      }
       EpochSnapshot snap =
           new EpochSnapshot(
               epochId,
@@ -325,13 +417,14 @@ public final class LcpArchiveEngine implements Closeable {
               tier,
               parentEpochId,
               watermarkHash,
-              entries,
+              commitEntries,
               0,
               false,
               anchorTick,
-              skipKind,
-              baseEpochId);
+              commitSkipKind,
+              commitBaseEpochId);
       LcpEpochMap.writeEpoch(mapsDir, snap);
+      epochCache.put(epochId, snap);
       latestEpoch = snap;
       totalEpochsCommitted++;
       appendToEpochIndex(EpochIndexEntry.fromSnapshot(snap));
@@ -341,9 +434,18 @@ public final class LcpArchiveEngine implements Closeable {
     }
   }
 
+  /** Periodic full collected-state anchor stride for dyadic {@code O(log W)} skip-point epochs. */
+  public static final int DYADIC_ANCHOR_STRIDE = 24;
+
+  private static final long DYADIC_MAX_SPAN_MS = 24L * 3_600_000L;
+  private static final int MAX_SKIP_CHAIN_HOPS = 32;
+  private static final int MAX_LAYER_NBT_DELTA_DEPTH = 4;
+  private static final int EPOCH_CACHE_MAX_SIZE = 128;
+
   private final Path archiveRoot;
   private final Path poolDir;
   private final Path mapsDir;
+  private final Path dictFile;
   private final PitrConfig config;
   private final boolean readOnly;
   private final FileChannel lockChannel;
@@ -352,6 +454,7 @@ public final class LcpArchiveEngine implements Closeable {
   private final LcpMerkleOctantPool merklePool;
   private final LcpMerkleDiffEngine diffEngine;
   private final LcpCompactor compactor;
+  private final LcpDictNbtCodec.SharedTokenDict sharedTokenDict;
 
   private EpochSnapshot latestEpoch;
   private long totalEpochsCommitted;
@@ -359,6 +462,7 @@ public final class LcpArchiveEngine implements Closeable {
   private final List<EpochIndexEntry> epochIndexByWallTime = new ArrayList<>();
   private final List<EpochIndexEntry> epochIndexByTick = new ArrayList<>();
   private final Map<Long, EpochIndexEntry> epochIndexMap = new HashMap<>();
+  private final Map<Long, EpochSnapshot> epochCache = new java.util.concurrent.ConcurrentHashMap<>(64);
   private boolean closed;
 
   public static LcpArchiveEngine openWritable(Path archiveRoot, PitrConfig config)
@@ -378,6 +482,7 @@ public final class LcpArchiveEngine implements Closeable {
     this.readOnly = readOnly;
     this.poolDir = archiveRoot.resolve("pool");
     this.mapsDir = archiveRoot.resolve("maps");
+    this.dictFile = archiveRoot.resolve("dict.lcpd");
     Files.createDirectories(poolDir);
     Files.createDirectories(mapsDir);
 
@@ -406,6 +511,7 @@ public final class LcpArchiveEngine implements Closeable {
       this.merklePool = new LcpMerkleOctantPool(createdPool);
       this.diffEngine = new LcpMerkleDiffEngine(merklePool);
       this.compactor = new LcpCompactor(archiveRoot, mapsDir, createdPool, merklePool, config);
+      this.sharedTokenDict = LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(dictFile);
 
       HeadMeta head = LcpEpochMap.readHeadMeta(archiveRoot);
       if (head.latestEpochId() > 0L) {
@@ -551,47 +657,128 @@ public final class LcpArchiveEngine implements Closeable {
   /** Loads the epoch checkpoint snapshot for {@code epochId}. */
   public EpochSnapshot loadEpoch(long epochId) throws IOException {
     ensureOpen();
-    return LcpEpochMap.readEpoch(mapsDir, epochId);
+    return loadEpochCached(epochId);
+  }
+
+  private EpochSnapshot loadEpochCached(long epochId) throws IOException {
+    EpochSnapshot cached = epochCache.get(epochId);
+    if (cached != null) {
+      return cached;
+    }
+    EpochSnapshot loaded = LcpEpochMap.readEpoch(mapsDir, epochId);
+    if (epochCache.size() >= EPOCH_CACHE_MAX_SIZE) {
+      epochCache.clear();
+    }
+    epochCache.put(epochId, loaded);
+    return loaded;
   }
 
   /**
-   * Resolves a {@link MapEntry} for {@code key} in {@code snap}, transparently applying the
-   * 1-hop star-reverse-diff overlay against {@code baseEpochId} for {@link SkipKind#WARM_1H_REVERSE_DIFF}.
+   * Resolves a {@link MapEntry} for {@code key} in {@code snap}, transparently walking the dyadic
+   * {@code baseEpochId} skip chain in {@code O(log W)} hops ({@code <= 32} hops, cycle-guarded,
+   * {@code S-004}).
    */
   public MapEntry resolveMapEntry(EpochSnapshot snap, CoordKey key) throws IOException {
     Objects.requireNonNull(snap, "snap");
     Objects.requireNonNull(key, "key");
-    MapEntry direct = snap.entries().get(key);
-    if (direct != null) {
-      return direct.isTombstone() ? null : direct;
+    EpochSnapshot cur = snap;
+    Set<Long> visited = null;
+    for (int hop = 0; hop <= MAX_SKIP_CHAIN_HOPS; hop++) {
+      MapEntry direct = cur.entries().get(key);
+      if (direct != null) {
+        return direct.isTombstone() ? null : direct;
+      }
+      if (cur.skipKind() != SkipKind.WARM_1H_REVERSE_DIFF || cur.baseEpochId() <= 0L) {
+        return null;
+      }
+      if (visited == null) {
+        visited = new HashSet<>(8);
+        visited.add(cur.epochId());
+      }
+      long nextBaseId = cur.baseEpochId();
+      if (!visited.add(nextBaseId)) {
+        throw new LcpCorruptionException(
+            "Cycle detected in LCP epoch skip chain at epochId=" + nextBaseId);
+      }
+      cur = loadEpochCached(nextBaseId);
     }
-    if (snap.skipKind() == SkipKind.WARM_1H_REVERSE_DIFF && snap.baseEpochId() > 0L) {
-      EpochSnapshot base = LcpEpochMap.readEpoch(mapsDir, snap.baseEpochId());
-      MapEntry inherited = base.entries().get(key);
-      return (inherited != null && !inherited.isTombstone()) ? inherited : null;
-    }
-    return null;
+    throw new LcpCorruptionException(
+        "LCP epoch skip chain exceeded max depth " + MAX_SKIP_CHAIN_HOPS + " from epochId=" + snap.epochId());
   }
 
   /**
-   * Materializes the full {@link CoordKey} map for {@code snap} (merging {@code baseEpochId} when
-   * {@code snap} is a {@link SkipKind#WARM_1H_REVERSE_DIFF}).
+   * Materializes the full {@link CoordKey} map for {@code snap}, folding any multi-hop dyadic
+   * {@code baseEpochId} skip chain from root anchor down to {@code snap} ({@code S-004}).
    */
   public Map<CoordKey, MapEntry> materializeEntries(EpochSnapshot snap) throws IOException {
     Objects.requireNonNull(snap, "snap");
     if (snap.skipKind() != SkipKind.WARM_1H_REVERSE_DIFF || snap.baseEpochId() <= 0L) {
       return snap.entries();
     }
-    EpochSnapshot base = LcpEpochMap.readEpoch(mapsDir, snap.baseEpochId());
-    Map<CoordKey, MapEntry> merged = new TreeMap<>(base.entries());
-    for (Map.Entry<CoordKey, MapEntry> e : snap.entries().entrySet()) {
-      if (e.getValue().isTombstone()) {
-        merged.remove(e.getKey());
-      } else {
-        merged.put(e.getKey(), e.getValue());
+    List<EpochSnapshot> chain = new ArrayList<>(6);
+    Set<Long> visited = new HashSet<>(8);
+    EpochSnapshot cur = snap;
+    while (true) {
+      if (!visited.add(cur.epochId())) {
+        throw new LcpCorruptionException(
+            "Cycle detected in LCP epoch skip chain at epochId=" + cur.epochId());
+      }
+      chain.add(cur);
+      if (cur.skipKind() != SkipKind.WARM_1H_REVERSE_DIFF || cur.baseEpochId() <= 0L) {
+        break;
+      }
+      if (chain.size() > MAX_SKIP_CHAIN_HOPS) {
+        throw new LcpCorruptionException(
+            "LCP epoch skip chain exceeded max depth " + MAX_SKIP_CHAIN_HOPS + " from epochId=" + snap.epochId());
+      }
+      cur = loadEpochCached(cur.baseEpochId());
+    }
+    Map<CoordKey, MapEntry> merged = new TreeMap<>(chain.get(chain.size() - 1).entries());
+    for (int i = chain.size() - 2; i >= 0; i--) {
+      for (Map.Entry<CoordKey, MapEntry> e : chain.get(i).entries().entrySet()) {
+        if (e.getValue().isTombstone()) {
+          merged.remove(e.getKey());
+        } else {
+          merged.put(e.getKey(), e.getValue());
+        }
       }
     }
     return merged;
+  }
+
+  private EpochSnapshot materializeSnapshot(EpochSnapshot snap) throws IOException {
+    if (snap.skipKind() != SkipKind.WARM_1H_REVERSE_DIFF || snap.baseEpochId() <= 0L) {
+      return snap;
+    }
+    return new EpochSnapshot(
+        snap.epochId(),
+        snap.wallTimeMillis(),
+        snap.tier(),
+        snap.parentEpochId(),
+        snap.watermarksHash(),
+        materializeEntries(snap),
+        snap.secDedRepairsOnLoad(),
+        snap.loadedFromMirror(),
+        snap.anchorTick(),
+        SkipKind.FULL,
+        0L);
+  }
+
+  private static Map<CoordKey, MapEntry> computeDeltaEntries(
+      Map<CoordKey, MapEntry> targetFull, Map<CoordKey, MapEntry> baseFull) {
+    Map<CoordKey, MapEntry> diff = new TreeMap<>();
+    for (Map.Entry<CoordKey, MapEntry> e : targetFull.entrySet()) {
+      MapEntry baseEntry = baseFull.get(e.getKey());
+      if (!e.getValue().equals(baseEntry)) {
+        diff.put(e.getKey(), e.getValue());
+      }
+    }
+    for (CoordKey baseKey : baseFull.keySet()) {
+      if (!targetFull.containsKey(baseKey)) {
+        diff.put(baseKey, new MapEntry(baseKey, 0L, 0L));
+      }
+    }
+    return diff;
   }
 
   private void rebuildEpochIndex() throws IOException {
@@ -649,7 +836,7 @@ public final class LcpArchiveEngine implements Closeable {
   public int[][] checkoutChunkVoxels(String worldId, int chunkX, int chunkZ, long epochId)
       throws IOException {
     ensureOpen();
-    EpochSnapshot snap = LcpEpochMap.readEpoch(mapsDir, epochId);
+    EpochSnapshot snap = loadEpochCached(epochId);
     return checkoutChunkVoxels(worldId, chunkX, chunkZ, snap);
   }
 
@@ -690,7 +877,7 @@ public final class LcpArchiveEngine implements Closeable {
       String worldId, int chunkX, int chunkZ, long epochId, BaseChunkVoxelProvider baseProvider)
       throws IOException {
     ensureOpen();
-    EpochSnapshot snap = LcpEpochMap.readEpoch(mapsDir, epochId);
+    EpochSnapshot snap = loadEpochCached(epochId);
     return checkoutChunkVoxelsWithBaseFallback(worldId, chunkX, chunkZ, snap, baseProvider);
   }
 
@@ -713,8 +900,9 @@ public final class LcpArchiveEngine implements Closeable {
   }
 
   /**
-   * Returns the raw Layer 0 {@link MapEntry} for {@code (worldId, chunkX, chunkZ)} in {@code snap},
-   * or {@code null} if the chunk is absent.
+   * Returns the resolved Layer 0 {@link MapEntry} for {@code (worldId, chunkX, chunkZ)} in
+   * {@code snap} (transparently walking dyadic {@code baseEpochId} skip chains), or {@code null}
+   * if the chunk is absent.
    */
   public MapEntry resolveChunkVoxelEntry(
       EpochSnapshot snap, String worldId, int chunkX, int chunkZ) {
@@ -723,7 +911,17 @@ public final class LcpArchiveEngine implements Closeable {
     int rz = Math.floorDiv(chunkZ, 32);
     int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
     CoordKey key = new CoordKey(LcpArchiveFormat.LAYER_VOXEL, worldId, rx, rz, localIdx, 0);
-    return snap.entries().get(key);
+    if (snap.skipKind() != SkipKind.WARM_1H_REVERSE_DIFF || snap.baseEpochId() <= 0L) {
+      MapEntry direct = snap.entries().get(key);
+      return (direct != null && !direct.isTombstone()) ? direct : null;
+    }
+    try {
+      return resolveMapEntry(snap, key);
+    } catch (IOException ex) {
+      throw new java.io.UncheckedIOException(
+          "Failed resolving dyadic skip chain for chunk (" + worldId + "," + chunkX + "," + chunkZ + ")",
+          ex);
+    }
   }
 
   /**
@@ -735,13 +933,13 @@ public final class LcpArchiveEngine implements Closeable {
   public long resolveChunkRootId(String worldId, int chunkX, int chunkZ, long epochId)
       throws IOException {
     ensureOpen();
-    return resolveChunkRootId(LcpEpochMap.readEpoch(mapsDir, epochId), worldId, chunkX, chunkZ);
+    return resolveChunkRootId(loadEpochCached(epochId), worldId, chunkX, chunkZ);
   }
 
   /**
    * Resolves the materialized {@code ChunkMerkleRoot} block ID for {@code (worldId, chunkX, chunkZ)}
-   * from an already-loaded {@link EpochSnapshot} with zero disk I/O. Returns {@code 0L} if absent
-   * or elided to strict {@code .lcau} ({@code SUB-06}).
+   * from an already-loaded {@link EpochSnapshot}. Returns {@code 0L} if absent or elided to strict
+   * {@code .lcau} ({@code SUB-06}).
    */
   public long resolveChunkRootId(EpochSnapshot snap, String worldId, int chunkX, int chunkZ) {
     MapEntry entry = resolveChunkVoxelEntry(snap, worldId, chunkX, chunkZ);
@@ -755,7 +953,7 @@ public final class LcpArchiveEngine implements Closeable {
   public Map<String, byte[]> checkoutLayerNbt(
       int layerId, String worldId, int rx, int rz, int localIdx, long epochId) throws IOException {
     ensureOpen();
-    EpochSnapshot snap = LcpEpochMap.readEpoch(mapsDir, epochId);
+    EpochSnapshot snap = loadEpochCached(epochId);
     return checkoutLayerNbt(layerId, worldId, rx, rz, localIdx, snap);
   }
 
@@ -773,13 +971,67 @@ public final class LcpArchiveEngine implements Closeable {
     if (entry == null || entry.anchorBlockId() <= 0L) {
       return null;
     }
-    LcpSlabPool.DecodedSlab anchorSlab = pool.readSlab(entry.anchorBlockId());
-    Map<String, byte[]> anchor = LcpDictNbtCodec.decodeDictNbtSnapshot(anchorSlab.payload());
-    if (entry.deltaBlockId() <= 0L) {
-      return anchor;
+    return checkoutLayerNbtByBlocks(entry.anchorBlockId(), entry.deltaBlockId());
+  }
+
+  private int layerNbtDeltaDepth(long deltaBlockId) {
+    int depth = 0;
+    long cur = deltaBlockId;
+    Set<Long> visited = new HashSet<>(8);
+    while (cur > 0L && depth <= MAX_SKIP_CHAIN_HOPS) {
+      if (!visited.add(cur)) {
+        return MAX_SKIP_CHAIN_HOPS + 1;
+      }
+      LcpSlabPool.BlockLocation loc = pool.locationOf(cur);
+      if (loc == null || loc.codecKind() != LcpArchiveFormat.CODEC_DICT_NBT_DIFF) {
+        break;
+      }
+      depth++;
+      cur = loc.anchorBlockId();
     }
-    LcpSlabPool.DecodedSlab deltaSlab = pool.readSlab(entry.deltaBlockId());
-    return LcpDictNbtCodec.applyDictNbtDiff(anchor, deltaSlab.payload());
+    return depth;
+  }
+
+  private Map<String, byte[]> checkoutLayerNbtByBlocks(long anchorBlockId, long deltaBlockId)
+      throws IOException {
+    if (deltaBlockId <= 0L) {
+      LcpSlabPool.DecodedSlab anchorSlab = pool.readSlab(anchorBlockId);
+      return LcpDictNbtCodec.decodeDictNbtSnapshot(anchorSlab.payload(), sharedTokenDict);
+    }
+    List<LcpSlabPool.DecodedSlab> diffs = new ArrayList<>(5);
+    Set<Long> visited = new HashSet<>(8);
+    long cur = deltaBlockId;
+    LcpSlabPool.DecodedSlab rootSlab = null;
+    for (int hop = 0; hop <= MAX_SKIP_CHAIN_HOPS; hop++) {
+      if (!visited.add(cur)) {
+        throw new LcpCorruptionException("Cycle detected in Layer NBT delta chain at blockId=" + cur);
+      }
+      LcpSlabPool.DecodedSlab slab = pool.readSlab(cur);
+      if (slab.codecKind() == LcpArchiveFormat.CODEC_DICT_NBT_SNAPSHOT) {
+        rootSlab = slab;
+        break;
+      }
+      if (slab.codecKind() != LcpArchiveFormat.CODEC_DICT_NBT_DIFF) {
+        throw new LcpCorruptionException(
+            "Unexpected Layer NBT codecKind=" + slab.codecKind() + " at blockId=" + cur);
+      }
+      diffs.add(slab);
+      long nextParent = slab.anchorBlockId() > 0L ? slab.anchorBlockId() : anchorBlockId;
+      if (nextParent <= 0L) {
+        throw new LcpCorruptionException("Missing parent anchor for Layer NBT diff blockId=" + cur);
+      }
+      cur = nextParent;
+    }
+    if (rootSlab == null) {
+      throw new LcpCorruptionException(
+          "Layer NBT delta chain exceeded max depth from blockId=" + deltaBlockId);
+    }
+    Map<String, byte[]> state =
+        LcpDictNbtCodec.decodeDictNbtSnapshot(rootSlab.payload(), sharedTokenDict);
+    for (int i = diffs.size() - 1; i >= 0; i--) {
+      state = LcpDictNbtCodec.applyDictNbtDiff(state, diffs.get(i).payload(), sharedTokenDict);
+    }
+    return state;
   }
 
   /** Runs {@code O(1)} pointer-equality bounding-box diff between two epochs ({@code PITR-02}). */
@@ -797,8 +1049,59 @@ public final class LcpArchiveEngine implements Closeable {
       int sectionCount)
       throws IOException {
     ensureOpen();
-    EpochSnapshot snapA = LcpEpochMap.readEpoch(mapsDir, epochA);
-    EpochSnapshot snapB = LcpEpochMap.readEpoch(mapsDir, epochB);
+    EpochSnapshot rawA = loadEpochCached(epochA);
+    EpochSnapshot rawB = loadEpochCached(epochB);
+    Map<CoordKey, MapEntry> targetedA = new TreeMap<>();
+    Map<CoordKey, MapEntry> targetedB = new TreeMap<>();
+    if (minX <= maxX && minZ <= maxZ) {
+      int minCx = Math.floorDiv(minX, 16);
+      int maxCx = Math.floorDiv(maxX, 16);
+      int minCz = Math.floorDiv(minZ, 16);
+      int maxCz = Math.floorDiv(maxZ, 16);
+      for (int cx = minCx; cx <= maxCx; cx++) {
+        int rx = Math.floorDiv(cx, 32);
+        int lx = cx & 31;
+        for (int cz = minCz; cz <= maxCz; cz++) {
+          int rz = Math.floorDiv(cz, 32);
+          int localIdx = ((cz & 31) << 5) | lx;
+          CoordKey ck = new CoordKey(LcpArchiveFormat.LAYER_VOXEL, worldId, rx, rz, localIdx, 0);
+          MapEntry entryA = resolveMapEntry(rawA, ck);
+          if (entryA != null) {
+            targetedA.put(ck, entryA);
+          }
+          MapEntry entryB = resolveMapEntry(rawB, ck);
+          if (entryB != null) {
+            targetedB.put(ck, entryB);
+          }
+        }
+      }
+    }
+    EpochSnapshot snapA =
+        new EpochSnapshot(
+            rawA.epochId(),
+            rawA.wallTimeMillis(),
+            rawA.tier(),
+            rawA.parentEpochId(),
+            rawA.watermarksHash(),
+            targetedA,
+            rawA.secDedRepairsOnLoad(),
+            rawA.loadedFromMirror(),
+            rawA.anchorTick(),
+            SkipKind.FULL,
+            0L);
+    EpochSnapshot snapB =
+        new EpochSnapshot(
+            rawB.epochId(),
+            rawB.wallTimeMillis(),
+            rawB.tier(),
+            rawB.parentEpochId(),
+            rawB.watermarksHash(),
+            targetedB,
+            rawB.secDedRepairsOnLoad(),
+            rawB.loadedFromMirror(),
+            rawB.anchorTick(),
+            SkipKind.FULL,
+            0L);
     return diffEngine.diffBox(
         worldId, snapA, snapB, minX, minY, minZ, maxX, maxY, maxZ, minSectionY, sectionCount);
   }
@@ -807,7 +1110,11 @@ public final class LcpArchiveEngine implements Closeable {
   public List<VoxelEpochTransition> voxelHistory(
       String worldId, int x, int y, int z, int minSectionY) throws IOException {
     ensureOpen();
-    List<EpochSnapshot> all = LcpEpochMap.loadAllEpochs(mapsDir);
+    List<EpochSnapshot> rawAll = LcpEpochMap.loadAllEpochs(mapsDir);
+    List<EpochSnapshot> all = new ArrayList<>(rawAll.size());
+    for (EpochSnapshot s : rawAll) {
+      all.add(materializeSnapshot(s));
+    }
     return diffEngine.voxelHistory(worldId, all, x, y, z, minSectionY);
   }
 
@@ -829,16 +1136,18 @@ public final class LcpArchiveEngine implements Closeable {
     ensureWritable();
     LcpCompactor.CompactionReport report =
         compactor.compact(nowWallTimeMillis, pinnedEpochIds, elidedResolver);
+    epochCache.clear();
+    merklePool.clearReadCaches();
     HeadMeta head = LcpEpochMap.readHeadMeta(archiveRoot);
     if (head.latestEpochId() > 0L) {
-      latestEpoch = LcpEpochMap.readEpoch(mapsDir, head.latestEpochId());
+      latestEpoch = loadEpochCached(head.latestEpochId());
       totalEpochsCommitted = head.totalEpochsCommitted();
     }
     rebuildEpochIndex();
     return report;
   }
 
-  private record VoxelRootContext(CoordKey key, long epochId) {}
+  private record VoxelRootContext(CoordKey key, long epochId, long rootRef) {}
 
   private record SectionVerifyContext(CoordKey key, long epochId, int sectionIdx) {}
 
@@ -872,10 +1181,19 @@ public final class LcpArchiveEngine implements Closeable {
     int mirrorFailovers = 0;
     int[] forbiddenMagic = new int[1];
 
-    Map<Long, VoxelRootContext> uniqueChunkRoots = new LinkedHashMap<>();
-    PrimitiveLongList chunkRootIds = new PrimitiveLongList(64);
+    Map<Long, List<VoxelRootContext>> uniqueChunkRootsBySlabId = new LinkedHashMap<>();
+    Set<Long> seenChunkRootRefs = new HashSet<>();
+    PrimitiveLongList chunkRootSlabIds = new PrimitiveLongList(64);
     Set<Long> otherBlockSet = new HashSet<>();
     PrimitiveLongList otherBlockIds = new PrimitiveLongList(64);
+
+    if (Files.exists(dictFile)) {
+      try {
+        LcpDictNbtCodec.SharedTokenDict.loadOrEmpty(dictFile);
+      } catch (LcpCorruptionException ex) {
+        faults.add(new LcpFault(-1, "", 0, 0, 0, 0, -1, 0L, 0L, ex.getMessage()));
+      }
+    }
 
     List<Long> epochIds = LcpEpochMap.listEpochIds(mapsDir);
     for (long id : epochIds) {
@@ -890,9 +1208,16 @@ public final class LcpArchiveEngine implements Closeable {
           CoordKey k = e.getKey();
           MapEntry entry = e.getValue();
           if (k.layerId() == LcpArchiveFormat.LAYER_VOXEL && entry.anchorBlockId() > 0L) {
-            long rootId = entry.anchorBlockId();
-            if (uniqueChunkRoots.putIfAbsent(rootId, new VoxelRootContext(k, id)) == null) {
-              chunkRootIds.add(rootId);
+            long rootRef = entry.anchorBlockId();
+            if (seenChunkRootRefs.add(rootRef)) {
+              long backingSlabId = LcpMerkleOctantPool.chunkRootSlabBlockId(rootRef);
+              List<VoxelRootContext> list = uniqueChunkRootsBySlabId.get(backingSlabId);
+              if (list == null) {
+                list = new ArrayList<>(4);
+                uniqueChunkRootsBySlabId.put(backingSlabId, list);
+                chunkRootSlabIds.add(backingSlabId);
+              }
+              list.add(new VoxelRootContext(k, id, rootRef));
             }
           } else {
             if (entry.anchorBlockId() > 0L && otherBlockSet.add(entry.anchorBlockId())) {
@@ -913,58 +1238,93 @@ public final class LcpArchiveEngine implements Closeable {
     Map<Long, SectionVerifyContext> uniqueSections = new LinkedHashMap<>();
     PrimitiveLongList sectionIds = new PrimitiveLongList(256);
 
-    // Pass 1: Verify all unique ChunkMerkleRoot slabs in bounded segment-grouped batches.
-    for (int pos = 0; pos < chunkRootIds.size; ) {
-      int batchLen = nextVerifyBatchCount(chunkRootIds.data, pos, chunkRootIds.size);
-      long[] slice = Arrays.copyOfRange(chunkRootIds.data, pos, pos + batchLen);
+    // Pass 1: Verify all unique ChunkMerkleRoot / ChunkRootTable slabs in bounded segment-grouped batches.
+    for (int pos = 0; pos < chunkRootSlabIds.size; ) {
+      int batchLen = nextVerifyBatchCount(chunkRootSlabIds.data, pos, chunkRootSlabIds.size);
+      long[] slice = Arrays.copyOfRange(chunkRootSlabIds.data, pos, pos + batchLen);
       LcpSlabPool.BatchReadResult batch = pool.readSlabsBatchTolerant(slice, batchLen);
       for (int i = 0; i < batchLen; i++) {
-        long rootId = slice[i];
-        VoxelRootContext ctx = uniqueChunkRoots.get(rootId);
-        LcpCorruptionException readErr = batch.failures().get(rootId);
+        long backingSlabId = slice[i];
+        List<VoxelRootContext> ctxList = uniqueChunkRootsBySlabId.get(backingSlabId);
+        VoxelRootContext primaryCtx = ctxList.get(0);
+        LcpCorruptionException readErr = batch.failures().get(backingSlabId);
         if (readErr != null) {
           faults.add(
               new LcpFault(
-                  ctx.key().layerId(),
-                  ctx.key().worldId(),
-                  ctx.key().rx(),
-                  ctx.key().rz(),
-                  ctx.key().localIdx(),
+                  primaryCtx.key().layerId(),
+                  primaryCtx.key().worldId(),
+                  primaryCtx.key().rx(),
+                  primaryCtx.key().rz(),
+                  primaryCtx.key().localIdx(),
                   0,
                   -1,
-                  ctx.epochId(),
-                  rootId,
+                  primaryCtx.epochId(),
+                  backingSlabId,
                   readErr.getMessage()));
           continue;
         }
-        LcpSlabPool.DecodedSlab slab = batch.slabs().get(rootId);
+        LcpSlabPool.DecodedSlab slab = batch.slabs().get(backingSlabId);
         if (slab == null) {
           continue;
         }
         recordVerifiedSlabAndCheckMagic(slab, verifiedSlabIds, faults, forbiddenMagic);
         try {
-          long[] secRefs = merklePool.decodeChunkRootFromSlab(slab);
-          for (int s = 0; s < secRefs.length; s++) {
-            long secRef = secRefs[s];
-            if (secRef > 0L
-                && uniqueSections.putIfAbsent(
-                        secRef, new SectionVerifyContext(ctx.key(), ctx.epochId(), s))
-                    == null) {
-              sectionIds.add(secRef);
+          if (slab.codecKind() == LcpArchiveFormat.CODEC_CHUNK_ROOT_TABLE) {
+            long[][] table = merklePool.decodeChunkRootTableFromSlab(slab);
+            for (VoxelRootContext ctx : ctxList) {
+              int slot = LcpMerkleOctantPool.chunkRootSlotIndex(ctx.rootRef());
+              if (!LcpMerkleOctantPool.isPackedChunkRootRef(ctx.rootRef())
+                  || slot < 0
+                  || slot >= table.length) {
+                faults.add(
+                    new LcpFault(
+                        ctx.key().layerId(),
+                        ctx.key().worldId(),
+                        ctx.key().rx(),
+                        ctx.key().rz(),
+                        ctx.key().localIdx(),
+                        0,
+                        -1,
+                        ctx.epochId(),
+                        backingSlabId,
+                        "Packed ChunkRootTable slot out of bounds: slot=" + slot));
+                continue;
+              }
+              long[] secRefs = table[slot];
+              for (int s = 0; s < secRefs.length; s++) {
+                long secRef = secRefs[s];
+                if (secRef > 0L
+                    && uniqueSections.putIfAbsent(
+                            secRef, new SectionVerifyContext(ctx.key(), ctx.epochId(), s))
+                        == null) {
+                  sectionIds.add(secRef);
+                }
+              }
+            }
+          } else {
+            long[] secRefs = merklePool.decodeChunkRootFromSlab(slab);
+            for (int s = 0; s < secRefs.length; s++) {
+              long secRef = secRefs[s];
+              if (secRef > 0L
+                  && uniqueSections.putIfAbsent(
+                          secRef, new SectionVerifyContext(primaryCtx.key(), primaryCtx.epochId(), s))
+                      == null) {
+                sectionIds.add(secRef);
+              }
             }
           }
         } catch (LcpCorruptionException ex) {
           faults.add(
               new LcpFault(
-                  ctx.key().layerId(),
-                  ctx.key().worldId(),
-                  ctx.key().rx(),
-                  ctx.key().rz(),
-                  ctx.key().localIdx(),
+                  primaryCtx.key().layerId(),
+                  primaryCtx.key().worldId(),
+                  primaryCtx.key().rx(),
+                  primaryCtx.key().rz(),
+                  primaryCtx.key().localIdx(),
                   0,
                   -1,
-                  ctx.epochId(),
-                  rootId,
+                  primaryCtx.epochId(),
+                  backingSlabId,
                   ex.getMessage()));
         }
       }
@@ -1312,9 +1672,11 @@ public final class LcpArchiveEngine implements Closeable {
       List<LcpSlabPool.BlockLocation> locs = new ArrayList<>(scan.recoveredLocations().values());
       locs.sort(java.util.Comparator.comparingLong(LcpSlabPool.BlockLocation::sourceBlockId));
       for (LcpSlabPool.BlockLocation loc : locs) {
+        if (loc.codecKind() == LcpArchiveFormat.CODEC_PARITY_XOR) {
+          continue;
+        }
         try {
-          LcpSlabPool.DecodedSlab slab =
-              pool.readSlabAt(loc.segmentId(), loc.fileOffset(), loc.alignedLength(), loc.sourceBlockId());
+          LcpSlabPool.DecodedSlab slab = pool.readSlab(loc.sourceBlockId());
           outPool.putSlabPreservingId(
               slab.sourceBlockId(),
               slab.layerId(),
@@ -1331,9 +1693,34 @@ public final class LcpArchiveEngine implements Closeable {
                   loc.layerId(), "", 0, 0, 0, 0, -1, 0L, loc.sourceBlockId(), ex.getMessage()));
         }
       }
+      // Recover any single corrupt data slabs protected by XOR parity stripes into outPool.
+      List<Long> parityCandidates = pool.allParityProtectedMemberIds();
+      Collections.sort(parityCandidates);
+      for (long refId : parityCandidates) {
+        if (refId > 0L && !recoveredIds.contains(refId)) {
+          try {
+            LcpSlabPool.DecodedSlab healedSlab = pool.readSlab(refId);
+            outPool.putSlabPreservingId(
+                healedSlab.sourceBlockId(),
+                healedSlab.layerId(),
+                healedSlab.codecKind(),
+                healedSlab.anchorBlockId(),
+                healedSlab.dictEpochId(),
+                healedSlab.contentHash64(),
+                healedSlab.payload());
+            recoveredIds.add(healedSlab.sourceBlockId());
+            slabsCopied++;
+          } catch (LcpCorruptionException ex) {
+            unrecoverable.add(
+                new LcpFault(
+                    -1, "", 0, 0, 0, 0, -1, 0L, refId, "XOR parity heal failed: " + ex.getMessage()));
+          }
+        }
+      }
       outPool.flush();
 
       EpochSnapshot lastHealthy = null;
+      Set<Long> healedEpochIds = new HashSet<>();
       for (long epochId : LcpEpochMap.listEpochIds(mapsDir)) {
         try {
           EpochSnapshot snap = LcpEpochMap.readEpoch(mapsDir, epochId);
@@ -1344,9 +1731,17 @@ public final class LcpArchiveEngine implements Closeable {
           Map<CoordKey, MapEntry> remapped = new TreeMap<>();
           for (Map.Entry<CoordKey, MapEntry> e : snap.entries().entrySet()) {
             MapEntry me = e.getValue();
+            if (me.isTombstone()) {
+              remapped.put(e.getKey(), me);
+              continue;
+            }
+            long anchorCheckId =
+                e.getKey().layerId() == LcpArchiveFormat.LAYER_VOXEL
+                    ? LcpMerkleOctantPool.chunkRootSlabBlockId(me.anchorBlockId())
+                    : me.anchorBlockId();
             long newAnchor =
                 me.anchorBlockId() > 0L
-                    ? (recoveredIds.contains(me.anchorBlockId()) ? me.anchorBlockId() : 0L)
+                    ? (recoveredIds.contains(anchorCheckId) ? me.anchorBlockId() : 0L)
                     : me.anchorBlockId();
             long newDelta =
                 me.deltaBlockId() > 0L
@@ -1384,6 +1779,15 @@ public final class LcpArchiveEngine implements Closeable {
             }
             remapped.put(e.getKey(), new MapEntry(e.getKey(), newAnchor, newDelta));
           }
+          SkipKind healedSkip = snap.skipKind();
+          long healedBase = snap.baseEpochId();
+          if (healedBase > 0L && !healedEpochIds.contains(healedBase)) {
+            // Preserve forward-reference anchors only if the epoch file exists; otherwise keep metadata.
+            if (!Files.exists(LcpEpochMap.epochPath(mapsDir, healedBase))) {
+              healedSkip = SkipKind.FULL;
+              healedBase = 0L;
+            }
+          }
           EpochSnapshot healed =
               new EpochSnapshot(
                   snap.epochId(),
@@ -1393,13 +1797,20 @@ public final class LcpArchiveEngine implements Closeable {
                   computeEntriesWatermarkHash(remapped),
                   remapped,
                   0,
-                  false);
+                  false,
+                  snap.anchorTick(),
+                  healedSkip,
+                  healedBase);
           LcpEpochMap.writeEpoch(outMapsDir, healed);
+          healedEpochIds.add(healed.epochId());
           lastHealthy = healed;
           epochsRecovered++;
         } catch (LcpCorruptionException ex) {
           unrecoverable.add(new LcpFault(-1, "", 0, 0, 0, 0, -1, epochId, 0L, ex.getMessage()));
         }
+      }
+      if (!sharedTokenDict.isEmpty()) {
+        sharedTokenDict.saveAtomicIfDirty(outputDir.resolve("dict.lcpd"));
       }
       if (lastHealthy != null) {
         LcpEpochMap.writeHeadMeta(
@@ -1467,6 +1878,8 @@ public final class LcpArchiveEngine implements Closeable {
       return;
     }
     closed = true;
+    epochCache.clear();
+    merklePool.clearReadCaches();
     IOException first = null;
     try {
       pool.close();

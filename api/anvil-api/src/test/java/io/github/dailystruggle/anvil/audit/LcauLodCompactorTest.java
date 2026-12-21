@@ -376,4 +376,71 @@ class LcauLodCompactorTest {
       assertTrue(new RollbackPlan(List.of(), 0, 0, List.of()).entityReverts().isEmpty());
     }
   }
+
+  @Test
+  void frequencyCodedPeriodicCycleLiftsMultiBlockRedstoneClockLosslessly(@TempDir Path dir)
+      throws IOException {
+    // 8-event multi-block 4-repeater redstone clock cycling every 8 ticks for 500 cycles (4,000 events)
+    int redstoneActor = 42;
+    List<AuditEvent> clockEvents = new ArrayList<>(4000);
+    int[][] coords = {{2, 64, 2}, {3, 64, 2}, {3, 64, 3}, {2, 64, 3}};
+    for (int r = 0; r < 500; r++) {
+      long base = 1000L + r * 8L;
+      for (int c = 0; c < 4; c++) {
+        // Repeater turns ON, then OFF 4 ticks later
+        clockEvents.add(
+            new AuditEvent(
+                base + c * 2L,
+                WORLD,
+                coords[c][0],
+                coords[c][1],
+                coords[c][2],
+                redstoneActor,
+                LcauArchiveFormat.ACTION_BLOCK_CHANGE,
+                100 + c,
+                200 + c,
+                0,
+                null,
+                0L));
+        clockEvents.add(
+            new AuditEvent(
+                base + c * 2L + 1L,
+                WORLD,
+                coords[c][0],
+                coords[c][1],
+                coords[c][2],
+                redstoneActor,
+                LcauArchiveFormat.ACTION_BLOCK_CHANGE,
+                200 + c,
+                100 + c,
+                0,
+                null,
+                0L));
+      }
+    }
+
+    LcauMetaPool metaPool = new LcauMetaPool(dir.resolve("clock-meta"));
+    CausalAstCodec.EncodedChunkBlock enc =
+        CausalAstCodec.encodeChunkBlock(
+            WORLD, 0, 0, clockEvents, LcauArchiveFormat.CaptureMode.STRICT, metaPool, null);
+    assertEquals(4000, enc.stats().eventsLifted(), "All 4,000 redstone clock events must lift into PERIODIC_CYCLE");
+    assertTrue(
+        enc.bytes().length < 160,
+        "Frequency-coded 4,000-event redstone clock should encode in < 160 bytes, got " + enc.bytes().length);
+
+    // Exact bit-for-bit lossless decode round-trip
+    List<AuditEvent> decoded = CausalAstCodec.decodeChunkBlock(WORLD, enc.bytes(), metaPool, null);
+    assertEquals(clockEvents, decoded);
+
+    // O(1) predicate pushdown: miss returns 0, hit returns exact 1,000 events at (3,64,2)
+    assertTrue(
+        CausalAstCodec.decodeChunkBlockForCoord(
+                WORLD, enc.bytes(), 9, 64, 9, 0L, Long.MAX_VALUE, metaPool, null, null)
+            .isEmpty());
+    assertEquals(
+        1000,
+        CausalAstCodec.decodeChunkBlockForCoord(
+                WORLD, enc.bytes(), 3, 64, 2, 0L, Long.MAX_VALUE, metaPool, null, null)
+            .size());
+  }
 }

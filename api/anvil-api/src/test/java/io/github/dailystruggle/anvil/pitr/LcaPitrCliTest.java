@@ -460,5 +460,36 @@ class LcaPitrCliTest {
             },
             new PrintStream(outBuf, true, StandardCharsets.UTF_8),
             new PrintStream(errBuf, true, StandardCharsets.UTF_8)));
+
+    // Verify compact front-coded #LCP_PALETTE_V2 round-trip (consecutive + sparse IDs) and idempotent rewrite
+    Path palDir = tmp.resolve("palette-v2");
+    java.util.Map<Integer, String> pal = new java.util.LinkedHashMap<>();
+    pal.put(0, "minecraft:air");
+    pal.put(1, "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]");
+    pal.put(2, "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=true]");
+    pal.put(10, "minecraft:oak_stairs[facing=south,half=top,shape=outer_left,waterlogged=false]");
+    LcaPitrCli.writeStatePalette(palDir, pal);
+    LcaPitrCli.writeStatePalette(palDir, pal); // idempotent skip path
+    assertEquals(pal, LcaPitrCli.loadStatePalette(palDir));
+    assertTrue(
+        Files.size(palDir.resolve(LcaPitrCli.STATE_PALETTE_FILE_NAME)) < 200,
+        "Front-coded palette should stay compact");
+
+    // Verify LcpDictNbtCodec sparse byte-level DIFF_OP_PATCH round-trip on shifted JSON/NBT payloads
+    StringBuilder baseJson = new StringBuilder(2048);
+    baseJson.append("{\"stats\":{\"minecraft:mined\":{");
+    for (int i = 0; i < 40; i++) {
+      if (i > 0) baseJson.append(',');
+      baseJson.append("\"minecraft:block_").append(i).append("\":").append(100 + i);
+    }
+    baseJson.append("}},\"DataVersion\":4440}");
+    String v1 = baseJson.toString();
+    String v2 = v1.replace("\"minecraft:block_12\":112", "\"minecraft:block_12\":123456");
+    java.util.Map<String, byte[]> anchor = java.util.Map.of("stats/p1.json", v1.getBytes(StandardCharsets.UTF_8));
+    java.util.Map<String, byte[]> updated = java.util.Map.of("stats/p1.json", v2.getBytes(StandardCharsets.UTF_8));
+    byte[] diff = LcpDictNbtCodec.encodeDictNbtDiff(anchor, updated);
+    assertTrue(diff.length < v2.length() / 4, "Expected sparse byte patch < 25% of full payload, got " + diff.length);
+    java.util.Map<String, byte[]> restored = LcpDictNbtCodec.applyDictNbtDiff(anchor, diff);
+    assertArrayEquals(updated.get("stats/p1.json"), restored.get("stats/p1.json"));
   }
 }

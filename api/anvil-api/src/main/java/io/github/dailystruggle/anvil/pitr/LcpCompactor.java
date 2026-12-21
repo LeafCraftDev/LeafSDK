@@ -110,11 +110,15 @@ public final class LcpCompactor {
     for (EpochSnapshot snap : epochs) {
       byId.put(snap.epochId(), snap);
     }
-    // Transitively protect base anchors of any explicitly pinned star-reverse-diff epochs (S-002).
-    for (long pid : List.copyOf(pinned)) {
-      EpochSnapshot ps = byId.get(pid);
-      if (ps != null && ps.baseEpochId() > 0L) {
-        pinned.add(ps.baseEpochId());
+    // Transitively protect base anchors of any explicitly pinned skip-point chains (S-002).
+    boolean addedPin = true;
+    while (addedPin) {
+      addedPin = false;
+      for (long pid : List.copyOf(pinned)) {
+        EpochSnapshot ps = byId.get(pid);
+        if (ps != null && ps.baseEpochId() > 0L && pinned.add(ps.baseEpochId())) {
+          addedPin = true;
+        }
       }
     }
 
@@ -173,9 +177,11 @@ public final class LcpCompactor {
               if (changedTier) {
                 promotedWarm++;
               }
+              retained.add(updated);
+            } else {
+              retained.add(snap);
             }
-            retained.add(updated);
-            materializedById.put(updated.epochId(), fullEntries);
+            materializedById.put(snap.epochId(), fullEntries);
             continue;
           }
         }
@@ -224,12 +230,37 @@ public final class LcpCompactor {
     // Pass 2: Fold retained 1h Warm skip points into compact star-reverse diffs against the
     // nearest newer retained self-contained anchor (24h Cold anchor or newest full epoch).
     List<EpochSnapshot> anchors = new ArrayList<>();
-    for (EpochSnapshot snap : retained) {
+    int newestRetainedIdx = -1;
+    for (int i = 0; i < retained.size(); i++) {
+      EpochSnapshot snap = retained.get(i);
+      if (snap.epochId() == newestEpochId) {
+        newestRetainedIdx = i;
+      }
+      Map<CoordKey, MapEntry> snapMat = materializedById.get(snap.epochId());
+      boolean snapElided =
+          hasElidedVoxelEntries(snap) || (snapMat != null && hasElidedVoxelEntries(snapMat));
       if (snap.skipKind() != SkipKind.WARM_1H_REVERSE_DIFF
           && snap.baseEpochId() == 0L
-          && !hasElidedVoxelEntries(snap)
+          && !snapElided
           && (snap.skipKind() == SkipKind.COLD_24H_ANCHOR || snap.epochId() == newestEpochId)) {
         anchors.add(snap);
+      } else if (snap.epochId() == newestEpochId && !snapElided) {
+        Map<CoordKey, MapEntry> newestFull = materializedById.get(snap.epochId());
+        if (newestFull != null) {
+          anchors.add(
+              new EpochSnapshot(
+                  snap.epochId(),
+                  snap.wallTimeMillis(),
+                  snap.tier(),
+                  snap.parentEpochId(),
+                  snap.watermarksHash(),
+                  newestFull,
+                  0,
+                  false,
+                  snap.anchorTick(),
+                  SkipKind.FULL,
+                  0L));
+        }
       }
     }
     if (!anchors.isEmpty()) {
@@ -248,7 +279,17 @@ public final class LcpCompactor {
           continue;
         }
         Map<CoordKey, MapEntry> reverseDiff = computeStarReverseDiff(warmFull, anchorFull);
-        if (reverseDiff.size() < warmFull.size()) {
+        boolean strictlySmaller =
+            w.baseEpochId() > 0L
+                ? reverseDiff.size() < w.entries().size()
+                : reverseDiff.size() < warmFull.size();
+        if (strictlySmaller) {
+          if (anchor.epochId() == newestEpochId
+              && newestRetainedIdx >= 0
+              && retained.get(newestRetainedIdx).baseEpochId() > 0L) {
+            LcpEpochMap.writeEpoch(mapsDir, anchor);
+            retained.set(newestRetainedIdx, anchor);
+          }
           EpochSnapshot folded =
               new EpochSnapshot(
                   w.epochId(),
@@ -269,10 +310,52 @@ public final class LcpCompactor {
       }
     }
 
-    // Transitively protect every baseEpochId still referenced by any retained epoch (S-002).
+    // Materialize any non-pinned retained dyadic delta whose baseEpochId is being pruned so
+    // expired epochs and dead slabs are reclaimed cleanly without dangling skip references.
+    Set<Long> retainedIds = new HashSet<>(retained.size() * 2);
     for (EpochSnapshot snap : retained) {
-      if (snap.baseEpochId() > 0L) {
-        pinned.add(snap.baseEpochId());
+      retainedIds.add(snap.epochId());
+    }
+    for (int i = 0; i < retained.size(); i++) {
+      EpochSnapshot snap = retained.get(i);
+      if (snap.baseEpochId() > 0L
+          && !retainedIds.contains(snap.baseEpochId())
+          && !pinned.contains(snap.epochId())) {
+        Map<CoordKey, MapEntry> full = materializedById.get(snap.epochId());
+        if (full != null) {
+          EpochSnapshot materialized =
+              new EpochSnapshot(
+                  snap.epochId(),
+                  snap.wallTimeMillis(),
+                  snap.tier(),
+                  snap.parentEpochId(),
+                  snap.watermarksHash(),
+                  full,
+                  0,
+                  false,
+                  snap.anchorTick(),
+                  SkipKind.FULL,
+                  0L);
+          LcpEpochMap.writeEpoch(mapsDir, materialized);
+          retained.set(i, materialized);
+        }
+      }
+    }
+
+    // Transitively protect every baseEpochId still referenced by any retained epoch (S-002).
+    boolean addedRetainedBase = true;
+    while (addedRetainedBase) {
+      addedRetainedBase = false;
+      for (EpochSnapshot snap : retained) {
+        if (snap.baseEpochId() > 0L && pinned.add(snap.baseEpochId())) {
+          addedRetainedBase = true;
+        }
+      }
+      for (long pid : List.copyOf(pinned)) {
+        EpochSnapshot ps = byId.get(pid);
+        if (ps != null && ps.baseEpochId() > 0L && pinned.add(ps.baseEpochId())) {
+          addedRetainedBase = true;
+        }
       }
     }
     prunedIds.removeIf(pinned::contains);
@@ -353,13 +436,15 @@ public final class LcpCompactor {
   /** Computes the complete set of live {@code sourceBlockId}s reachable from {@code retained}. */
   public Set<Long> collectLiveBlockIds(List<EpochSnapshot> retained) throws IOException {
     Set<Long> liveIds = new HashSet<>();
+    Set<Long> visitedChunkRootRefs = new HashSet<>();
     for (EpochSnapshot snap : retained) {
       for (Map.Entry<CoordKey, MapEntry> e : snap.entries().entrySet()) {
         CoordKey key = e.getKey();
         MapEntry entry = e.getValue();
         if (key.layerId() == LcpArchiveFormat.LAYER_VOXEL) {
           if (entry.anchorBlockId() > 0L) {
-            merklePool.collectReachableBlockIds(entry.anchorBlockId(), liveIds);
+            merklePool.collectReachableBlockIds(
+                entry.anchorBlockId(), liveIds, visitedChunkRootRefs);
           }
           if (entry.deltaBlockId() > 0L) {
             liveIds.add(entry.deltaBlockId());
@@ -368,8 +453,14 @@ public final class LcpCompactor {
           if (entry.anchorBlockId() > 0L) {
             liveIds.add(entry.anchorBlockId());
           }
-          if (entry.deltaBlockId() > 0L) {
-            liveIds.add(entry.deltaBlockId());
+          long curDelta = entry.deltaBlockId();
+          int hops = 0;
+          while (curDelta > 0L && hops++ <= 32 && liveIds.add(curDelta)) {
+            LcpSlabPool.BlockLocation loc = pool.locationOf(curDelta);
+            if (loc == null || loc.codecKind() != LcpArchiveFormat.CODEC_DICT_NBT_DIFF) {
+              break;
+            }
+            curDelta = loc.anchorBlockId();
           }
         }
       }
@@ -382,16 +473,24 @@ public final class LcpCompactor {
     if (snap.skipKind() != SkipKind.WARM_1H_REVERSE_DIFF || snap.baseEpochId() <= 0L) {
       return snap.entries();
     }
-    EpochSnapshot base = byId.get(snap.baseEpochId());
-    if (base == null) {
-      return snap.entries();
+    List<EpochSnapshot> chain = new ArrayList<>(6);
+    Set<Long> visited = new HashSet<>(8);
+    EpochSnapshot cur = snap;
+    while (cur != null && visited.add(cur.epochId()) && chain.size() <= 32) {
+      chain.add(cur);
+      if (cur.skipKind() != SkipKind.WARM_1H_REVERSE_DIFF || cur.baseEpochId() <= 0L) {
+        break;
+      }
+      cur = byId.get(cur.baseEpochId());
     }
-    Map<CoordKey, MapEntry> merged = new TreeMap<>(base.entries());
-    for (Map.Entry<CoordKey, MapEntry> e : snap.entries().entrySet()) {
-      if (e.getValue().isTombstone()) {
-        merged.remove(e.getKey());
-      } else {
-        merged.put(e.getKey(), e.getValue());
+    Map<CoordKey, MapEntry> merged = new TreeMap<>(chain.get(chain.size() - 1).entries());
+    for (int i = chain.size() - 2; i >= 0; i--) {
+      for (Map.Entry<CoordKey, MapEntry> e : chain.get(i).entries().entrySet()) {
+        if (e.getValue().isTombstone()) {
+          merged.remove(e.getKey());
+        } else {
+          merged.put(e.getKey(), e.getValue());
+        }
       }
     }
     return merged;
@@ -471,7 +570,7 @@ public final class LcpCompactor {
     return hasElidedVoxelEntries(snap.entries());
   }
 
-  private static boolean hasElidedVoxelEntries(Map<CoordKey, MapEntry> entries) {
+  static boolean hasElidedVoxelEntries(Map<CoordKey, MapEntry> entries) {
     for (MapEntry entry : entries.values()) {
       if (LcpArchiveEngine.isVoxelEntryElidedToAudit(entry)) {
         return true;

@@ -136,14 +136,25 @@ class GoldLeafMinimaxDominanceProofTest {
         }
       }
 
-      // Proof C.1: 0 disk reads on write-path dedup hits when re-committing identical world!
+      // Proof C.1: 0 disk reads and 0 bytes written when re-committing identical world,
+      // plus 0-read 128-bit slab dedup on duplicate ChunkRootTable / ChunkMerkleRoot writes!
       engine.slabPool().resetIoStats();
+      long poolBytesBefore = engine.slabPool().totalPoolBytes();
       long dedupBefore = engine.slabPool().dedupHits();
       LcpArchiveEngine.EpochBuilder dupEb = engine.beginEpoch(13 * 300_000L, EpochTier.HOT);
       for (int c = 0; c < numChunks; c++) {
         dupEb.putChunkVoxels("minecraft:overworld", c & 3, c >>> 2, world[c]);
       }
       dupEb.commit();
+      assertEquals(
+          poolBytesBefore,
+          engine.slabPool().totalPoolBytes(),
+          "Unchanged world re-commit must append 0 pool bytes");
+      long ep12RootForDedup = engine.resolveChunkRootId("minecraft:overworld", 0, 0, 12L);
+      long[] secRefsForDedup = engine.merklePool().decodeChunkRoot(ep12RootForDedup);
+      long standaloneA = engine.merklePool().putChunkRoot(secRefsForDedup);
+      long standaloneB = engine.merklePool().putChunkRoot(secRefsForDedup);
+      assertEquals(standaloneA, standaloneB, "Identical ChunkMerkleRoot must deduplicate");
       assertTrue(engine.slabPool().dedupHits() > dedupBefore, "Expected 128-bit dedup hits");
       // Chunk root + section anchors match previous epoch -> 0 disk reads during unchanged commit!
       long readsDuringDupCommit = engine.slabPool().diskReadCount();

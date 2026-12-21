@@ -221,6 +221,14 @@ public final class LcauMetaPool {
   private final Map<Long, List<Integer>> dynamicTokenIndex = new HashMap<>();
   private final Set<Long> seenCandidateTokensOnce = new HashSet<>();
 
+  // Strictly byte-budgeted decoded-blob LRU cache (<= 4 MiB RAM, S-002) eliminating repeated
+  // tokenized-anchor + prior-patch decoding during multi-thousand-row radius queries.
+  private static final int MAX_DECODED_CACHE_BYTES = 4 * 1024 * 1024;
+  private static final int MAX_SINGLE_CACHED_BLOB_BYTES = 256 * 1024;
+  private final java.util.LinkedHashMap<Integer, byte[]> decodedCache =
+      new java.util.LinkedHashMap<>(256, 0.75f, true);
+  private int decodedCacheBytes = 0;
+
   private long dedupHits;
   private long priorPatchHits;
   private int persistedCount = 1;
@@ -310,6 +318,15 @@ public final class LcauMetaPool {
 
   /** Resolves {@code metaId} to a defensive copy of its exact payload bytes ({@code S-004}). */
   public byte[] resolve(int metaId) throws LcauCorruptionException {
+    byte[] shared = resolveShared(metaId);
+    return shared.length == 0 ? shared : Arrays.copyOf(shared, shared.length);
+  }
+
+  /**
+   * Package-private read-only resolution returning a cached immutable array (callers such as
+   * {@link LcauArchiveFormat.AuditEvent} perform their own defensive copy, avoiding double-copy).
+   */
+  byte[] resolveShared(int metaId) throws LcauCorruptionException {
     if (metaId < 0 || metaId >= entryCount) {
       throw new LcauCorruptionException("Out-of-bounds LcauMetaPool metaId: " + metaId);
     }
@@ -320,19 +337,41 @@ public final class LcauMetaPool {
   }
 
   private byte[] resolveInternal(int metaId) throws LcauCorruptionException {
+    synchronized (decodedCache) {
+      byte[] hit = decodedCache.get(metaId);
+      if (hit != null) {
+        return hit;
+      }
+    }
     int start = entryOffsets[metaId];
     int end = entryOffsets[metaId + 1];
     byte kind = entryKinds[metaId];
+    byte[] decoded;
     if (kind == KIND_RAW) {
-      return Arrays.copyOfRange(arena, start, end);
+      decoded = Arrays.copyOfRange(arena, start, end);
+    } else if (kind == KIND_TOKENIZED_ANCHOR) {
+      decoded = decodeTokenizedAnchor(arena, start, end);
+    } else if (kind == KIND_PRIOR_PATCH) {
+      decoded = decodePriorPatch(arena, start, end);
+    } else {
+      throw new LcauCorruptionException("Unknown LcauMetaPool entry kind: " + kind);
     }
-    if (kind == KIND_TOKENIZED_ANCHOR) {
-      return decodeTokenizedAnchor(arena, start, end);
+    if (decoded.length <= MAX_SINGLE_CACHED_BLOB_BYTES) {
+      synchronized (decodedCache) {
+        byte[] prev = decodedCache.put(metaId, decoded);
+        if (prev != null) {
+          decodedCacheBytes -= prev.length;
+        }
+        decodedCacheBytes += decoded.length;
+        while (decodedCacheBytes > MAX_DECODED_CACHE_BYTES && decodedCache.size() > 1) {
+          var it = decodedCache.entrySet().iterator();
+          byte[] evicted = it.next().getValue();
+          it.remove();
+          decodedCacheBytes -= evicted.length;
+        }
+      }
     }
-    if (kind == KIND_PRIOR_PATCH) {
-      return decodePriorPatch(arena, start, end);
-    }
-    throw new LcauCorruptionException("Unknown LcauMetaPool entry kind: " + kind);
+    return decoded;
   }
 
   private int appendRecord(byte kind, byte[] record) {

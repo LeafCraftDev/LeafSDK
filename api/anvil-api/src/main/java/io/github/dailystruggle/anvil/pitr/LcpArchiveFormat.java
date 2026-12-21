@@ -38,8 +38,8 @@ public final class LcpArchiveFormat {
   /** Current {@code LCP-ICD-1.0} binary format version. */
   public static final int FORMAT_VERSION = 1;
 
-  /** Alignment stride for self-describing slab reverse-scan recovery ({@code 256 B}). */
-  public static final int SLAB_ALIGNMENT = LeafSubstrateFormat.SLAB_ALIGNMENT;
+  /** Alignment stride for self-describing slab reverse-scan recovery ({@code 64 B}, cache-line aligned). */
+  public static final int SLAB_ALIGNMENT = 64;
 
   /** Fixed header length of each {@code "LCPB"} data slab ({@code 48 B}). */
   public static final int SLAB_HEADER_BYTES = 48;
@@ -77,6 +77,15 @@ public final class LcpArchiveFormat {
   public static final int CODEC_CHUNK_MERKLE_ROOT = 9;
   public static final int CODEC_OCTANT_BUNDLE = 10;
   public static final int CODEC_FLAT_SECTION = 11;
+
+  /** Self-healing XOR erasure parity stripe slab covering up to {@link #DEFAULT_PARITY_STRIPE_K} slabs. */
+  public static final int CODEC_PARITY_XOR = 12;
+
+  /** Packed per-epoch table of up to 256 {@link #CODEC_CHUNK_MERKLE_ROOT} entries sharing one slab. */
+  public static final int CODEC_CHUNK_ROOT_TABLE = 13;
+
+  /** Default number of data slabs protected by each {@link #CODEC_PARITY_XOR} parity slab. */
+  public static final int DEFAULT_PARITY_STRIPE_K = 16;
 
   /** Forbidden solid-stream magic prefixes checked by fail-closed verification ({@code PITR-01}). */
   public static final int MAGIC_ZSTD_LE = LeafSubstrateFormat.MAGIC_ZSTD_LE;
@@ -438,9 +447,12 @@ public final class LcpArchiveFormat {
     return LeafVoxelGeometry.mortonZ(m);
   }
 
-  /** Rounds {@code size} up to the next {@link #SLAB_ALIGNMENT} ({@code 256 B}) boundary. */
+  /** Rounds {@code size} up to the next {@link #SLAB_ALIGNMENT} ({@code 64 B}) boundary. */
   public static int alignSlabSize(int size) {
-    return LeafSubstrateFormat.alignSlabSize(size);
+    if (size < 0) {
+      throw new IllegalArgumentException("size must be >= 0: " + size);
+    }
+    return (size + SLAB_ALIGNMENT - 1) & ~(SLAB_ALIGNMENT - 1);
   }
 
   /** Returns {@code true} if {@code data} begins with a forbidden Zstd or LZ4 frame magic. */

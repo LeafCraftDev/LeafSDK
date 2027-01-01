@@ -2558,7 +2558,7 @@ public final class LcpMerkleOctantPool {
 
   /** Marks all pool block IDs transitively reachable from {@code chunkRootId} for compaction. */
   public void collectReachableBlockIds(long chunkRootId, Set<Long> liveIds) throws IOException {
-    collectReachableBlockIds(chunkRootId, liveIds, null);
+    collectReachableBlockIds(chunkRootId, liveIds, null, null);
   }
 
   /**
@@ -2567,6 +2567,20 @@ public final class LcpMerkleOctantPool {
    */
   public void collectReachableBlockIds(
       long chunkRootId, Set<Long> liveIds, Set<Long> visitedRootRefs) throws IOException {
+    collectReachableBlockIds(chunkRootId, liveIds, visitedRootRefs, null);
+  }
+
+  /**
+   * Collects all physical slab block IDs reachable from {@code chunkRootId} using header-only
+   * section parsing (never full-decoding flat voxel payloads) and an optional sweep-wide
+   * {@code visitedSections} set so deduplicated sections are scanned once across all epochs.
+   */
+  public void collectReachableBlockIds(
+      long chunkRootId,
+      Set<Long> liveIds,
+      Set<Long> visitedRootRefs,
+      Set<Long> visitedSections)
+      throws IOException {
     if (chunkRootId <= 0L) {
       return;
     }
@@ -2581,38 +2595,58 @@ public final class LcpMerkleOctantPool {
       return;
     }
     long[] secRefs = decodeChunkRoot(chunkRootId);
-    Set<Long> visitedSections = new HashSet<>();
+    Set<Long> sectionSeen = visitedSections != null ? visitedSections : new HashSet<>();
     for (long secRef : secRefs) {
-      if (secRef <= 0L || !visitedSections.add(secRef)) {
+      if (secRef <= 0L || !sectionSeen.add(secRef)) {
         continue;
       }
       liveIds.add(secRef);
       ParsedSection ps = readParsedSection(secRef, false);
-      if (ps.mode() == SEC_MODE_VOXEL_DELTA_4D) {
+      int mode = ps.mode();
+      if (mode == SEC_MODE_FLAT_RLE || mode == SEC_MODE_DOM_BITPLANE) {
+        // Self-contained flat anchor: zero external octant slabs and starAnchorBlockId == 0.
+        continue;
+      }
+      if (mode == SEC_MODE_VOXEL_DELTA_4D) {
         List<ParsedSection> chain = collectVoxelDeltaChain(ps, false);
         for (ParsedSection step : chain) {
-          liveIds.add(step.sectionBlockId());
+          long stepId = step.sectionBlockId();
+          liveIds.add(stepId);
+          sectionSeen.add(stepId);
           if (step.starAnchorBlockId() > 0L) {
             liveIds.add(step.starAnchorBlockId());
           }
-          for (long octRef : step.octantRefs()) {
-            long backingId = slabBlockId(octRef);
-            if (backingId > 0L) {
-              liveIds.add(backingId);
-            }
-          }
+          addOctantBackingBlockIds(step.octantRefs(), liveIds);
         }
         continue;
       }
-      DecodedSectionNode node = decodeSectionNode(secRef);
-      if (node.starAnchorBlockId() > 0L) {
-        liveIds.add(node.starAnchorBlockId());
-      }
-      for (long octRef : node.octantRefs()) {
-        long backingId = slabBlockId(octRef);
-        if (backingId > 0L) {
-          liveIds.add(backingId);
+      if (mode == SEC_MODE_STAR_DELTA) {
+        long anchorId = ps.starAnchorBlockId();
+        if (anchorId > 0L) {
+          liveIds.add(anchorId);
+          if (sectionSeen.add(anchorId)) {
+            ParsedSection anchor = readParsedSection(anchorId, false);
+            addOctantBackingBlockIds(anchor.octantRefs(), liveIds);
+          }
         }
+        addOctantBackingBlockIds(ps.octantRefs(), liveIds);
+        continue;
+      }
+      if (ps.starAnchorBlockId() > 0L) {
+        liveIds.add(ps.starAnchorBlockId());
+      }
+      addOctantBackingBlockIds(ps.octantRefs(), liveIds);
+    }
+  }
+
+  private static void addOctantBackingBlockIds(long[] octantRefs, Set<Long> liveIds) {
+    if (octantRefs == null) {
+      return;
+    }
+    for (long octRef : octantRefs) {
+      long backingId = slabBlockId(octRef);
+      if (backingId > 0L) {
+        liveIds.add(backingId);
       }
     }
   }
@@ -2787,53 +2821,110 @@ public final class LcpMerkleOctantPool {
     return out.toByteArray();
   }
 
-  private static byte[] tryEncodeFlatRleSection(int[] sectionVoxels, long merkleHash) {
-    Map<Integer, Integer> stateToIdx = new LinkedHashMap<>();
-    int[] palette = new int[MAX_FLAT_PALETTE_SIZE];
-    int paletteSize = 0;
-    for (int i = 0; i < SECTION_VOXELS; i++) {
-      int st = sectionVoxels[i];
-      if (!stateToIdx.containsKey(st)) {
-        if (paletteSize >= MAX_FLAT_PALETTE_SIZE) {
-          return null;
+  private static final int FLAT_HASH_SIZE = 1024;
+  private static final int FLAT_HASH_MASK = FLAT_HASH_SIZE - 1;
+
+  private static final class FlatEncodeScratch {
+    final int[] tableKeys = new int[FLAT_HASH_SIZE];
+    final int[] tableSlot = new int[FLAT_HASH_SIZE];
+    final int[] usedBuckets = new int[MAX_FLAT_PALETTE_SIZE];
+    final int[] palette = new int[MAX_FLAT_PALETTE_SIZE];
+    final int[] counts = new int[MAX_FLAT_PALETTE_SIZE];
+    final int[] remIndex = new int[MAX_FLAT_PALETTE_SIZE];
+
+    FlatEncodeScratch() {
+      Arrays.fill(this.tableSlot, -1);
+    }
+
+    int lookupSlot(int state) {
+      int pos = (state * 0x9E3779B9) & FLAT_HASH_MASK;
+      while (true) {
+        int slot = this.tableSlot[pos];
+        if (slot < 0) {
+          return -1;
         }
-        stateToIdx.put(st, paletteSize);
-        palette[paletteSize++] = st;
+        if (this.tableKeys[pos] == state) {
+          return slot;
+        }
+        pos = (pos + 1) & FLAT_HASH_MASK;
       }
     }
-    if (paletteSize < 2) {
-      return null;
-    }
-    ByteArrayOutputStream ctrl = new ByteArrayOutputStream(16 + paletteSize * 2);
-    ctrl.write(SEC_MODE_FLAT_RLE);
-    LcpArchiveFormat.writeLeLong(ctrl, merkleHash);
-    LcpArchiveFormat.writeVarInt(ctrl, paletteSize);
-    for (int p = 0; p < paletteSize; p++) {
-      LcpArchiveFormat.writeVarInt(ctrl, palette[p]);
-    }
-    ByteArrayOutputStream body = new ByteArrayOutputStream(512);
-    int i = 0;
-    while (i < SECTION_VOXELS) {
-      int st = sectionVoxels[i];
-      int j = i + 1;
-      while (j < SECTION_VOXELS && sectionVoxels[j] == st) {
-        j++;
+
+    void reset(int paletteSize) {
+      for (int i = 0; i < paletteSize; i++) {
+        this.tableSlot[this.usedBuckets[i]] = -1;
       }
-      int runLen = j - i;
-      int idx = stateToIdx.get(st);
-      if (runLen == 1) {
-        LcpArchiveFormat.writeVarInt(body, idx << 1);
-      } else {
-        LcpArchiveFormat.writeVarInt(body, (idx << 1) | 1);
-        LcpArchiveFormat.writeVarInt(body, runLen - 2);
-      }
-      i = j;
     }
-    ByteArrayOutputStream out = new ByteArrayOutputStream(ctrl.size() + 32 + body.size());
-    writeSecDedBlob(out, ctrl.toByteArray());
-    byte[] bodyBytes = body.toByteArray();
-    out.write(bodyBytes, 0, bodyBytes.length);
-    return out.toByteArray();
+  }
+
+  private static final ThreadLocal<FlatEncodeScratch> FLAT_ENCODE_SCRATCH =
+      ThreadLocal.withInitial(FlatEncodeScratch::new);
+
+  static byte[] tryEncodeFlatRleSection(int[] sectionVoxels, long merkleHash) {
+    FlatEncodeScratch scratch = FLAT_ENCODE_SCRATCH.get();
+    int[] tableKeys = scratch.tableKeys;
+    int[] tableSlot = scratch.tableSlot;
+    int[] usedBuckets = scratch.usedBuckets;
+    int[] palette = scratch.palette;
+    int paletteSize = 0;
+    try {
+      for (int i = 0; i < SECTION_VOXELS; i++) {
+        int st = sectionVoxels[i];
+        int pos = (st * 0x9E3779B9) & FLAT_HASH_MASK;
+        while (true) {
+          int slot = tableSlot[pos];
+          if (slot < 0) {
+            if (paletteSize >= MAX_FLAT_PALETTE_SIZE) {
+              return null;
+            }
+            tableKeys[pos] = st;
+            tableSlot[pos] = paletteSize;
+            usedBuckets[paletteSize] = pos;
+            palette[paletteSize++] = st;
+            break;
+          }
+          if (tableKeys[pos] == st) {
+            break;
+          }
+          pos = (pos + 1) & FLAT_HASH_MASK;
+        }
+      }
+      if (paletteSize < 2) {
+        return null;
+      }
+      ByteArrayOutputStream ctrl = new ByteArrayOutputStream(16 + paletteSize * 2);
+      ctrl.write(SEC_MODE_FLAT_RLE);
+      LcpArchiveFormat.writeLeLong(ctrl, merkleHash);
+      LcpArchiveFormat.writeVarInt(ctrl, paletteSize);
+      for (int p = 0; p < paletteSize; p++) {
+        LcpArchiveFormat.writeVarInt(ctrl, palette[p]);
+      }
+      ByteArrayOutputStream body = new ByteArrayOutputStream(512);
+      int i = 0;
+      while (i < SECTION_VOXELS) {
+        int st = sectionVoxels[i];
+        int j = i + 1;
+        while (j < SECTION_VOXELS && sectionVoxels[j] == st) {
+          j++;
+        }
+        int runLen = j - i;
+        int idx = scratch.lookupSlot(st);
+        if (runLen == 1) {
+          LcpArchiveFormat.writeVarInt(body, idx << 1);
+        } else {
+          LcpArchiveFormat.writeVarInt(body, (idx << 1) | 1);
+          LcpArchiveFormat.writeVarInt(body, runLen - 2);
+        }
+        i = j;
+      }
+      ByteArrayOutputStream out = new ByteArrayOutputStream(ctrl.size() + 32 + body.size());
+      writeSecDedBlob(out, ctrl.toByteArray());
+      byte[] bodyBytes = body.toByteArray();
+      out.write(bodyBytes, 0, bodyBytes.length);
+      return out.toByteArray();
+    } finally {
+      scratch.reset(paletteSize);
+    }
   }
 
   private static int[] decodeFlatRleSection(byte[] raw, int dataBaseOffset, int[] palette)
@@ -2869,91 +2960,113 @@ public final class LcpMerkleOctantPool {
     return decodeFlatRleSection(ps.rawSlabPayload(), ps.dataBaseOffset(), ps.flatPalette());
   }
 
-  private static byte[] tryEncodeDomBitplaneSection(int[] sectionVoxels, long merkleHash) {
-    Map<Integer, Integer> freq = new LinkedHashMap<>();
-    for (int i = 0; i < SECTION_VOXELS; i++) {
-      int st = sectionVoxels[i];
-      Integer c = freq.get(st);
-      if (c == null) {
-        if (freq.size() >= MAX_FLAT_PALETTE_SIZE) {
-          return null;
-        }
-        freq.put(st, 1);
-      } else {
-        freq.put(st, c + 1);
-      }
-    }
-    if (freq.size() < 2) {
-      return null;
-    }
-    int dominantState = sectionVoxels[0];
-    int dominantCount = -1;
-    for (Map.Entry<Integer, Integer> e : freq.entrySet()) {
-      if (e.getValue() > dominantCount) {
-        dominantCount = e.getValue();
-        dominantState = e.getKey();
-      }
-    }
-    if (dominantCount * 4 < SECTION_VOXELS) {
-      return null;
-    }
-    int paletteSize = freq.size();
-    int[] palette = new int[paletteSize];
-    palette[0] = dominantState;
-    Map<Integer, Integer> remToIdx = new HashMap<>(paletteSize * 2);
-    int remPos = 0;
-    for (int st : freq.keySet()) {
-      if (st != dominantState) {
-        palette[1 + remPos] = st;
-        remToIdx.put(st, remPos);
-        remPos++;
-      }
-    }
-    ByteArrayOutputStream ctrl = new ByteArrayOutputStream(16 + paletteSize * 2);
-    ctrl.write(SEC_MODE_DOM_BITPLANE);
-    LcpArchiveFormat.writeLeLong(ctrl, merkleHash);
-    LcpArchiveFormat.writeVarInt(ctrl, paletteSize);
-    for (int p = 0; p < paletteSize; p++) {
-      LcpArchiveFormat.writeVarInt(ctrl, palette[p]);
-    }
-    ByteArrayOutputStream body = new ByteArrayOutputStream(384);
-    int curBit = sectionVoxels[0] == dominantState ? 1 : 0;
-    body.write(curBit);
-    int i = 0;
-    while (i < SECTION_VOXELS) {
-      int j = i + 1;
-      while (j < SECTION_VOXELS && ((sectionVoxels[j] == dominantState ? 1 : 0) == curBit)) {
-        j++;
-      }
-      LcpArchiveFormat.writeVarInt(body, j - i);
-      curBit ^= 1;
-      i = j;
-    }
-    int nonDomCount = SECTION_VOXELS - dominantCount;
-    if (remPos > 1 && nonDomCount > 0) {
-      int bits = Math.max(1, 32 - Integer.numberOfLeadingZeros(remPos - 1));
-      byte[] packed = new byte[(nonDomCount * bits + 7) >>> 3];
-      int bitPos = 0;
-      for (int k = 0; k < SECTION_VOXELS; k++) {
-        int st = sectionVoxels[k];
-        if (st == dominantState) {
-          continue;
-        }
-        int idx = remToIdx.get(st);
-        for (int b = 0; b < bits; b++) {
-          if (((idx >>> b) & 1) != 0) {
-            packed[bitPos >>> 3] |= (byte) (1 << (bitPos & 7));
+  static byte[] tryEncodeDomBitplaneSection(int[] sectionVoxels, long merkleHash) {
+    FlatEncodeScratch scratch = FLAT_ENCODE_SCRATCH.get();
+    int[] tableKeys = scratch.tableKeys;
+    int[] tableSlot = scratch.tableSlot;
+    int[] usedBuckets = scratch.usedBuckets;
+    int[] seenStates = scratch.palette;
+    int[] counts = scratch.counts;
+    int[] remIndex = scratch.remIndex;
+    int paletteSize = 0;
+    try {
+      for (int i = 0; i < SECTION_VOXELS; i++) {
+        int st = sectionVoxels[i];
+        int pos = (st * 0x9E3779B9) & FLAT_HASH_MASK;
+        while (true) {
+          int slot = tableSlot[pos];
+          if (slot < 0) {
+            if (paletteSize >= MAX_FLAT_PALETTE_SIZE) {
+              return null;
+            }
+            tableKeys[pos] = st;
+            tableSlot[pos] = paletteSize;
+            usedBuckets[paletteSize] = pos;
+            seenStates[paletteSize] = st;
+            counts[paletteSize] = 1;
+            paletteSize++;
+            break;
           }
-          bitPos++;
+          if (tableKeys[pos] == st) {
+            counts[slot]++;
+            break;
+          }
+          pos = (pos + 1) & FLAT_HASH_MASK;
         }
       }
-      body.write(packed, 0, packed.length);
+      if (paletteSize < 2) {
+        return null;
+      }
+      int dominantSlot = 0;
+      int dominantCount = counts[0];
+      for (int p = 1; p < paletteSize; p++) {
+        if (counts[p] > dominantCount) {
+          dominantCount = counts[p];
+          dominantSlot = p;
+        }
+      }
+      if (dominantCount * 4 < SECTION_VOXELS) {
+        return null;
+      }
+      int dominantState = seenStates[dominantSlot];
+      int[] palette = new int[paletteSize];
+      palette[0] = dominantState;
+      int remPos = 0;
+      for (int p = 0; p < paletteSize; p++) {
+        if (p != dominantSlot) {
+          palette[1 + remPos] = seenStates[p];
+          remIndex[p] = remPos;
+          remPos++;
+        }
+      }
+      ByteArrayOutputStream ctrl = new ByteArrayOutputStream(16 + paletteSize * 2);
+      ctrl.write(SEC_MODE_DOM_BITPLANE);
+      LcpArchiveFormat.writeLeLong(ctrl, merkleHash);
+      LcpArchiveFormat.writeVarInt(ctrl, paletteSize);
+      for (int p = 0; p < paletteSize; p++) {
+        LcpArchiveFormat.writeVarInt(ctrl, palette[p]);
+      }
+      ByteArrayOutputStream body = new ByteArrayOutputStream(384);
+      int curBit = sectionVoxels[0] == dominantState ? 1 : 0;
+      body.write(curBit);
+      int i = 0;
+      while (i < SECTION_VOXELS) {
+        int j = i + 1;
+        while (j < SECTION_VOXELS && ((sectionVoxels[j] == dominantState ? 1 : 0) == curBit)) {
+          j++;
+        }
+        LcpArchiveFormat.writeVarInt(body, j - i);
+        curBit ^= 1;
+        i = j;
+      }
+      int nonDomCount = SECTION_VOXELS - dominantCount;
+      if (remPos > 1 && nonDomCount > 0) {
+        int bits = Math.max(1, 32 - Integer.numberOfLeadingZeros(remPos - 1));
+        byte[] packed = new byte[(nonDomCount * bits + 7) >>> 3];
+        int bitPos = 0;
+        for (int k = 0; k < SECTION_VOXELS; k++) {
+          int st = sectionVoxels[k];
+          if (st == dominantState) {
+            continue;
+          }
+          int idx = remIndex[scratch.lookupSlot(st)];
+          for (int b = 0; b < bits; b++) {
+            if (((idx >>> b) & 1) != 0) {
+              packed[bitPos >>> 3] |= (byte) (1 << (bitPos & 7));
+            }
+            bitPos++;
+          }
+        }
+        body.write(packed, 0, packed.length);
+      }
+      ByteArrayOutputStream out = new ByteArrayOutputStream(ctrl.size() + 32 + body.size());
+      writeSecDedBlob(out, ctrl.toByteArray());
+      byte[] bodyBytes = body.toByteArray();
+      out.write(bodyBytes, 0, bodyBytes.length);
+      return out.toByteArray();
+    } finally {
+      scratch.reset(paletteSize);
     }
-    ByteArrayOutputStream out = new ByteArrayOutputStream(ctrl.size() + 32 + body.size());
-    writeSecDedBlob(out, ctrl.toByteArray());
-    byte[] bodyBytes = body.toByteArray();
-    out.write(bodyBytes, 0, bodyBytes.length);
-    return out.toByteArray();
   }
 
   private static int[] decodeDomBitplaneSection(byte[] raw, int dataBaseOffset, int[] palette)

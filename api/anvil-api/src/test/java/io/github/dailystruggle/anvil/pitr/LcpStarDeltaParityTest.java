@@ -247,4 +247,99 @@ class LcpStarDeltaParityTest {
       assertFalse(ro.diffBox("minecraft:overworld", 1L, 9L, 0, -48, 0, 15, -33, 15, -4, 4).diffs().isEmpty());
     }
   }
+
+  @Test
+  void compactionReachabilityPreservesAllLiveSectionsAcrossPruneAndRewrite(@TempDir Path dir)
+      throws IOException {
+    PitrConfig cfg =
+        new PitrConfig(
+            300,
+            1, // 1h hot retention so older epochs prune during compaction
+            60,
+            1,
+            1,
+            1,
+            64,
+            1024,
+            16,
+            0.10,
+            LcpArchiveFormat.ContainerPolicy.QUARANTINE_DIFF);
+    int[][] latestExpected = new int[4][4096];
+    long baseWall = 1_700_000_000_000L;
+    try (LcpArchiveEngine engine = LcpArchiveEngine.openWritable(dir, cfg)) {
+      int[][] secs = new int[4][4096];
+      // Section 0: dominant stone + scattered ores (DOM_BITPLANE / FLAT_RLE)
+      Arrays.fill(secs[0], 1);
+      for (int i = 0; i < 4096; i += 17) {
+        secs[0][i] = 14 + (i % 5);
+      }
+      // Section 1: layered terrain + fine mutations (FLAT_RLE + VOXEL_DELTA_4D)
+      for (int y = 0; y < 16; y++) {
+        Arrays.fill(secs[1], y * 256, (y + 1) * 256, (y < 8) ? 1 : (y < 14 ? 3 : 2));
+      }
+      // Section 2: high-entropy noise (triggers octant-tree / STAR_DELTA / FULL_RLE)
+      for (int i = 0; i < 4096; i++) {
+        secs[2][i] = ((i * 31) ^ (i >>> 3)) & 0xFF;
+      }
+
+      for (int ep = 0; ep < 6; ep++) {
+        secs[1][100 + ep] = 50 + ep;
+        secs[2][ep] = 500 + ep;
+        engine
+            .beginEpoch(baseWall + ep * 1_800_000L, EpochTier.HOT)
+            .putChunkVoxels("minecraft:overworld", 0, 0, secs)
+            .putChunkVoxels("minecraft:overworld", 1, 0, secs)
+            .commit();
+      }
+      for (int s = 0; s < 4; s++) {
+        latestExpected[s] = Arrays.copyOf(secs[s], 4096);
+      }
+
+      // Advance past hot retention for early epochs and compact with segment rewrite.
+      engine.compact(baseWall + 10 * 1_800_000L, java.util.Set.of());
+      assertTrue(engine.verify().healthy(), "Archive must remain healthy after header-only reachability sweep");
+
+      List<Long> remaining = engine.listEpochIds();
+      assertFalse(remaining.isEmpty());
+      long newestId = remaining.get(remaining.size() - 1);
+      int[][] decoded = engine.checkoutChunkVoxels("minecraft:overworld", 0, 0, newestId);
+      for (int s = 0; s < 4; s++) {
+        assertArrayEquals(latestExpected[s], decoded[s], "Section " + s + " mismatch after compaction");
+      }
+    }
+  }
+
+  @Test
+  void epochHeaderReadsFixedPrefixAndFallsBackToMirrorOnPrimaryHeaderCorruption(@TempDir Path dir)
+      throws IOException {
+    try (LcpArchiveEngine engine = LcpArchiveEngine.openWritable(dir, PitrConfig.defaults())) {
+      int[][] secs = new int[2][4096];
+      Arrays.fill(secs[0], 1);
+      var snap =
+          engine
+              .beginEpoch(1_700_000_000_000L, EpochTier.HOT)
+              .withAnchorTick(12345L)
+              .putChunkVoxels("minecraft:overworld", 0, 0, secs)
+              .commit();
+
+      Path mapsDir = dir.resolve("maps");
+      LcpEpochMap.EpochHeader fastHdr = LcpEpochMap.readEpochHeader(mapsDir, snap.epochId());
+      assertEquals(snap.epochId(), fastHdr.epochId());
+      assertEquals(snap.wallTimeMillis(), fastHdr.wallTimeMillis());
+      assertEquals(snap.tier(), fastHdr.tier());
+      assertEquals(snap.anchorTick(), fastHdr.anchorTick());
+      assertEquals(snap.skipKind(), fastHdr.skipKind());
+      assertEquals(snap.baseEpochId(), fastHdr.baseEpochId());
+
+      // Corrupt primary magic bytes so prefix reader must fail over to Tier-2 tail mirror.
+      Path epFile = LcpEpochMap.epochPath(mapsDir, snap.epochId());
+      byte[] raw = java.nio.file.Files.readAllBytes(epFile);
+      raw[4] ^= (byte) 0xFF;
+      raw[5] ^= (byte) 0xFF;
+      java.nio.file.Files.write(epFile, raw);
+
+      LcpEpochMap.EpochHeader mirrorHdr = LcpEpochMap.readEpochHeader(mapsDir, snap.epochId());
+      assertEquals(fastHdr, mirrorHdr, "Corrupt primary header must fail over to tail mirror");
+    }
+  }
 }

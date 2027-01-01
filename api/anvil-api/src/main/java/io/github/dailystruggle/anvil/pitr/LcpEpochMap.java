@@ -7,9 +7,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -113,6 +115,32 @@ public final class LcpEpochMap {
           snap.wallTimeMillis(),
           snap.anchorTick(),
           snap.tier(),
+          snap.skipKind(),
+          snap.baseEpochId());
+    }
+  }
+
+  /**
+   * Lightweight epoch header read from the fixed 70-byte prefix of {@code epoch-<id>.lcpm}
+   * without allocating the full {@code TreeMap<CoordKey, MapEntry>} ({@code goldleaf-ADR-054}).
+   */
+  public record EpochHeader(
+      long epochId,
+      long wallTimeMillis,
+      EpochTier tier,
+      long parentEpochId,
+      long watermarksHash,
+      long anchorTick,
+      SkipKind skipKind,
+      long baseEpochId) {
+    public static EpochHeader fromSnapshot(EpochSnapshot snap) {
+      return new EpochHeader(
+          snap.epochId(),
+          snap.wallTimeMillis(),
+          snap.tier(),
+          snap.parentEpochId(),
+          snap.watermarksHash(),
+          snap.anchorTick(),
           snap.skipKind(),
           snap.baseEpochId());
     }
@@ -540,6 +568,82 @@ public final class LcpEpochMap {
       throw new LcpCorruptionException("CRC-32C mismatch in pitr-head.meta");
     }
     return new HeadMeta(latest, total, watermarks);
+  }
+
+  private static final int EPOCH_HEADER_PREFIX_BYTES = 4 + 12 + 6 * 9;
+
+  /**
+   * Reads only the fixed 70-byte metadata prefix of {@code epoch-<id>.lcpm} without materializing
+   * its entry map, falling back to full {@link #readEpoch(Path, long)} (including Tier 2 mirror
+   * failover) if the primary header fails validation ({@code PITR-04}, {@code S-004}).
+   */
+  public static EpochHeader readEpochHeader(Path mapsDir, long epochId) throws IOException {
+    Path p = epochPath(mapsDir, epochId);
+    if (!Files.exists(p)) {
+      throw new LcpCorruptionException("Missing epoch map file: " + p);
+    }
+    byte[] prefix = new byte[EPOCH_HEADER_PREFIX_BYTES];
+    int totalRead = 0;
+    try (FileChannel ch = FileChannel.open(p, StandardOpenOption.READ)) {
+      ByteBuffer dst = ByteBuffer.wrap(prefix);
+      while (dst.hasRemaining()) {
+        int n = ch.read(dst);
+        if (n < 0) {
+          break;
+        }
+        totalRead += n;
+      }
+    }
+    if (totalRead == EPOCH_HEADER_PREFIX_BYTES) {
+      try {
+        ByteBuffer buf = ByteBuffer.wrap(prefix).order(ByteOrder.LITTLE_ENDIAN);
+        int primaryLen = buf.getInt();
+        if (primaryLen >= 12 + 6 * 9 + 4) {
+          long magic = buf.getLong();
+          int version = buf.getShort() & 0xFFFF;
+          int tierCode = buf.get() & 0xFF;
+          int skipFlags = buf.get() & 0xFF;
+          if (magic == LcpArchiveFormat.EPOCH_MAP_MAGIC
+              && version == LcpArchiveFormat.FORMAT_VERSION
+              && (skipFlags & ~0x03) == 0) {
+            EpochTier tier = EpochTier.fromCode(tierCode);
+            SkipKind skipKind = SkipKind.fromCode(skipFlags & 0x03);
+            int[] repairs = new int[1];
+            long parsedId = readAndHealSecDedWord(buf, prefix, repairs);
+            long wallTimeMillis = readAndHealSecDedWord(buf, prefix, repairs);
+            long parentEpochId = readAndHealSecDedWord(buf, prefix, repairs);
+            long watermarksHash = readAndHealSecDedWord(buf, prefix, repairs);
+            long anchorTick = readAndHealSecDedWord(buf, prefix, repairs);
+            long baseEpochId = readAndHealSecDedWord(buf, prefix, repairs);
+            if (parsedId == epochId) {
+              return new EpochHeader(
+                  parsedId,
+                  wallTimeMillis,
+                  tier,
+                  parentEpochId,
+                  watermarksHash,
+                  anchorTick,
+                  skipKind,
+                  baseEpochId);
+            }
+          }
+        }
+      } catch (LcpCorruptionException ignored) {
+        // Fall through to full readEpoch() for Tier 2 tail-mirror failover.
+      }
+    }
+    return EpochHeader.fromSnapshot(readEpoch(mapsDir, epochId));
+  }
+
+  /** Loads lightweight headers for all persisted epochs in ascending {@code epochId} order. */
+  public static List<EpochHeader> readAllEpochHeaders(Path mapsDir) throws IOException {
+    List<Long> ids = listEpochIds(mapsDir);
+    List<EpochHeader> out = new ArrayList<>(ids.size());
+    for (long id : ids) {
+      out.add(readEpochHeader(mapsDir, id));
+    }
+    out.sort(Comparator.comparingLong(EpochHeader::epochId));
+    return out;
   }
 
   /** Helper returning the newest epoch snapshot whose {@code epochId <= targetEpochId}. */

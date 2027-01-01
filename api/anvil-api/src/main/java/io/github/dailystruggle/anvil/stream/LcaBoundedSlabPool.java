@@ -870,6 +870,11 @@ public final class LcaBoundedSlabPool implements AutoCloseable {
         }
 
         PooledChunkSlab reloaded = null;
+        List<PooledChunkSlab> l1Victims = new ArrayList<>();
+        PooledChunkSlab resultSlab = null;
+        boolean hitL1 = false;
+        boolean hitL2 = false;
+        boolean deleteL2File = false;
         synchronized (l2StripeLock(key.chunkX(), key.chunkZ())) {
             synchronized (metadataLock) {
                 PooledChunkSlab l1 = l1Map.get(key);
@@ -920,37 +925,82 @@ public final class LcaBoundedSlabPool implements AutoCloseable {
             }
 
             if (reloaded == null) {
+                boolean removeCorruptFile = false;
                 synchronized (metadataLock) {
+                    PooledChunkSlab newerL1 = l1Map.get(key);
+                    if (newerL1 != null) {
+                        l1HitCount.incrementAndGet();
+                        return Optional.of(newerL1);
+                    }
+                    PooledChunkSlab newerSpill = inflightL2Spills.get(key);
+                    if (newerSpill != null) {
+                        l1HitCount.incrementAndGet();
+                        return Optional.of(newerSpill);
+                    }
                     Long removed = l2IndexBytes.remove(key);
                     if (removed != null) {
                         diskBytesUsed = Math.max(0L, diskBytesUsed - removed);
+                        removeCorruptFile = true;
                     }
                 }
-                deleteQuietly(file);
+                if (removeCorruptFile) {
+                    deleteQuietly(file);
+                }
                 missCount.incrementAndGet();
                 return Optional.empty();
             }
 
-            boolean stillValidInL2;
+            // Atomically check for newer L1 writes and promote L2 -> L1 under metadataLock
+            // so concurrent readers never observe a transient miss window and newer L1 writes
+            // are never overwritten by a stale L2 reload.
             synchronized (metadataLock) {
-                Long removed = l2IndexBytes.remove(key);
-                if (removed != null) {
-                    diskBytesUsed = Math.max(0L, diskBytesUsed - removed);
-                    stillValidInL2 = true;
+                PooledChunkSlab newerL1 = l1Map.get(key);
+                if (newerL1 != null) {
+                    resultSlab = newerL1;
+                    hitL1 = true;
                 } else {
-                    stillValidInL2 = false;
+                    PooledChunkSlab newerSpill = inflightL2Spills.get(key);
+                    if (newerSpill != null) {
+                        resultSlab = newerSpill;
+                        hitL1 = true;
+                    } else if (l2IndexBytes.containsKey(key)) {
+                        int entryBytes = reloaded.byteSize();
+                        if (entryBytes <= config.maxMemoryCacheBytes()) {
+                            Long removed = l2IndexBytes.remove(key);
+                            if (removed != null) {
+                                diskBytesUsed = Math.max(0L, diskBytesUsed - removed);
+                                deleteL2File = true;
+                            }
+                            evictL1CollectVictimsLocked(entryBytes, l1Victims);
+                            l1Map.put(key, reloaded);
+                            memoryBytesUsed += entryBytes;
+                        } else {
+                            // Touch LRU order in L2 when slab exceeds L1 memory budget
+                            l2IndexBytes.get(key);
+                        }
+                        resultSlab = reloaded;
+                        hitL2 = true;
+                    }
                 }
             }
-            if (!stillValidInL2) {
-                missCount.incrementAndGet();
-                return Optional.empty();
+            if (deleteL2File) {
+                deleteQuietly(file);
             }
-            deleteQuietly(file);
         }
 
+        if (hitL1) {
+            l1HitCount.incrementAndGet();
+            return Optional.of(resultSlab);
+        }
+        if (!hitL2) {
+            missCount.incrementAndGet();
+            return Optional.empty();
+        }
         l2HitCount.incrementAndGet();
-        putSlabInternal(reloaded);
-        return Optional.of(reloaded);
+        for (PooledChunkSlab victim : l1Victims) {
+            spillToL2Disk(victim, true);
+        }
+        return Optional.of(resultSlab);
     }
 
     public Optional<byte[]> getChunkSlabBytes(
@@ -1327,6 +1377,37 @@ public final class LcaBoundedSlabPool implements AutoCloseable {
             }
         }
         return unique.size();
+    }
+
+    public long memoryBytesForServer(String serverId) {
+        String srv = normalizeServerId(serverId);
+        long total = 0L;
+        synchronized (metadataLock) {
+            for (Map.Entry<ChunkCoordKey, PooledChunkSlab> e : l1Map.entrySet()) {
+                if (e.getKey().serverId().equals(srv)) {
+                    total += e.getValue().byteSize();
+                }
+            }
+            for (Map.Entry<RegionCoordKey, byte[]> e : pinnedLod3Headers.entrySet()) {
+                if (e.getKey().serverId().equals(srv)) {
+                    total += e.getValue().length;
+                }
+            }
+        }
+        return total;
+    }
+
+    public long diskBytesForServer(String serverId) {
+        String srv = normalizeServerId(serverId);
+        long total = 0L;
+        synchronized (metadataLock) {
+            for (Map.Entry<ChunkCoordKey, Long> e : l2IndexBytes.entrySet()) {
+                if (e.getKey().serverId().equals(srv)) {
+                    total += e.getValue();
+                }
+            }
+        }
+        return total;
     }
 
     public int countRegionsForWorld(String serverId, String world) {
